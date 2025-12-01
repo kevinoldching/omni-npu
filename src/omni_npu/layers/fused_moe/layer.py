@@ -89,6 +89,11 @@ class AscendFusedMoE(FusedMoE):
         scoring_func: str = "softmax",
         routed_scaling_factor: Optional[torch.Tensor] = None,
         e_score_correction_bias: Optional[torch.Tensor] = None,
+        enable_eplb: bool = False,
+        expert_map: Optional[torch.Tensor] = None,
+        expert_load_view: Optional[torch.Tensor] = None,
+        logical_to_physical_map: Optional[torch.Tensor] = None,
+        logical_replica_count: Optional[torch.Tensor] = None,
     ):
         attn_metadata = get_forward_context().attn_metadata
         if attn_metadata is None:
@@ -142,6 +147,61 @@ class AscendFusedMoE(FusedMoE):
                 gating_output=router_logits,
                 topk=top_k,
                 renormalize=renormalize)
+
+        if enable_eplb:
+            assert expert_load_view is not None
+            assert logical_to_physical_map is not None
+            assert logical_replica_count is not None
+
+            # 1. Convert the logical expert ids to physical expert ids
+            # Directly select a random replica for each logical expert
+
+            # TODO: maybe optimize this by using specified kernels,
+            # or compute pseudo-random indices by modulo
+
+            # In case `indices_type` is not `torch.long` or `torch.int`,
+            # e.g. `torch.uint32` as required by dispatch/combine kernels
+            topk_ids_long = topk_ids.long()
+            replica_indices = (
+                torch.rand_like(topk_ids, dtype=torch.float) *
+                logical_replica_count[topk_ids_long]).long().unsqueeze(-1)
+            physical_ids = logical_to_physical_map[topk_ids_long].gather(
+                -1, replica_indices).squeeze(-1)
+
+            topk_ids = physical_ids
+
+            # 2. Record expert load metrics.
+
+            # TODO(bowen): When using `FusedMoEModularKernel`, this
+            # can be done in a more unified way, since
+            # `FusedMoEPrepareAndFinalize` will return the expert
+            # token count, in some cases directly from the kernel.
+            # However, now there are many code paths not using
+            # the modular kernel, e.g. calling `fused_experts`,
+            # so we decide to keep the logic here.
+            #
+            # If later refactor moved all the MoE kernel calls
+            # to the modular kernel, we can move this logic there
+            # to achieve better efficiency.
+
+            # `expert_load_view`: (num_physical_experts,)
+
+            topk_ids_flatten = topk_ids.flatten()
+
+            # Performance optimization:
+            # `masked_fill` is significantly faster than `masked_select`
+            invalid_mask = topk_ids_flatten < 0
+            # Replace invalid expert ids with 0 (just a dummy position)
+            # to avoid out-of-bounds errors in scatter_add_
+            index = topk_ids_flatten.masked_fill_(invalid_mask, 0)
+            # `src` is the valid mask, which is 1 for valid and 0 for invalid
+            src = ~invalid_mask
+
+            expert_load_view.scatter_add_(dim=0,
+                                          index=index.long(),
+                                          src=src.to(expert_load_view))
+
+            topk_ids = topk_ids.to(dtype=torch.int32)
 
         return topk_weights, topk_ids, row_idx
 
@@ -214,7 +274,11 @@ class AscendFusedMoE(FusedMoE):
             custom_routing_function=self.custom_routing_function,
             scoring_func=self.scoring_func,
             routed_scaling_factor=self.routed_scaling_factor,
-            e_score_correction_bias=self.e_score_correction_bias
+            e_score_correction_bias=self.e_score_correction_bias,
+            enable_eplb=self.enable_eplb,
+            expert_load_view=self.expert_load_view,
+            logical_to_physical_map=self.logical_to_physical_map,
+            logical_replica_count=self.logical_replica_count,
         )
 
         # Matrix multiply.
@@ -245,11 +309,17 @@ class AscendFusedMoE(FusedMoE):
         return_success: bool = False,
     ) -> None:
         if self.ep_size > 1:
-            ep_rank = self.ep_rank
-            if expert_id < ep_rank * self.local_num_experts or expert_id >= (ep_rank + 1) * self.local_num_experts:
-                return False if return_success else None
+            if self.enable_eplb:
+                expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
+                if expert_id == -1:
+                    # Failed to load this param since it's not local to this rank
+                    return False if return_success else None
+            else:
+                ep_rank = self.ep_rank
+                if expert_id < ep_rank * self.local_num_experts or expert_id >= (ep_rank + 1) * self.local_num_experts:
+                    return False if return_success else None
+                expert_id -= ep_rank * self.local_num_experts
             tp_rank = 0
-            expert_id -= ep_rank * self.local_num_experts
         else:
             tp_rank = self.tp_rank
         # compressed-tensors checkpoints with packed weights are stored flipped

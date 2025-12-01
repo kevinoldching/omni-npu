@@ -151,6 +151,8 @@ class AscendCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
         comm_group: Optional[GroupCoordinator] = None
     ) -> torch.Tensor:
         max_num_deployed_expert_per_rank = self.n_routed_experts
+        if layer.enable_eplb:
+            max_num_deployed_expert_per_rank = layer.local_num_experts
         if self.moe.moe_parallel_config.use_ep:
             is_prefill = attn_metadata is None or attn_metadata.prefill is not None
             # if model_extra_config.operator_opt_config.prefill_moe_all_to_all or (model_extra_config.operator_opt_config.decode_moe_dispatch_combine and not is_prefill):
