@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="AutoImportSettings">
+    <option name="autoReloadType" value="SELECTIVE" />
+  </component>
+  <component name="ChangeListManager">
+    <list default="true" id="be865409-8269-4628-9ff5-9c201858144d" name="Changes" comment="">
+      <change afterPath="$PROJECT_DIR$/src/omni_npu/v1/sample/rejection_sampler.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/omni_npu/attention/backends/mla.py" beforeDir="false" afterPath="$PROJECT_DIR$/src/omni_npu/attention/backends/mla.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/omni_npu/compilation/acl_graph.py" beforeDir="false" afterPath="$PROJECT_DIR$/src/omni_npu/compilation/acl_graph.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/omni_npu/v1/sample/sampler.py" beforeDir="false" afterPath="$PROJECT_DIR$/src/omni_npu/v1/sample/sampler.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/omni_npu/v1/worker/npu_model_runner.py" beforeDir="false" afterPath="$PROJECT_DIR$/src/omni_npu/v1/worker/npu_model_runner.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/omni_npu/v1/worker/npu_worker.py" beforeDir="false" afterPath="$PROJECT_DIR$/src/omni_npu/v1/worker/npu_worker.py" afterDir="false" />
+    </list>
+    <option name="SHOW_DIALOG" value="false" />
+    <option name="HIGHLIGHT_CONFLICTS" value="true" />
+    <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
+    <option name="LAST_RESOLUTION" value="IGNORE" />
+  </component>
+  <component name="FileTemplateManagerImpl">
+    <option name="RECENT_TEMPLATES">
+      <list>
+        <option value="Python Script" />
+      </list>
+    </option>
+  </component>
+  <component name="Git.Settings">
+    <option name="RECENT_GIT_ROOT_PATH" value="$PROJECT_DIR$" />
+  </component>
+  <component name="ProjectColorInfo">{
+  &quot;associatedIndex&quot;: 2
+}</component>
+  <component name="ProjectId" id="36MZnDTlNTcZbYH29gnfVLznoxM" />
+  <component name="ProjectViewState">
+    <option name="hideEmptyMiddlePackages" value="true" />
+    <option name="showLibraryContents" value="true" />
+  </component>
+  <component name="PropertiesComponent">{
+  &quot;keyToString&quot;: {
+    &quot;ModuleVcsDetector.initialDetectionPerformed&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.git.unshallow&quot;: &quot;true&quot;,
+    &quot;git-widget-placeholder&quot;: &quot;tencent-dev&quot;,
+    &quot;node.js.detected.package.eslint&quot;: &quot;true&quot;,
+    &quot;node.js.detected.package.tslint&quot;: &quot;true&quot;,
+    &quot;node.js.selected.package.eslint&quot;: &quot;(autodetect)&quot;,
+    &quot;node.js.selected.package.tslint&quot;: &quot;(autodetect)&quot;,
+    &quot;nodejs_package_manager_path&quot;: &quot;npm&quot;,
+    &quot;settings.editor.selected.configurable&quot;: &quot;preferences.language.and.region&quot;,
+    &quot;vue.rearranger.settings.migration&quot;: &quot;true&quot;
+  }
+}</component>
+  <component name="SharedIndexes">
+    <attachedChunks>
+      <set>
+        <option value="bundled-js-predefined-d6986cc7102b-f27c65a3e318-JavaScript-PY-251.23774.444" />
+        <option value="bundled-python-sdk-890ed5b35930-d9c5bdb153f4-com.jetbrains.pycharm.pro.sharedIndexes.bundled-PY-251.23774.444" />
+      </set>
+    </attachedChunks>
+  </component>
+  <component name="TaskManager">
+    <task active="true" id="Default" summary="Default task">
+      <changelist id="be865409-8269-4628-9ff5-9c201858144d" name="Changes" comment="" />
+      <created>1746759049467</created>
+      <option name="number" value="Default" />
+      <option name="presentableId" value="Default" />
+      <updated>1746759049467</updated>
+      <workItem from="1746759053199" duration="698000" />
+      <workItem from="1764818567082" duration="7216000" />
+      <workItem from="1764850522966" duration="1001000" />
+      <workItem from="1764905523798" duration="13392000" />
+      <workItem from="1766372511452" duration="5493000" />
+      <workItem from="1766384811434" duration="13541000" />
+      <workItem from="1766403738472" duration="783000" />
+      <workItem from="1766562733185" duration="14152000" />
+    </task>
+    <servers />
+  </component>
+  <component name="TypeScriptGeneratedFilesManager">
+    <option name="version" value="3" />
+  </component>
+  <component name="Vcs.Log.Tabs.Properties">
+    <option name="OPEN_GENERIC_TABS">
+      <map>
+        <entry key="3dab6488-7c6a-4e45-b7cb-0b50c7f60ff0" value="TOOL_WINDOW" />
+      </map>
+    </option>
+    <option name="TAB_STATES">
+      <map>
+        <entry key="3dab6488-7c6a-4e45-b7cb-0b50c7f60ff0">
+          <value>
+            <State />
+          </value>
+        </entry>
+        <entry key="MAIN">
+          <value>
+            <State />
+          </value>
+        </entry>
+      </map>
+    </option>
+  </component>
+</project>
