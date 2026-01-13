@@ -224,8 +224,8 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
         if self._is_dynamic_token_w8a8(weight_quant, input_quant, weight_num_bits):
             if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
                 from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_moe import NPUCompressedTensorsW8A8Int8MoEMethodV1
-                return NPUCompressedTensorsW8A8Int8MoEMethodV1(self, layer)
-            return NPUCompressedTensorsW8A8Int8MoEMethod(self, layer)
+                return NPUCompressedTensorsW8A8Int8MoEMethodV1(weight_quant, input_quant, layer)
+            return NPUCompressedTensorsW8A8Int8MoEMethod(weight_quant, input_quant, layer)
         elif self._is_dynamic_token_w4a8_int(weight_quant, input_quant, weight_num_bits):
             raise NotImplementedError
         else:

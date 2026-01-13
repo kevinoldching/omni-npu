@@ -57,8 +57,8 @@ class NPUFusedMoEMethodBase(ABC):
 
 
 class NPUCompressedTensorsW8A8Int8MoEMethodV1(NPUCompressedTensorsW8A8Int8MoEMethod, NPUFusedMoEMethodBase):
-    def __init__(self, parent, layer):
-        NPUCompressedTensorsW8A8Int8MoEMethod.__init__(self, parent, layer)
+    def __init__(self, weight_quant, input_quant, layer):
+        NPUCompressedTensorsW8A8Int8MoEMethod.__init__(self, weight_quant, input_quant, layer)
         NPUFusedMoEMethodBase.__init__(self)
         self.scale_2 = torch.ones(
             (layer.local_num_experts, layer.intermediate_size_per_partition), 
@@ -80,35 +80,10 @@ class NPUCompressedTensorsW8A8Int8MoEMethodV1(NPUCompressedTensorsW8A8Int8MoEMet
         layer: torch.nn.Module,
         x: torch.Tensor,
         router_logits: torch.Tensor,
-        top_k: int,
-        renormalize: bool,
-        use_grouped_topk: bool = False,
-        topk_group: Optional[int] = None,
-        num_expert_group: Optional[int] = None,
-        global_num_experts: int = -1,
-        expert_map: Optional[torch.Tensor] = None,
-        custom_routing_function: Optional[Callable] = None,
-        scoring_func: str = "softmax",
-        routed_scaling_factor: float = 1.0,
-        e_score_correction_bias: Optional[torch.Tensor] = None,
-        apply_router_weight_on_input: bool = False,
-        activation: str = "silu",
-        enable_eplb: bool = False,
-        expert_load_view: Optional[torch.Tensor] = None,
-        logical_to_physical_map: Optional[torch.Tensor] = None,
-        logical_replica_count: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        topk_weights, topk_ids, _ = NPUFusedMoE.select_experts(
+        topk_weights, topk_ids, _ = layer.select_experts(
+            hidden_states=x,
             router_logits=router_logits,
-            top_k=top_k,
-            use_grouped_topk=use_grouped_topk,
-            renormalize=renormalize,
-            topk_group=topk_group,
-            num_expert_group=num_expert_group,
-            custom_routing_function=custom_routing_function,
-            scoring_func=scoring_func,
-            routed_scaling_factor=routed_scaling_factor,
-            e_score_correction_bias=e_score_correction_bias,
         )
 
         attn_metadata = get_forward_context().attn_metadata

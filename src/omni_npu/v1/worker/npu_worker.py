@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.v1.worker.worker_base import WorkerBase
 from vllm.v1.worker.gpu_worker import init_worker_distributed_environment
+from vllm.v1.worker.workspace import init_workspace_manager
 
 from .npu_model_runner import NPUModelRunner
 
@@ -105,6 +106,9 @@ class NPUWorker(WorkerBase):
             self.requested_memory = total * self.cache_config.gpu_memory_utilization
         else:
             raise RuntimeError(f"Not support device type: {self.device_config.device}")
+
+        num_ubatches = 2 if self.vllm_config.parallel_config.enable_dbo else 1
+        init_workspace_manager(self.device, num_ubatches)
 
         # Construct the model runner
         self.model_runner = NPUModelRunner(self.vllm_config, self.device)  # type: ignore

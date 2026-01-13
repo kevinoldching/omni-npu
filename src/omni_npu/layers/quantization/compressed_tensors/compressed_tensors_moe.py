@@ -36,10 +36,11 @@ logger = init_logger(__name__)
 class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod):
     def __init__(
         self,
-        parent,
-        layer,
+        weight_quant,
+        input_quant,
+        layer
     ):
-        super().__init__(parent, layer.moe_config)
+        super().__init__(weight_quant, input_quant, layer.moe_config)
         self.init_eplb(layer)
 
     def init_eplb(self, layer):
@@ -173,28 +174,11 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod):
         layer: torch.nn.Module,
         x: torch.Tensor,
         router_logits: torch.Tensor,
-        top_k: int,
-        renormalize: bool,
-        use_grouped_topk: bool = False,
-        topk_group: Optional[int] = None,
-        num_expert_group: Optional[int] = None,
-        global_num_experts: int = -1,
-        expert_map: Optional[torch.Tensor] = None,
-        custom_routing_function: Optional[Callable] = None,
-        scoring_func: str = "softmax",
-        routed_scaling_factor: float = 1.0,
-        e_score_correction_bias: Optional[torch.Tensor] = None,
-        apply_router_weight_on_input: bool = False,
-        activation: str = "silu",
-        enable_eplb: bool = False,
-        expert_load_view: Optional[torch.Tensor] = None,
-        logical_to_physical_map: Optional[torch.Tensor] = None,
-        logical_replica_count: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
 
         tp_size = get_tensor_model_parallel_world_size()  # attn tp size
         hidden_states = x
-        global_num_experts=global_num_experts + get_world_group().world_size * self.num_of_redundant_experts
+        global_num_experts=layer.global_num_experts + get_world_group().world_size * self.num_of_redundant_experts
         if layer.moe_parallel_config.use_ep and tp_size > 1:
             tp_rank = get_tensor_model_parallel_rank()
             t_ori = x.shape[0]
@@ -208,25 +192,17 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod):
             hidden_states = hidden_states[tp_rank * t_local: (tp_rank + 1) * t_local]
             router_logits = router_logits[tp_rank * t_local: (tp_rank + 1) * t_local]
 
-        topk_weights, topk_ids, _ = NPUFusedMoE.select_experts(
+        topk_weights, topk_ids, _ = layer.select_experts(
+            hidden_states=x,
             router_logits=router_logits,
-            top_k=top_k,
-            use_grouped_topk=use_grouped_topk,
-            renormalize=renormalize,
-            topk_group=topk_group,
-            num_expert_group=num_expert_group,
-            custom_routing_function=custom_routing_function,
-            scoring_func=scoring_func,
-            routed_scaling_factor=routed_scaling_factor,
-            e_score_correction_bias=e_score_correction_bias,
         )
-        if enable_eplb:
+        if layer.enable_eplb:
             _, topk_ids, _ = self.planner.plan(
                 layer_idx_moe=self.moe_layer_idx,
                 tokens=x,
                 token_expert_ids=topk_ids,
                 token_expert_scores=topk_weights,
-                top_k=top_k,
+                top_k=layer.top_k,
                 expert_mapping=self.expert_mapping,
             )
             layer.planner = self.planner
@@ -253,12 +229,12 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod):
                     topk_weights=topk_weights,
                     topk_ids=topk_ids,
                     inplace=True,
-                    activation=activation,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    activation=layer.activation,
+                    apply_router_weight_on_input=layer.apply_router_weight_on_input,
                     global_num_experts=global_num_experts,
-                    expert_map=expert_map,
+                    expert_map=layer.expert_map,
                 )
-                if enable_eplb:
+                if layer.enable_eplb:
                     group_list = self.fused_experts.prepare_finalize.expert_token_nums
                     self.planner.record_activation(self.moe_layer_idx, group_list, support_multi_stream=False)
 

@@ -10,7 +10,7 @@ import torch_npu
 # import logging
 from vllm.logger import init_logger
 
-from .features import apply_eager_mode_config, apply_fusion_pass, apply_omni_cache
+from .features import apply_eager_mode_config, apply_omni_cache
 
 logger = init_logger(__name__)
 
