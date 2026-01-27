@@ -50,7 +50,7 @@ class NPUMetadata:
 
 
 class NPUAttentionMetadataBuilder(V1AttentionMetadataBuilder[NPUMetadata]):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_uniform_spec_as_decode: ClassVar[bool] = True
     reorder_batch_threshold: int = 1
 
@@ -67,9 +67,6 @@ class NPUAttentionMetadataBuilder(V1AttentionMetadataBuilder[NPUMetadata]):
             self.reorder_batch_threshold,
             self.supports_uniform_spec_as_decode,
         )
-        self.compilation_config = vllm_config.compilation_config
-        if self.compilation_config is not None:
-            self.reorder_batch_threshold = max(self.compilation_config.max_cudagraph_capture_size, self.reorder_batch_threshold)
 
     def build(self,
               common_prefix_len: int,
@@ -226,7 +223,7 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
         # View q to TND, kv to TH.
         query = query.view(-1, self.num_heads, self.head_size).contiguous()
         key = key.view(-1, key.shape[-1]).contiguous()
-        value = value.view(-1, value.shape[-1]).contiguous()
+        value = value.contiguous().view(-1, value.shape[-1])
 
         # update kv cache
         slots = attn_metadata.slot_mapping.view(-1, 1)
