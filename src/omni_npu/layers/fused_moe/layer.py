@@ -149,9 +149,9 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             )
         elif use_allgather_ep:
             if get_dp_group().world_size > 1:
-                hidden_states = get_ep_group().all_gather(hidden_states, dim=0)
-                topk_weights = get_ep_group().all_gather(topk_weights, dim=0)
-                topk_ids = get_ep_group().all_gather(topk_ids, dim=0)
+                hidden_states = get_dp_group().all_gather(hidden_states, dim=0)
+                topk_weights = get_dp_group().all_gather(topk_weights, dim=0)
+                topk_ids = get_dp_group().all_gather(topk_ids, dim=0)
             output = fused_experts_allgather_ep_unquant(
                 layer=layer,
                 x=hidden_states,
@@ -176,9 +176,8 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         if tp_size > 1:
             if use_allgather_ep:
                 if get_dp_group().world_size > 1:
-                    output = get_ep_group().reduce_scatter(output, dim=0) # [8,576]
-                else:
-                    output = get_tp_group().all_reduce(output)
+                    output = get_dp_group().reduce_scatter(output,dim=0)
+                output = get_tp_group().all_reduce(output)
             else:
                 output = tensor_model_parallel_all_gather(output, dim=0)
                 if did_tp_padding:
