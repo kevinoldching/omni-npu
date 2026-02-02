@@ -17,6 +17,9 @@ from vllm.model_executor.layers.fused_moe.layer import (
     FusedMoE,
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.fused_moe.fused_moe_router import (
+    FusedMoERouter,
+)
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEPermuteExpertsUnpermute,
     FusedMoEPrepareAndFinalize
@@ -37,25 +40,9 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     def forward_oot(
         self,
         layer: torch.nn.Module,
+        router: FusedMoERouter,
         x: torch.Tensor,
         router_logits: torch.Tensor,
-        top_k: int,
-        renormalize: bool,
-        use_grouped_topk: bool = False,
-        topk_group: Optional[int] = None,
-        num_expert_group: Optional[int] = None,
-        global_num_experts: int = -1,
-        expert_map: Optional[torch.Tensor] = None,
-        custom_routing_function: Optional[Callable] = None,
-        scoring_func: str = "softmax",
-        routed_scaling_factor: float = 1.0,
-        e_score_correction_bias: Optional[torch.Tensor] = None,
-        apply_router_weight_on_input: bool = False,
-        activation: str = "silu",
-        enable_eplb: bool = False,
-        expert_load_view: Optional[torch.Tensor] = None,
-        logical_to_physical_map: Optional[torch.Tensor] = None,
-        logical_replica_count: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         tp_size = get_tensor_model_parallel_world_size()  # attn tp size
         hidden_states = x
@@ -72,17 +59,9 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             hidden_states = hidden_states[tp_rank * t_local: (tp_rank + 1) * t_local]
             router_logits = router_logits[tp_rank * t_local: (tp_rank + 1) * t_local]
 
-        topk_weights, topk_ids, _ = NPUFusedMoE.select_experts(
+        topk_weights, topk_ids, _ = layer.select_experts(
+            hidden_states=hidden_states,
             router_logits=router_logits,
-            top_k=top_k,
-            use_grouped_topk=use_grouped_topk,
-            renormalize=renormalize,
-            topk_group=topk_group,
-            num_expert_group=num_expert_group,
-            custom_routing_function=custom_routing_function,
-            scoring_func=scoring_func,
-            routed_scaling_factor=routed_scaling_factor,
-            e_score_correction_bias=e_score_correction_bias,
         )
 
         if self.moe.moe_parallel_config.use_ep:
@@ -106,10 +85,10 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     topk_weights=topk_weights,
                     topk_ids=topk_ids,
                     inplace=True,
-                    activation=activation,
-                    apply_router_weight_on_input=apply_router_weight_on_input,
-                    global_num_experts=global_num_experts,
-                    expert_map=expert_map,
+                    activation=layer.activation,
+                    apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                    global_num_experts=layer.global_num_experts,
+                    expert_map=layer.expert_map,
                 )
             if tp_size > 1:
                 output = tensor_model_parallel_all_gather(output, dim=0)[:t_ori]
@@ -185,18 +164,10 @@ class NPUFusedMoE(FusedMoE):
                 self, self.quant_method, prepare_finalize, None
             )
 
-    @staticmethod
     def select_experts(
+        self,
+        hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
-        top_k: int,
-        use_grouped_topk: bool,
-        renormalize: bool,
-        topk_group: Optional[int] = None,
-        num_expert_group: Optional[int] = None,
-        custom_routing_function: Optional[Callable] = None,
-        scoring_func: str = "softmax",
-        routed_scaling_factor: Optional[torch.Tensor] = None,
-        e_score_correction_bias: Optional[torch.Tensor] = None,
     ):
         attn_metadata = get_forward_context().attn_metadata
         if attn_metadata is None:
@@ -205,11 +176,11 @@ class NPUFusedMoE(FusedMoE):
             global_num_experts = router_logits.shape[1]
             num_tokens = router_logits.shape[0]
             topk_ids = torch.arange(
-                ep_rank * num_tokens * top_k,
-                (ep_rank+1) * num_tokens * top_k,
+                ep_rank * num_tokens * self.top_k,
+                (ep_rank+1) * num_tokens * self.top_k,
                 dtype=torch.int32,
                 device=router_logits.device,
-            ).view(num_tokens, top_k) % global_num_experts
+            ).view(num_tokens, self.top_k) % global_num_experts
             topk_weights = torch.rand_like(topk_ids, dtype=router_logits.dtype)
             row_idx = torch.arange(topk_ids.numel(),
                                    device=topk_ids.device,
@@ -218,21 +189,21 @@ class NPUFusedMoE(FusedMoE):
                             .transpose(0, 1)
             return topk_weights, topk_ids, row_idx
 
-        if use_grouped_topk:
-            if topk_group is None:
+        if self.use_grouped_topk:
+            if self.topk_group is None:
                 raise ValueError(f"Unsupported topk_group is None")
-            if num_expert_group is None:
+            if self.num_expert_group is None:
                 raise ValueError(f"Unsupported num_expert_group is None")
             topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(
                 router_logits.float(),
-                k=top_k,
-                bias=e_score_correction_bias,
-                k_group=topk_group,
-                group_count=num_expert_group,
+                k=self.top_k,
+                bias=self.e_score_correction_bias,
+                k_group=self.topk_group,
+                group_count=self.num_expert_group,
                 group_select_mode=1,
                 renorm=0,
                 norm_type=1,
-                routed_scaling_factor=routed_scaling_factor,
+                routed_scaling_factor=self.routed_scaling_factor,
                 eps=1e-20,
             )
             row_idx = torch.arange(topk_ids.numel(),
@@ -240,15 +211,16 @@ class NPUFusedMoE(FusedMoE):
                                    dtype=torch.int32) \
                             .view(-1, router_logits.shape[0]) \
                             .transpose(0, 1)
-        elif custom_routing_function is None:
-            topk_weights, topk_ids, row_idx = torch_npu.npu_moe_gating_top_k_softmax(router_logits, k=top_k)
-            if renormalize:
+        elif self.custom_routing_function is None:
+            topk_weights, topk_ids, row_idx = torch_npu.npu_moe_gating_top_k_softmax(
+                router_logits, k=self.top_k)
+            if self.renormalize:
                 topk_weights /= topk_weights.sum(dim=-1, keepdim=True)
         else:
-            topk_weights, topk_ids, row_idx = custom_routing_function(
+            topk_weights, topk_ids, row_idx = self.custom_routing_function(
                 gating_output=router_logits,
-                topk=top_k,
-                renormalize=renormalize)
+                topk=self.top_k,
+                renormalize=self.renormalize)
 
         return topk_weights, topk_ids, row_idx
 

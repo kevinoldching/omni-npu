@@ -39,7 +39,7 @@ from omni_npu.connector.utils import get_config_from_dict_or_env
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
-    from vllm.attention.backends.abstract import AttentionMetadata
+    from vllm.v1.attention.backend import AttentionMetadata
     from vllm.forward_context import ForwardContext
     from vllm.v1.request import Request
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks

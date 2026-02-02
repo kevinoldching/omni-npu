@@ -13,7 +13,7 @@ from typing import Generic, TypeVar, List, Any, Type
 import types
 from abc import ABC, abstractmethod
 
-from vllm.attention.backends.abstract import (
+from vllm.v1.attention.backend import (
     AttentionLayer,
     AttentionType,
     AttentionBackend,
@@ -56,11 +56,13 @@ def setup_module():
 
         utils_mod = types.ModuleType('vllm.v1.attention.backends.utils')
         utils_mod.split_decodes_and_prefills = MagicMock(return_value=(1, 0, 1, 0))
-        utils_mod.AttentionMetadataBuilder = AttentionMetadataBuilder
-        utils_mod.CommonAttentionMetadata = MagicMock()
-        utils_mod.AttentionCGSupport = MagicMock()
+        attn_backend_mod = types.ModuleType('vllm.v1.attention.backend')
+        attn_backend_mod.AttentionMetadataBuilder = AttentionMetadataBuilder
+        attn_backend_mod.CommonAttentionMetadata = MagicMock()
+        attn_backend_mod.AttentionCGSupport = MagicMock()
         utils_mod_patcher = patch.dict('sys.modules', {
-                'vllm.v1.attention.backends.utils': utils_mod
+                'vllm.v1.attention.backends.utils': utils_mod,
+                'vllm.v1.attention.backend': attn_backend_mod
         })
         utils_mod_patcher.start()
         

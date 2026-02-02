@@ -75,6 +75,7 @@ class NPUFusedMoEPermuteExpertsUnpermute(FusedMoEPermuteExpertsUnpermute):
         global_num_experts: int,
         local_num_experts: int,
         expert_tokens_meta: ExpertTokensMetadata | None,
+        activation: str,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         workspace13 = (M * min(topk, self.local_expert_num) * get_ep_group().world_size, N)
         workspace2 = (M * min(topk, self.local_expert_num) * get_ep_group().world_size, N // 2)

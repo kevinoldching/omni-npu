@@ -57,8 +57,8 @@ class NPUFusedMoEMethodBase(ABC):
 
 
 class NPUCompressedTensorsW8A8Int8MoEMethodV1(NPUCompressedTensorsW8A8Int8MoEMethod, NPUFusedMoEMethodBase):
-    def __init__(self, parent, layer):
-        NPUCompressedTensorsW8A8Int8MoEMethod.__init__(self, parent, layer)
+    def __init__(self, weight_quant, parent, layer):
+        NPUCompressedTensorsW8A8Int8MoEMethod.__init__(self, weight_quant, parent, layer)
         NPUFusedMoEMethodBase.__init__(self)
         self.scale_2 = torch.ones(
             (layer.local_num_experts, layer.intermediate_size_per_partition), 

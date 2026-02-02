@@ -43,8 +43,7 @@ import ast
 import torch
 from torch import nn
 
-# from vllm.attention import AttentionMetadata
-from vllm.attention.backends.abstract import AttentionMetadata
+from vllm.v1.attention.backend import AttentionMetadata
 from vllm.distributed import (
     get_dp_group,
     get_pp_group,

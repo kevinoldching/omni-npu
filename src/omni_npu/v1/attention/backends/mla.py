@@ -7,7 +7,9 @@ import math
 
 import torch
 
-from vllm.attention.backends.abstract import AttentionLayer, AttentionType
+from vllm.v1.attention.backend import (AttentionLayer, AttentionType,
+                                       AttentionCGSupport,
+                                       CommonAttentionMetadata)
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.common import (
@@ -19,20 +21,19 @@ from vllm.v1.attention.backends.mla.common import (
     QueryLenSupport,
     MLACommonPrefillMetadata
 )
-from vllm.v1.attention.backends.utils import (
-    AttentionCGSupport,
-    CommonAttentionMetadata
-)
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from omni_npu.attention.backends.utils import register_attention_backend
 
+NPUMLA = "NPUMLA_v1"
 logger = init_logger(__name__)
 
 
+@register_attention_backend(NPUMLA)
 class NPUMLABackend(MLACommonBackend):
     @staticmethod
     def get_name() -> str:
-        return "NPUMLA"
+        return NPUMLA
 
     @staticmethod
     def get_metadata_cls() -> type["NPUMLAMetadata"]:
@@ -109,8 +110,8 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
     def _build_decode(
         self,
         block_table_tensor: torch.Tensor,
-        seq_lens_cpu: torch.Tensor,
         seq_lens_device: torch.Tensor,
+        max_seq_len: int,
         query_start_loc_cpu: torch.Tensor,
         query_start_loc_device: torch.Tensor,
         num_decode_tokens: int,
@@ -118,7 +119,7 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
     ) -> NPUMLADecodeMetadata:
         return NPUMLADecodeMetadata(
             block_table=block_table_tensor,
-            seq_lens=seq_lens_device.tolist(),
+            seq_lens=seq_lens_device.cpu().tolist(),
             query_cumlens=query_start_loc_device[1:].tolist(),
             dcp_tot_seq_lens=dcp_tot_seq_lens_device
         )
