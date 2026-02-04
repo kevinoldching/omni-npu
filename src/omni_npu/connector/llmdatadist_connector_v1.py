@@ -179,7 +179,7 @@ class LLMDataDistConnector(KVConnectorBase_V1):
         if self.connector_scheduler is None:
             raise RuntimeError("self.connector_scheduler cannot be None")
         return self.connector_scheduler.request_finished(request, block_ids, spec_token_ids)
-    
+
     def get_finished_count(self) -> int | None:
         """
         Get the count of requests expected to complete send/receive operations
@@ -332,6 +332,11 @@ class PrefillConnectorWorker:
         # initialize the dict to save requests finish time
         self.requests_finish_time = dict()
 
+        # In async scheduling case, due to early sheduling,
+        # request in receive_req_list may be earlier than requests_finish_time.
+        # A latter delete should be done for these slow requests message.
+        self.early_arrival_received_reqs = set()
+
     def heartbeat_timer_func(self):
         logger.info(f"start heart beat thread {threading.current_thread().name}")
         while True:
@@ -387,6 +392,19 @@ class PrefillConnectorWorker:
     def start_load_kv(self, metadata: DatadistConnectorMetadataPrefill):
         pass
 
+    def handle_early_arrivals(self):
+        if not self.early_arrival_received_reqs or not (
+                need_handle_reqs := self.requests_finish_time.keys()
+                & self.early_arrival_received_reqs):
+            return
+
+        logger.debug("Filter out early arrival requests: %s", need_handle_reqs)
+
+        for req_id in need_handle_reqs:
+            del self.requests_finish_time[req_id]
+
+        self.early_arrival_received_reqs -= need_handle_reqs
+
     def get_finished(self, metadata: DatadistConnectorMetadataPrefill) -> tuple[set[str], set[str]]:
         """
         Get requests that are done sending or recving.
@@ -399,6 +417,7 @@ class PrefillConnectorWorker:
                 self.requests_finish_time.update(
                     {req_id: meta.finish_time for req_id, meta in metadata.requests.items()}
                 )
+                self.handle_early_arrivals()
                 current_time = time.monotonic()
                 # Identify requests whose finish time exceeds BLOCK_RELEASE_DELAY
                 out_date_reqs = []
@@ -425,6 +444,11 @@ class PrefillConnectorWorker:
                     # if the request's kv has been received, remove it from requests_finish_time
                     if req_id in self.requests_finish_time:
                         del self.requests_finish_time[req_id]
+                    else:
+                        logger.debug(
+                            f"{req_id=} is not mark finish yet, it may come "
+                            "earlier in async scheduling case.")
+                        self.early_arrival_received_reqs.add(req_id)
                 self.receive_req_list.clear()
 
         return all_done_sending, all_done_recving
