@@ -8,6 +8,8 @@ import torch_npu
 from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
 
+from omni_npu.v1.models.config_loader.loader import model_extra_config
+
 
 @RMSNorm.register_oot
 class NPURMSNorm(RMSNorm):
@@ -18,6 +20,19 @@ class NPURMSNorm(RMSNorm):
         quant_symbol: bool = False,
         y_transform: str = "",
     ) -> torch.Tensor | tuple[torch.Tensor | dict[str, Any], torch.Tensor]:
+        if model_extra_config.operator_opt_config.omni_disable_npu_add_rms_norm:
+            if residual is not None:
+                x = x + residual
+                residual = x
+            res = torch_npu.npu_rms_norm(
+                x,
+                self.weight.data,
+                self.variance_epsilon,
+            )[0]
+            if residual is not None:
+                return res, residual
+            return res
+        
         if residual is not None:
             x, _, residual = torch_npu.npu_add_rms_norm(x, residual, self.weight, self.variance_epsilon)
             if y_transform == "AG":
