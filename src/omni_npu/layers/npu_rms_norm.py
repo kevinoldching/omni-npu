@@ -20,7 +20,7 @@ class NPURMSNorm(RMSNorm):
         quant_symbol: bool = False,
         y_transform: str = "",
     ) -> torch.Tensor | tuple[torch.Tensor | dict[str, Any], torch.Tensor]:
-        if model_extra_config.operator_opt_config.omni_disable_npu_add_rms_norm:
+        if getattr(model_extra_config.operator_opt_config, "omni_disable_npu_add_rms_norm", False):
             if residual is not None:
                 x = x + residual
                 residual = x
