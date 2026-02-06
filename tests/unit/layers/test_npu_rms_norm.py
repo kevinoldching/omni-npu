@@ -4,6 +4,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 import torch
+from omni_npu.layers.npu_rms_norm import NPURMSNorm
 
 
 class TestNPURMSNorm(unittest.TestCase):
@@ -24,8 +25,9 @@ class TestNPURMSNorm(unittest.TestCase):
         self.mock_config.operator_opt_config = MagicMock()
         self.mock_config.operator_opt_config.omni_disable_npu_add_rms_norm = False
         self.config_patch = patch("omni_npu.v1.models.config_loader.loader.model_extra_config", self.mock_config)
+        self.config_patch_loader = patch("omni_npu.layers.npu_rms_norm.model_extra_config", self.mock_config)
         self.config_patch.start()
-        from omni_npu.layers.npu_rms_norm import NPURMSNorm
+        self.config_patch_loader.start()
 
         self.npu_add_rms_norm_mock = MagicMock(side_effect=lambda x, r, w, e: (x.clone(), None, r.clone()))
         self.npu_rms_norm_mock = MagicMock(side_effect=lambda x, w, e: (x.clone(),))
@@ -47,6 +49,7 @@ class TestNPURMSNorm(unittest.TestCase):
         """clear test environment"""
         self.tp_group_patch.stop()
         self.config_patch.stop()
+        self.config_patch_loader.stop()
         self.patch_add.stop()
         self.patch_rms.stop()
         self.patch_quant.stop()
