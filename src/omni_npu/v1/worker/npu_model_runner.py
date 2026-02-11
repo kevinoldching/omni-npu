@@ -17,6 +17,8 @@
 # Adapted from vllm-project/vllm/vllm/worker/gpu_model_runner.py
 #
 
+import importlib
+import sys
 from contextlib import contextmanager, nullcontext
 
 import torch
@@ -41,6 +43,8 @@ from omni_npu.compilation.acl_graph import (ACLGraphWrapper,
 )
 from typing import Optional
 from dataclasses import dataclass
+
+
 @contextmanager
 def switch_torch_device():
     origin_cuda = torch.cuda
@@ -49,6 +53,26 @@ def switch_torch_device():
         yield
     finally:
         torch.cuda = origin_cuda
+
+
+@contextmanager
+def switch_torch_device_specified(switch_tgts: dict):
+    ori_fields = []
+    try:
+        for tgt_obj_str, new_obj in switch_tgts.items():
+            *module_path_strs, func_name = tgt_obj_str.split('.')
+            tgt_module_path = ".".join(module_path_strs)
+            if not (tgt_module := sys.modules.get(tgt_module_path)):
+                tgt_module = importlib.import_module(tgt_module_path)
+
+            ori_fields.append(
+                (tgt_module_path, func_name, getattr(tgt_module, func_name)))
+            setattr(tgt_module, func_name, new_obj)
+        yield
+    finally:
+        for tgt_module, func_name, ori_func in ori_fields:
+            setattr(tgt_module, func_name, ori_func)
+
 
 @dataclass
 class GraphCaptureContext:
@@ -154,5 +178,14 @@ class NPUModelRunner(GPUModelRunner):
 
     def capture_model(self) -> int:
         logger.debug("<<< Capturing model in npu_model_runner")
-        with switch_torch_device():
+
+        # In super.capture_model, torch.cuda cannot run on npu device.
+        # In addition, torch.cuda is required for hardware judgment in the inductor,
+        # the specific functions called in capture_model are switched to torch.npu
+        # insted of switching all functions. 
+        tgt_switch = {
+            "torch.cuda.mem_get_info": torch.npu.mem_get_info,
+            "torch.cuda.synchronize": torch.npu.synchronize
+        }
+        with switch_torch_device_specified(tgt_switch):
             super().capture_model()
