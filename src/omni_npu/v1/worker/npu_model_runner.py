@@ -66,7 +66,7 @@ def switch_torch_device_specified(switch_tgts: dict):
                 tgt_module = importlib.import_module(tgt_module_path)
 
             ori_fields.append(
-                (tgt_module_path, func_name, getattr(tgt_module, func_name)))
+                (tgt_module, func_name, getattr(tgt_module, func_name)))
             setattr(tgt_module, func_name, new_obj)
         yield
     finally:
