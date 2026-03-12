@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import List, Optional, Tuple, ClassVar
 import math
-
+import os
 import torch
 import torch_npu
 
@@ -243,8 +243,8 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
 
         # npu kv rmsnorm not enable, use the default methods
         if (
-            self.kv_sharing_target_layer_name is None
-            and not getattr(model_extra_config.operator_opt_config, 'enable_kv_rmsnorm_rope_cache', False)
+            self.kv_sharing_target_layer_name is None  
+            and not (getattr(model_extra_config.operator_opt_config, 'enable_kv_rmsnorm_rope_cache', False) and "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""))
         ):
             # update kv cache
             slots = attn_metadata.slot_mapping.view(-1, 1)
