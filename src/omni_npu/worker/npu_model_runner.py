@@ -46,6 +46,7 @@ from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from omni_npu.sample.sampler import NPUSamplerV1
 from omni_npu.sample.rejection_sampler import NPURejectionSampler
 from omni_npu.compilation.acl_graph import ACLGraphWrapper, set_graph_params
+from omni_npu.v1.models.config_loader.loader import model_extra_config
 
 
 if TYPE_CHECKING:
@@ -602,8 +603,12 @@ class NPUModelRunner(GPUModelRunner):
             assert num_tokens_padded <= self.max_num_tokens
             model_kwargs = self._init_model_kwargs(num_tokens_padded)
             if self.supports_mm_inputs and not self.model_config.is_encoder_decoder:
-                input_ids = None
-                inputs_embeds = self.inputs_embeds.gpu[:num_tokens_padded]
+                if getattr(model_extra_config.operator_opt_config, "enable_multimodal_embed_graph", False):
+                    input_ids = self.input_ids.gpu[:num_tokens_padded]
+                    inputs_embeds = None
+                else:
+                    input_ids = None
+                    inputs_embeds = self.inputs_embeds.gpu[:num_tokens_padded]
                 model_kwargs = {
                     **model_kwargs,
                     **self._dummy_mm_kwargs(num_reqs),

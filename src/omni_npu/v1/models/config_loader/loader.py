@@ -144,6 +144,7 @@ class ModelOperatorOptConfig:
     enable_dsa: bool=True
 
     omni_disable_npu_add_rms_norm: bool = False
+    enable_multimodal_embed_graph: bool = False
 
 
     def __post_init__(self):
