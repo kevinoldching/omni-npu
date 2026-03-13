@@ -322,7 +322,8 @@ class openpanguPatch(VLLMPatch):
                         device=current_platform.current_device(),
                         dtype=config.torch_dtype,
                     )
-   
+            self.post_weight_load()
+
         def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
             output_dim = getattr(param, "output_dim", None)
 

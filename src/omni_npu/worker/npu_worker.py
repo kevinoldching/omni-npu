@@ -300,7 +300,7 @@ class NPUWorker(WorkerBase):
         return self.model_runner.sample_tokens(grammar_output)
 
     def sleep(self, level: int = 1) -> None:
-
+                
         def GiB(b):
             return b / (1 << 30)
         free_bytes_before_sleep = torch.npu.mem_get_info()[0]

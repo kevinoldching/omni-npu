@@ -264,14 +264,8 @@ class NPUFusedMoE(FusedMoE):
     ) -> bool | None:
         # Some NPU-packed weights are kept transposed in memory for kernels.
         # Temporarily switch to canonical layout for parent loading logic.
-        full_load = loaded_weight.ndim == 3
-        is_weight_transposed = getattr(param, "is_weight_transposed", False)
 
-        if is_weight_transposed and "weight" in weight_name:
-            if full_load:
-                param.data = param.data.transpose(1, 2).contiguous()
-            else:
-                param.data[expert_id] = param.data[expert_id].t().contiguous()
+        self._transpose_if_needed(param)
 
         result = super().weight_loader(
             param=param,
@@ -281,15 +275,15 @@ class NPUFusedMoE(FusedMoE):
             expert_id=expert_id,
             return_success=return_success,
         )
-
-        if is_weight_transposed and "weight" in weight_name:
-            if full_load:
-                param.data = param.data.transpose(1, 2).contiguous()
-            else:
-                param.data[expert_id] = param.data[expert_id].t().contiguous()
+        
+        self._transpose_if_needed(param)
 
         return result
-        
+
+    def _transpose_if_needed(self, param):
+        if getattr(param, "is_weight_transposed", False):
+            param.data = param.data.transpose(1, 2)
+
     def maybe_all_reduce_tensor_model_parallel(self, final_hidden_states: torch.Tensor):
         """With NPU all-to-all, there is no need to perform all-reduce on final hidden states.
         """
