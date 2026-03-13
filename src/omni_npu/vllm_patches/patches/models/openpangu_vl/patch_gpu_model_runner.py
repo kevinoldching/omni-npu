@@ -595,6 +595,7 @@ class GPUModelRunnerPatch(VLLMPatch):
         ECConnectorOutput | None,
     ]:
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        num_reqs = len(scheduler_output.scheduled_cached_reqs.req_ids)
         is_first_rank = get_pp_group().is_first_rank
         is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -605,8 +606,8 @@ class GPUModelRunnerPatch(VLLMPatch):
         if self.supports_mm_inputs and is_first_rank and not is_encoder_decoder:
             # Run the multimodal encoder if any.
             with self.maybe_get_ec_connector_output(
-                    scheduler_output,
-                    encoder_cache=self.encoder_cache,
+                scheduler_output,
+                encoder_cache=self.encoder_cache,
             ) as ec_connector_output:
                 self._execute_mm_encoder(scheduler_output)
                 mm_embeds, is_mm_embed = self._gather_mm_embeddings(scheduler_output)
@@ -614,7 +615,7 @@ class GPUModelRunnerPatch(VLLMPatch):
             # NOTE(woosuk): To unify token ids and soft tokens (vision
             # embeddings), we always use embeddings (rather than token ids)
             # as input to the multimodal model, even when the input is text.
-            if getattr(model_extra_config.operator_opt_config, "enbale_multimodal_embed_graph", False) and num_scheduled_tokens == num_reqs:
+            if getattr(model_extra_config.operator_opt_config, "enable_multimodal_embed_graph", False) and num_scheduled_tokens == num_reqs:
                 input_ids = self.input_ids.gpu[:num_input_tokens]
                 inputs_embeds = None
             else:
@@ -649,8 +650,8 @@ class GPUModelRunnerPatch(VLLMPatch):
             # below).
             token_ids_idx = (
                 self.is_token_ids.gpu[:num_scheduled_tokens]
-                    .nonzero(as_tuple=False)
-                    .squeeze(1)
+                .nonzero(as_tuple=False)
+                .squeeze(1)
             )
             # Some tokens ids may need to become embeds
             if token_ids_idx.numel() > 0:
