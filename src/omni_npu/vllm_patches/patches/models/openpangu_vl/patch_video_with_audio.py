@@ -213,4 +213,4 @@ class GPUModelRunner(VLLMPatch):
 
             return mm_embeds, is_mm_embed
         else:
-            _original_gather_mm_embeddings(self, scheduler_output, shift_computed_tokens)
+            return _original_gather_mm_embeddings(self, scheduler_output, shift_computed_tokens)
