@@ -144,6 +144,7 @@ class ModelOperatorOptConfig:
     enable_dsa: bool=True
 
     omni_disable_npu_add_rms_norm: bool = False
+    disable_npu_top_k_top_p_sample: bool = False
 
 
     def __post_init__(self):

@@ -97,6 +97,7 @@ def _find_patch_dir_fuzzy(model_type: str, models_root: Path) -> Path:
         "qwen3": "qwen",
         "pangupromoe": "openpangu_vl",
         "openpangu_v2": "pangu_sink_swa_mla",
+        "kimi_k25": "kimi"
     }
 
     patch_dir_name = MODEL_PATCH_MAP.get(model_type.lower())

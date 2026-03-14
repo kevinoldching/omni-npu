@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_modular_method import (
     FusedMoEModularMethod,
 )
 from vllm.model_executor.layers.fused_moe.shared_fused_moe import SharedFusedMoE
+from vllm.model_executor.layers.fused_moe.layer import FusedMoeWeightScaleSupported
 
 from omni_npu.layers.utils import named_stream
 from omni_npu.layers.fused_moe.fused_moe import (

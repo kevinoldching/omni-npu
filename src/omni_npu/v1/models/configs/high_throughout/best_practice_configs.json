@@ -151,5 +151,15 @@
                 "config_file":"openpangu_v2/openpangu_v2_bf16_a3_hybrid.json"
             }
         }
+    },
+    {
+        "model": "kimi_k25",
+        "hardware": "A2",
+        "precision": "w4a8c16",
+        "configs":{
+            "hybrid":{
+                "config_file":"kimi/kimi_k25_w4a8c16_a2_hybrid.json"
+            }
+        }
     }
 ]

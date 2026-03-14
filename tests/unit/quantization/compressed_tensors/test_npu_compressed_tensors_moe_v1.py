@@ -269,6 +269,7 @@ def test_apply_experts_int4(monkeypatch):
         w2_weight_int4_scale=torch.ones(2, 4, dtype=torch.int64),
         w13_weight_bias=torch.zeros(2, dtype=torch.float32),
         w2_weight_bias=torch.zeros(2),
+        moe_parallel_config=SimpleNamespace(use_ep=True),
     )
 
     def fake_grouped_matmul(inputs, weights, **kwargs):

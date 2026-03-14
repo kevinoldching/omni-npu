@@ -231,56 +231,115 @@ class NPUCompressedTensorsW4A8Int4MoEMethodV1(NPUCompressedTensorsW4A8Int4MoEMet
     def __init__(self, parent, layer):
         NPUCompressedTensorsW4A8Int4MoEMethod.__init__(self, parent, layer)
         NPUFusedMoEMethodBase.__init__(self)
-        self.apply = NPUCompressedTensorsW8A8Int8MoEMethodV1.apply
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        router_logits: Optional[torch.Tensor],
+        gate: torch.nn.Module,
+        shared_experts: torch.nn.Module,
+        top_k: int,
+        renormalize: bool,
+        use_grouped_topk: bool = False,
+        topk_group: Optional[int] = None,
+        num_expert_group: Optional[int] = None,
+        global_num_experts: int = -1,
+        expert_map: Optional[torch.Tensor] = None,
+        custom_routing_function: Optional[Callable] = None,
+        scoring_func: str = "softmax",
+        routed_scaling_factor: float = 1.0,
+        e_score_correction_bias: Optional[torch.Tensor] = None,
+        apply_router_weight_on_input: bool = False,
+        activation: str = "silu",
+        enable_eplb: bool = False,
+        expert_load_view: Optional[torch.Tensor] = None,
+        logical_to_physical_map: Optional[torch.Tensor] = None,
+        logical_replica_count: Optional[torch.Tensor] = None,
+    ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        # Reuse v1 scheduling/prepare/finalize flow while keeping W4 expert kernel.
+        return NPUCompressedTensorsW8A8Int8MoEMethodV1.apply(
+            self,
+            layer=layer,
+            x=x,
+            router_logits=router_logits,
+            gate=gate,
+            shared_experts=shared_experts,
+            top_k=top_k,
+            renormalize=renormalize,
+            use_grouped_topk=use_grouped_topk,
+            topk_group=topk_group,
+            num_expert_group=num_expert_group,
+            global_num_experts=global_num_experts,
+            expert_map=expert_map,
+            custom_routing_function=custom_routing_function,
+            scoring_func=scoring_func,
+            routed_scaling_factor=routed_scaling_factor,
+            e_score_correction_bias=e_score_correction_bias,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            activation=activation,
+            enable_eplb=enable_eplb,
+            expert_load_view=expert_load_view,
+            logical_to_physical_map=logical_to_physical_map,
+            logical_replica_count=logical_replica_count,
+        )
 
     def apply_experts(self, layer: torch.nn.Module, prepare_permute_result: PreparePermuteResult) -> torch.Tensor:
         hidden_states = prepare_permute_result.hidden_states_sorted_by_experts
         expert_tokens = prepare_permute_result.expert_tokens
-        avg_tokens_per_expert = prepare_permute_result.avg_tokens_per_expert or [0]
         pertoken_scale = prepare_permute_result.dynamic_scale
+        if pertoken_scale.dim() > 1:
+            pertoken_scale = pertoken_scale.reshape(-1)
+            hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+
+        assert layer.moe_parallel_config.use_ep, "W4A8 only support ep"
+
         tuning_config = None
-        # if pertoken_scale.dim() > 1:
-        #     pertoken_scale = pertoken_scale.reshape(-1)
-        #     hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
 
         gate_up_proj = torch_npu.npu_grouped_matmul(
-            [hidden_states], 
-            [layer.w13_weight], 
-            bias=[layer.w13_weight_bias], 
+            [hidden_states],
+            [layer.w13_weight],
+            bias=[layer.w13_weight_bias],
             scale=[layer.w13_weight_int4_scale],
+            offset=None,
+            antiquant_scale=None,
+            antiquant_offset=None,
             per_token_scale=[pertoken_scale],
             group_list=expert_tokens,
-            split_item=3, 
+            activation_input=None,
+            activation_quant_scale=None,
+            activation_quant_offset=None,
+            split_item=3,
             group_type=0,
-            group_list_type=1, 
+            group_list_type=1,
             act_type=0,
-            tuning_config=tuning_config, 
+            tuning_config=tuning_config,
             output_dtype=torch.bfloat16)[0]
 
         fake_scale = torch.ones(layer.w13_weight_int4_scale.shape, dtype=torch.float32, device="npu").view(-1, layer.w13_weight_int4_scale.shape[-1])
         pertoken_scale = torch.ones(pertoken_scale.shape, dtype=torch.float32, device="npu")
         gate_up_proj, pertoken_scale = torch_npu.npu_dequant_swiglu_quant(
-            gate_up_proj, 
+            gate_up_proj,
             weight_scale=fake_scale,
             activation_scale=pertoken_scale,
-            bias=None, 
+            bias=None,
             quant_scale=None,
-            quant_offset=None, 
+            quant_offset=None,
             group_index=expert_tokens,
-            activate_left=True, 
+            activate_left=True,
             quant_mode=1)
 
         hidden_states_experts = torch_npu.npu_grouped_matmul(
-            [gate_up_proj], 
-            [layer.w2_weight], 
+            [gate_up_proj],
+            [layer.w2_weight],
             scale=[layer.w2_weight_int4_scale],
-            per_token_scale=[pertoken_scale], 
+            per_token_scale=[pertoken_scale],
             bias=[layer.w2_weight_bias],
-            group_list=expert_tokens, 
-            split_item=3, 
+            group_list=expert_tokens,
+            split_item=3,
             output_dtype=torch.bfloat16,
             group_type=0,
             group_list_type=1,
             tuning_config=tuning_config)[0]
-        
+
         return hidden_states_experts

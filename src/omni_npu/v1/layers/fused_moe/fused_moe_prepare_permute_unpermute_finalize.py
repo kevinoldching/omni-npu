@@ -281,7 +281,13 @@ class DispatchCombinePrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFina
       x: torch.Tensor,
       topk_ids: torch.Tensor
     ) -> DispatchCombinePreparePermuteResult:
-        if self.moe_quant_config is not None and self.moe_quant_config.use_int8_w8a8:
+        if (
+            self.moe_quant_config is not None
+            and (
+                self.moe_quant_config.use_int8_w8a8
+                or self.moe_quant_config.use_int4_w4a8
+            )
+        ):
             quant_mode = 2  # Dynamic quantization
         else:
             quant_mode = 0  # No quantization

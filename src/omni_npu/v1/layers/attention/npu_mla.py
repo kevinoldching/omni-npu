@@ -258,10 +258,6 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
-        if self.quant_symbol:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-            hidden_states = {'x_int8': hidden_states, 'pertoken_scale': pertoken_scale}
-
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if isinstance(attn_metadata, dict):
@@ -276,10 +272,43 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
                 if self_kv_cache is not None and len(self_kv_cache) > 0:
                     self.attn.populate_sink_kv(self_kv_cache[0], self_kv_cache[1])
 
-        if attn_metadata is None or attn_metadata.prefill is not None:
-            return self._forward_prefill(hidden_states, cos, sin, attn_metadata)
-        else:
-            return self._forward_decode(hidden_states, cos, sin, attn_metadata)
+        has_prefill = attn_metadata is None or attn_metadata.prefill is not None
+        has_decode = attn_metadata is not None and attn_metadata.decode is not None
+
+        # Batch layout: [decode_tokens | prefill_tokens | dp_padding].
+        # When both P and D exist, split by num_decode_tokens; quant each
+        # subset independently to avoid pertoken_scale shape mismatch.
+        n = attn_metadata.num_decode_tokens if has_decode and has_prefill else 0
+        orig_slot_mapping = attn_metadata.slot_mapping if n > 0 else None
+        output = None
+
+        if has_decode:
+            decode_hs = hidden_states[:n] if n > 0 else hidden_states
+            decode_cos = cos[:n] if n > 0 else cos
+            decode_sin = sin[:n] if n > 0 else sin
+            if self.quant_symbol:
+                d_int8, d_scale = torch_npu.npu_dynamic_quant(decode_hs)
+                decode_hs = {'x_int8': d_int8, 'pertoken_scale': d_scale}
+            if n > 0:
+                attn_metadata.slot_mapping = orig_slot_mapping[:n]
+            output = self._forward_decode(decode_hs, decode_cos, decode_sin, attn_metadata)
+
+        if has_prefill:
+            prefill_hs = hidden_states[n:] if n > 0 else hidden_states
+            prefill_cos = cos[n:] if n > 0 else cos
+            prefill_sin = sin[n:] if n > 0 else sin
+            if self.quant_symbol:
+                p_int8, p_scale = torch_npu.npu_dynamic_quant(prefill_hs)
+                prefill_hs = {'x_int8': p_int8, 'pertoken_scale': p_scale}
+            if n > 0:
+                attn_metadata.slot_mapping = orig_slot_mapping[n:]
+            prefill_output = self._forward_prefill(prefill_hs, prefill_cos, prefill_sin, attn_metadata)
+            output = torch.cat([output, prefill_output], dim=0) if output is not None else prefill_output
+
+        if orig_slot_mapping is not None:
+            attn_metadata.slot_mapping = orig_slot_mapping
+
+        return output
 
     def _forward_decode(
         self,
@@ -314,11 +343,18 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
         q_nope = q_nope.view(bsz, 1, self.num_local_heads, -1)
 
         block_num, block_size, _ = kv_cache[0].shape
+        # DP coordination can inflate bsz beyond the real token count tracked
+        # by slot_mapping. npu_kv_rmsnorm_rope_cache requires its input batch
+        # dim to equal slot_mapping.shape[0] (== B*S).
+        real_bsz = attn_metadata.slot_mapping.shape[0]
+        kv_for_cache = kv[:real_bsz] if real_bsz < bsz else kv
+        cos_for_cache = cos[:real_bsz] if real_bsz < bsz else cos
+        sin_for_cache = sin[:real_bsz] if real_bsz < bsz else sin
         k_rope, k_nope, _, _ = torch_npu.npu_kv_rmsnorm_rope_cache(
-            kv.unsqueeze(1).unsqueeze(1),
+            kv_for_cache.unsqueeze(1).unsqueeze(1),
             self.kv_a_layernorm.weight,
-            cos,
-            sin,
+            cos_for_cache,
+            sin_for_cache,
             attn_metadata.slot_mapping,
             kv_cache[1].unsqueeze(2),
             kv_cache[0].unsqueeze(2),
@@ -337,6 +373,12 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
         q_pe = torch_npu.npu_interleave_rope(q_pe, cos, sin) # BNSD
         q_nope = q_nope.view(bsz, self.num_local_heads, self.kv_lora_rank)
         q_pe = q_pe.view(bsz, self.num_local_heads, -1)
+        # In graph mode, decode inputs can be padded. FIA checks that T in query
+        # matches the last element of actual_seq_lengths, so we only feed actual
+        # decode tokens and then pad output back to bsz.
+        num_decode_tokens = int(attn_metadata.decode.query_cumlens[-1])
+        q_nope = q_nope[:num_decode_tokens]
+        q_pe = q_pe[:num_decode_tokens]
 
         if self.param_sink_number > 0:
             query_heads = 1 << (self.num_local_heads - 1).bit_length()
@@ -398,12 +440,18 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
             attn_output = attn_output[:self.num_local_heads]
 
         # Apply UV, (N, B, L) @ W_UV (N, L, V) -> (N, B, V)
-        attn_output = attn_output.view(self.num_local_heads, bsz, self.kv_lora_rank) # adapter BSND_NBSD
+        attn_output = attn_output.view(self.num_local_heads, num_decode_tokens, self.kv_lora_rank) # adapter BSND_NBSD
         attn_output = torch_npu.npu_transpose_batchmatmul(attn_output, self.attn.impl.W_UV, perm_y=(1, 0, 2))
-        attn_output = attn_output.reshape(bsz, 1, -1).view(-1, self.num_local_heads * self.v_head_dim)
+        attn_output = attn_output.reshape(num_decode_tokens, 1, -1).view(-1, self.num_local_heads * self.v_head_dim)
         if self.o_conv is not None:
             attn_output = self.o_conv(attn_output) + attn_output
-        return self.o_proj.forward(attn_output)[0]
+        attn_output = self.o_proj.forward(attn_output)[0]
+
+        if num_decode_tokens < bsz:
+            padded_output = attn_output.new_zeros((bsz, attn_output.shape[-1]))
+            padded_output[:num_decode_tokens] = attn_output
+            return padded_output
+        return attn_output
 
     def _forward_prefill(
         self,
@@ -466,11 +514,23 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
         q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)
         with torch.npu.stream(sub_stream):
             kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
+            # DP coordination can inflate hidden_states.shape[0] beyond the
+            # real token count tracked by slot_mapping.  Only the first
+            # real_num_tokens tokens need their KV written to cache.
+            real_num_tokens = attn_metadata.slot_mapping.shape[0]
+            if real_num_tokens < latent_cache.shape[0]:
+                latent_for_cache = latent_cache[:real_num_tokens]
+                cos_for_cache = cos[:real_num_tokens]
+                sin_for_cache = sin[:real_num_tokens]
+            else:
+                latent_for_cache = latent_cache
+                cos_for_cache = cos
+                sin_for_cache = sin
             _, _, k_pe, kv_a = torch_npu.npu_kv_rmsnorm_rope_cache(
-                latent_cache.view(-1, 1, 1, 576), # bnsd
+                latent_for_cache.view(-1, 1, 1, 576), # bnsd
                 self.kv_a_layernorm.weight,
-                cos.view(-1, 1, 1, self.qk_rope_head_dim),
-                sin.view(-1, 1, 1, self.qk_rope_head_dim),
+                cos_for_cache.view(-1, 1, 1, self.qk_rope_head_dim),
+                sin_for_cache.view(-1, 1, 1, self.qk_rope_head_dim),
                 attn_metadata.slot_mapping,
                 kv_cache[1].unsqueeze(2),
                 kv_cache[0].unsqueeze(2),
