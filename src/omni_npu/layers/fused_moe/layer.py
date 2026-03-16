@@ -267,6 +267,7 @@ class NPUFusedMoE(FusedMoE):
         # Temporarily switch to canonical layout for parent loading logic.
         self._transpose_if_needed(param)
 
+        full_load = loaded_weight.ndim == 3
         if "bias" in weight_name or "int4_scale" in weight_name:
             shard_dim = 0 if "bias" in weight_name else 1
             quant_method = getattr(param, "quant_method", None)
