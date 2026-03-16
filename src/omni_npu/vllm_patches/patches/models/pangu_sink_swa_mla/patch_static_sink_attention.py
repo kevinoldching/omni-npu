@@ -112,23 +112,19 @@ class create_static_sink_attention_backendPatch(VLLMPatch):
                 common_attn_metadata: CommonAttentionMetadata,
                 fast_build: bool = False,
             ) -> AttentionMetadata:
-                common_attn_metadata.seq_lens[:] = (
-                    common_attn_metadata.seq_lens + self.sink_len
-                )
-                common_attn_metadata.seq_lens[
-                    common_attn_metadata.seq_lens == self.sink_len
-                ] = 0
-                common_attn_metadata.max_seq_len = (
-                    common_attn_metadata.max_seq_len + self.sink_len
-                )
-                max_num_blocks = cdiv(common_attn_metadata.max_seq_len, self.block_size)
-                num_reqs = common_attn_metadata.num_reqs
-                self.block_table_with_sink[
-                    :num_reqs, self.num_sink_blocks : self.num_sink_blocks + max_num_blocks
-                ] = common_attn_metadata.block_table_tensor[:, :max_num_blocks]
-                common_attn_metadata.block_table_tensor = self.block_table_with_sink[
-                    :num_reqs
-                ]
+                if common_attn_metadata.block_table_tensor[0, 0] != 1:
+                    max_num_blocks = cdiv(common_attn_metadata.max_seq_len, self.block_size)
+                    num_reqs = common_attn_metadata.num_reqs
+                    self.block_table_with_sink[
+                        :num_reqs, self.num_sink_blocks : self.num_sink_blocks + max_num_blocks
+                    ] = common_attn_metadata.block_table_tensor[:, :max_num_blocks]
+                    common_attn_metadata.block_table_tensor = self.block_table_with_sink[:num_reqs]
+
+                    zero_mask = common_attn_metadata.seq_lens.eq(0)
+                    common_attn_metadata.seq_lens.add_(self.sink_len)
+                    common_attn_metadata.seq_lens.masked_fill_(zero_mask, 0)
+                    common_attn_metadata.max_seq_len += self.sink_len
+
                 return super().build(common_prefix_len, common_attn_metadata, fast_build)
         attn_backend = subclass_attention_backend(
             name_prefix=prefix,
@@ -321,7 +317,6 @@ class StaticSinkAttentionPatch(VLLMPatch):
                 self.attn_backend,
                 sink_len=self.sink_len,
             )
-            # raw impl_cls is <class 'vllm.v1.attention.backends.mla.flashattn_mla.FlashAttnMLAImpl'>
             impl_cls = cast(type[MLAAttentionImpl], self.attn_backend.get_impl_cls())
             self.impl = impl_cls(
                 num_heads=self.num_heads,
