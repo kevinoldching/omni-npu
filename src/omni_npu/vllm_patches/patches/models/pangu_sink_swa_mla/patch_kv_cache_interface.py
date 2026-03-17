@@ -22,6 +22,7 @@ class FullAttentionSpecPatch(VLLMPatch):
         if self.head_size_v is None:
             object.__setattr__(self, "head_size_v", self.head_size)
 
+    @classmethod
     def merge(cls, specs: list[Self]) -> Self:
         """
         Merge a list of FullAttentionSpec objects into a single
@@ -72,7 +73,7 @@ class FullAttentionSpecPatch(VLLMPatch):
         return (
             self.block_size
             * self.num_kv_heads
-            * (self.head_size + self.head_size_v)
+            * (self.head_size + (self.head_size_v or self.head_size))
             * get_dtype_size(self.dtype)
         )
 
