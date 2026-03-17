@@ -135,11 +135,9 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
 
         fake_meta = _Meta()
 
-        fake_opt_cfg = SimpleNamespace(use_omni_cache=False)
         with patch.object(mla_mod.MLACommonMetadataBuilder, "build", return_value=fake_meta), \
-            patch.object(mla_mod.model_extra_config, "operator_opt_config", fake_opt_cfg, create=True), \
              patch.dict(os.environ, {"ENABLE_OMNI_CACHE": "1"}, clear=False): 
-            out = b.build(common_prefix_len=0, common_attn_metadata=MagicMock(), fast_build=False)
+            out = b.build(common_prefix_len=0, common_attn_metadata=fake_meta, fast_build=False)
 
         self.assertIs(out, fake_meta)
         self.assertTrue(torch.equal(out.prefill.seq_lens, torch.tensor([2, 3], dtype=torch.long)))
