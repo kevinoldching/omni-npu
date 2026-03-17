@@ -80,10 +80,18 @@ class DummyStrategyImpl:
 
 
 class DummyNPUFusedMoE:
+    @staticmethod
     def select_experts(
-        self,
-        hidden_states,
-        router_logits
+        router_logits,
+        top_k,
+        use_grouped_topk=False,
+        renormalize=False,
+        topk_group=None,
+        num_expert_group=None,
+        custom_routing_function=None,
+        scoring_func="softmax",
+        routed_scaling_factor=1.0,
+        e_score_correction_bias=None,
     ):
         num_tokens = router_logits.shape[0]
         topk_weights = torch.ones(num_tokens, top_k, dtype=torch.float32)
@@ -118,20 +126,6 @@ class MockMoELayer(torch.nn.Module):
         self.quant_config = object()
         self.gate = None
         self.shared_experts = None
-        self.activation = "silu"
-        self.global_num_experts = -1
-        self.apply_router_weight_on_input = False
-        self.expert_map = None
-
-    def select_experts(
-        self,
-        hidden_states,
-        router_logits
-    ):
-        batch = router_logits.shape[0]
-        weights = torch.ones(batch, self.top_k, dtype=torch.float32)
-        ids = torch.zeros(batch, self.top_k, dtype=torch.int32)
-        return weights, ids
 
 
 @pytest.fixture
@@ -258,8 +252,9 @@ def compressed_moe_module(mock_dependencies):
 
 
 def _make_method(module, layer, has_bias=False):
+    weight_quant = MagicMock()
     parent = SimpleNamespace(moe_parallel_config=layer.moe_parallel_config, has_bias=has_bias)
-    return module.NPUCompressedTensorsW8A8Int8MoEMethod(parent, layer)
+    return module.NPUCompressedTensorsW8A8Int8MoEMethod(weight_quant, parent, layer)
 
 
 def _make_prepare_result(dynamic_scale=None):
@@ -566,4 +561,3 @@ def test_init_eplb_sets_redundant_experts(compressed_moe_module, monkeypatch):
 
     assert method.num_of_redundant_experts == 1
     assert layer.w13_weight.shape[0] == 3
-

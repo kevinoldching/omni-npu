@@ -107,6 +107,13 @@ def npu_attention_classes(monkeypatch):
         "vllm.distributed.device_communicators.shm_object_storage",
         vllm_device_comm_shm_mod)
 
+    vllm_pynccl_allocator_mod = create_mock_modules(
+        "vllm.distributed.device_communicators.pynccl_allocator", True)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.device_communicators.pynccl_allocator",
+        vllm_pynccl_allocator_mod)
+
     vllm_parallel_state_mod = create_mock_modules(
         "vllm.distributed.parallel_state", True)
     fake_dcp = MagicMock()
@@ -258,7 +265,7 @@ class TestNPUAttentionBackendDefaultMetadataBuilder(unittest.TestCase):
         self.assertIsInstance(meta, self.npu_attention_classes['NPUMetadata'])
         self.assertEqual(meta.num_actual_tokens, 20)
         self.assertEqual(meta.num_prefills, 2)
-        self.assertEqual(meta.query_cumlens, [10, 20])
+        self.assertEqual(meta.query_start_loc, [0, 10, 20])
         self.assertEqual(meta.seq_lens, [10, 10])
         self.assertEqual(meta.max_query_len, 10)
 

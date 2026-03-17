@@ -1,3 +1,4 @@
+import pytest
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -356,6 +357,7 @@ class TestNPUMLAInit(unittest.TestCase):
     @patch("omni_npu.v1.layers.attention.npu_mla.ColumnParallelFlashCommLinear")
     @patch("omni_npu.v1.layers.attention.npu_mla.ReplicatedLinear")
     @patch("omni_npu.v1.layers.attention.npu_mla.RMSNorm")
+    @pytest.mark.usefixtures("default_vllm_config")
     def test_init_basic_default_rope(
         self, mock_rms, mock_rep, mock_col, mock_row, mock_rope, mock_attn, mock_tp
     ):
@@ -392,6 +394,7 @@ class TestNPUMLAInit(unittest.TestCase):
     @patch("omni_npu.v1.layers.attention.npu_mla.ColumnParallelFlashCommLinear")
     @patch("omni_npu.v1.layers.attention.npu_mla.ReplicatedLinear")
     @patch("omni_npu.v1.layers.attention.npu_mla.RMSNorm")
+    @pytest.mark.usefixtures("default_vllm_config")
     def test_init_non_default_rope_rewrites_type_and_applies_yarn_scaling(
         self, mock_rms, mock_rep, mock_col, mock_row, mock_rope, mock_attn, mock_mscale, mock_tp
     ):

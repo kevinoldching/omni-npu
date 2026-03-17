@@ -228,6 +228,7 @@ def test_apply_with_gate_and_shared_experts_adds_plugin_output(layer_module, mon
     module, _, context_holder = layer_module
     context_holder.attn_metadata = {}
     method = module.NPUUnquantizedFusedMoEMethod.__new__(module.NPUUnquantizedFusedMoEMethod)
+    method.shared_experts_stream = _DummyStream()
     method.tp_size = 1
     method.tp_rank = 0
     method.select_communication_strategy = MagicMock(return_value=("agrs", _DummyStrategy()))
@@ -285,6 +286,7 @@ def test_apply_shared_experts_reduce_branch(layer_module, monkeypatch):
     module, _, context_holder = layer_module
     context_holder.attn_metadata = {}
     method = module.NPUUnquantizedFusedMoEMethod.__new__(module.NPUUnquantizedFusedMoEMethod)
+    method.shared_experts_stream = _DummyStream()
     method.tp_size = 2
     method.tp_rank = 1
     method.select_communication_strategy = MagicMock(return_value=("all2all", _DummyStrategy()))
