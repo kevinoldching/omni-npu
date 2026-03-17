@@ -116,8 +116,10 @@ class create_static_sink_attention_backendPatch(VLLMPatch):
 
 @register_patch("StaticSinkAttentionPatch", layers)
 class StaticSinkAttentionPatch(VLLMPatch):
-    _attr_names_to_apply = ['StaticSinkAttention']
+    _attr_names_to_apply = ['PanguSinkAttentionBase', 'StaticSinkAttention']
 
+    class PanguSinkAttentionBase:
+        pass
 
     #####patch start: for pangu72B-VL
     class StaticSinkAttention(Attention):
@@ -226,6 +228,7 @@ class StaticSinkAttentionPatch(VLLMPatch):
             return attentionSpec
     #####patch end
     
+    layers.static_sink_attention.PanguSinkAttentionBase = PanguSinkAttentionBase
     layers.static_sink_attention.StaticSinkAttention = StaticSinkAttention
 
 
