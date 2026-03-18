@@ -414,7 +414,7 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
                 batch_size=attn_metadata.num_prefills,
                 kv_cache_dtype=self.kv_cache_dtype,
                 scale=k_scale,
-                seq_starts=prefill_metadata.chunked_context.starts[i],
+                seq_starts=prefill_metadata.chunked_context.starts[i] + self.sink_len,
             )
 
             kv_c_normed = workspace[:toks][..., : self.kv_lora_rank]
@@ -504,7 +504,6 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             kv_cumlens = tnd_cumlens
             
         if self.sink_len > 0:
-            has_context = False
             if self.sliding_window is not None:
                 window_size = self.sliding_window-1
             else:
