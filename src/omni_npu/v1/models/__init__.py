@@ -24,6 +24,9 @@ def register_models():
         "Qwen3VLMoeForConditionalGeneration",
         "omni_npu.v1.models.qwen.qwen3_vl_moe:Qwen3VLMoeForConditionalGeneration")
     ModelRegistry.register_model(
+        "Qwen3NextForCausalLM",
+        "omni_npu.v1.models.qwen.qwen3_next:Qwen3NextForCausalLM")
+    ModelRegistry.register_model(
         "PanguUltraMoEForCausalLM",
         "omni_npu.v1.models.pangu.pangu_ultra_moe:PanguUltraMoEForCausalLM")
     ModelRegistry.register_model(

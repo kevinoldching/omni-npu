@@ -65,6 +65,10 @@ class NPUFusedMoEV1(NPUSharedFusedMoE, PrefetcherBase):
             if num_pads > 0:
                 x = torch.nn.functional.pad(x, (0, 0, 0, num_pads), value=0)
             x = x[tp_rank * t_local: (tp_rank + 1) * t_local]
+            if self.gate is None:
+                if num_pads > 0:
+                    router_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, num_pads), value=0)
+                router_logits = router_logits[tp_rank * t_local: (tp_rank + 1) * t_local]
 
         if model_extra_config.operator_opt_config.enable_prefetch:
             prefetch_moe_fn = getattr(self, "prefetch_moe", None)
