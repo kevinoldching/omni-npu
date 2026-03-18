@@ -98,6 +98,8 @@ class DummyAttnMeta:
     prefill: DummyPrefillMeta | None
     decode: DummyDecodeMeta | None
     slot_mapping: torch.Tensor
+    num_prefills: int
+    num_decodes: int
 
 
 class DummyForwardContext:
@@ -651,6 +653,8 @@ def test_npu_mla_prefill_matches_reference(
         prefill=prefill_meta,
         decode=None,
         slot_mapping=slot_mapping,
+        num_prefills=2,
+        num_decodes=0,
     )
 
     module = _build_module(device, dtype, monkeypatch, attn_metadata)
@@ -712,6 +716,8 @@ def test_npu_mla_decode_matches_reference(
         prefill=None,
         decode=decode_meta,
         slot_mapping=slot_mapping,
+        num_prefills=0,
+        num_decodes=1,
     )
 
     module = _build_module(device, dtype, monkeypatch, attn_metadata)

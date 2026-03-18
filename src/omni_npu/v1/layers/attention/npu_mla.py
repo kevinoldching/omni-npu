@@ -683,12 +683,12 @@ def npu_mla_forward(
     if attn_metadata is None:
         return self._forward_prefill(hidden_states, cos, sin, attn_metadata)
 
-    num_actual_toks = attn_metadata.num_actual_tokens
     has_decode = attn_metadata.num_decodes > 0
     has_prefill = attn_metadata.num_prefills > 0
-    num_decode_tokens = attn_metadata.num_decode_tokens
 
     if has_decode and has_prefill:
+        num_actual_toks = attn_metadata.num_actual_tokens
+        num_decode_tokens = attn_metadata.num_decode_tokens
         prefill_hidden_states = hidden_states[num_decode_tokens:num_actual_toks, ...]
         prefill_cos = cos[num_decode_tokens:num_actual_toks, ...]
         prefill_sin = sin[num_decode_tokens:num_actual_toks, ...]
