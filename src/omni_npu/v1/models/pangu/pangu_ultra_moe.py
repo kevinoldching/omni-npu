@@ -209,7 +209,7 @@ class OpenPanguMoE(nn.Module):
                 prefix=f"{prefix}.experts",
                 scoring_func="sigmoid",
                 # we do scaling outside, set factor to 1.0 to avoid double mul
-                routed_scaling_factor=1.0,
+                routed_scaling_factor=self.routed_scaling_factor,
                 e_score_correction_bias=self.gate.e_score_correction_bias,
                 enable_eplb=self.enable_eplb,
                 num_redundant_experts=self.n_redundant_experts,
@@ -236,13 +236,7 @@ class OpenPanguMoE(nn.Module):
             )
 
         shared_output, final_hidden_states = fused_moe_out
-        if hidden_states.dtype != torch.float16:
-            final_hidden_states *= self.routed_scaling_factor
-        elif self.shared_experts is not None:
-            assert shared_output is not None
-            shared_output *= 1.0 / self.routed_scaling_factor
-        if self.shared_experts is not None:
-            assert shared_output is not None
+        if shared_output is not None:
             final_hidden_states += shared_output
 
         if self.is_sequence_parallel:
