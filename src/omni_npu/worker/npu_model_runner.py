@@ -142,6 +142,10 @@ class NPUModelRunner(GPUModelRunner):
             self.req_cache_map = {self.max_num_reqs + 1: 0}
             self.cache_slot_id = torch.zeros(self.max_num_reqs, 
                                     dtype=torch.long, device=self.device)
+        
+        hf_config = vllm_config.model_config.hf_config
+        if getattr(hf_config, "use_mhc", False) and hasattr(hf_config, "vision_config"):
+            self.inputs_embeds.gpu=self.inputs_embeds.gpu.repeat(1,hf_config.mhc_num_stream)
 
     def _build_conv_context(self, dummy:bool = False):
         forward_context = get_forward_context()
