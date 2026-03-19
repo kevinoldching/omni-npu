@@ -78,8 +78,10 @@ from vllm.model_executor.models.utils import (
 
 from omni_npu.v1.layers.fused_moe.layer import NPUFusedMoEV1
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from omni_npu.v1.models.config_loader.loader import model_extra_config
 
 logger = init_logger(__name__)
+SEQ_SPLIT_LENGTH_BEFORE_ALL_GATHER = 512
 
 
 class Qwen3MoeMLP(nn.Module):
@@ -402,7 +404,33 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = self.mlp(hidden_states)
+
+        # Perform chunk processing for A2 platform during prefill to prevent OOM
+        enable_chunking = False
+        try:
+            is_moe = isinstance(self.mlp, Qwen3MoeSparseMoeBlock)
+            enable_chunking = (is_moe and
+                               model_extra_config is not None and
+                               model_extra_config.task_config.hardware_platform.startswith("A2"))
+        except Exception:
+            enable_chunking = False
+
+        if enable_chunking:
+            local_length = hidden_states.shape[0]
+            # Chunk processing for A2 platform
+            hidden_states_list = hidden_states.split(SEQ_SPLIT_LENGTH_BEFORE_ALL_GATHER)
+            residual_list = residual.split(SEQ_SPLIT_LENGTH_BEFORE_ALL_GATHER)
+            hidden_state_out = []
+            residual_out = []
+            for j in range(len(hidden_states_list)):
+                mlp_output = self.mlp(hidden_states_list[j])
+                hidden_state_out.append(mlp_output)
+                residual_out.append(residual_list[j])
+            hidden_states = torch.cat(hidden_state_out)[:local_length]
+            residual = torch.cat(residual_out)[:local_length]
+        else:
+            hidden_states = self.mlp(hidden_states)
+
         return hidden_states, residual
 
 
