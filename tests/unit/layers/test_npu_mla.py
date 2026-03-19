@@ -86,15 +86,23 @@ class TestNPUMLAForwardRouting(unittest.TestCase):
         m = SimpleNamespace()
         m.prefix = "layers.0"
         m.quant_symbol = False
-        m._forward_prefill = MagicMock(return_value=torch.tensor([1]))
-        m._forward_decode = MagicMock(return_value=torch.tensor([2]))
+        m._forward_prefill = MagicMock(
+            side_effect=lambda hidden_states, *_args, **_kwargs: (
+                hidden_states["x_int8"] if isinstance(hidden_states, dict) else hidden_states
+            ) + 1
+        )
+        m._forward_decode = MagicMock(
+            side_effect=lambda hidden_states, *_args, **_kwargs: (
+                hidden_states["x_int8"] if isinstance(hidden_states, dict) else hidden_states
+            ) + 2
+        )
         m.param_sink_number = 128
         m.param_sink_with_value = True
         m.kv_lora_rank = 512
         m.qk_rope_head_dim = 64
 
-        sink_k_pe = torch.zeros((128, m.kv_lora_rank), dtype=torch.bfloat16)
-        sink_compressed_kv = torch.zeros((128, m.qk_rope_head_dim), dtype=torch.bfloat16)
+        sink_k_pe = torch.zeros((128, m.qk_rope_head_dim), dtype=torch.bfloat16)
+        sink_compressed_kv = torch.zeros((128, m.kv_lora_rank), dtype=torch.bfloat16)
         m.attn = SimpleNamespace(sink_k_pe=sink_k_pe,
             sink_compressed_kv=sink_compressed_kv,
             sink_populated=True,
@@ -110,7 +118,7 @@ class TestNPUMLAForwardRouting(unittest.TestCase):
         fc = SimpleNamespace(attn_metadata=None, virtual_engine=0, no_compile_layers={m.prefix: m}, capturing=False)
         with patch.object(npu_mla_mod, "get_forward_context", return_value=fc):
             out = npu_mla_mod.NPUDeepseekMLAAttention.forward(m, hs, cos, sin)
-        self.assertTrue(torch.equal(out, torch.tensor([1])))
+        self.assertTrue(torch.equal(out, hs + 1))
 
         m._forward_prefill.reset_mock()
         prefill_meta = _make_prefill_meta(3, max_query_len=2)
@@ -120,7 +128,7 @@ class TestNPUMLAForwardRouting(unittest.TestCase):
             virtual_engine=0, no_compile_layers={m.prefix: m}, capturing=False)
         with patch.object(npu_mla_mod, "get_forward_context", return_value=fc):
             out = npu_mla_mod.NPUDeepseekMLAAttention.forward(m, hs, cos, sin)
-        self.assertTrue(torch.equal(out, torch.tensor([1])))
+        self.assertTrue(torch.equal(out, hs + 1))
 
         m._forward_decode.reset_mock()
         decode_meta = _make_decode_meta(2)
@@ -130,7 +138,9 @@ class TestNPUMLAForwardRouting(unittest.TestCase):
             virtual_engine=0, no_compile_layers={m.prefix: m}, capturing=False)
         with patch.object(npu_mla_mod, "get_forward_context", return_value=fc):
             out = npu_mla_mod.NPUDeepseekMLAAttention.forward(m, hs, cos, sin)
-        self.assertTrue(torch.equal(out, torch.tensor([2])))
+        expected = hs.clone()
+        expected[:2] = hs[:2] + 2
+        self.assertTrue(torch.equal(out, expected))
 
     def test_forward_attn_metadata_dict_extracts_prefix(self):
         m = self._make_stub()
@@ -147,7 +157,7 @@ class TestNPUMLAForwardRouting(unittest.TestCase):
         with patch.object(npu_mla_mod, "get_forward_context", return_value=fc):
             out = npu_mla_mod.NPUDeepseekMLAAttention.forward(m, hs, cos, sin)
 
-        self.assertTrue(torch.equal(out, torch.tensor([2])))
+        self.assertTrue(torch.equal(out, hs + 2))
         self.assertEqual(m._forward_decode.call_count, 1)
 
     def test_forward_quant_symbol_wraps_hidden_states(self):
@@ -237,8 +247,8 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
         )
         kv0 = torch.zeros((2, 128, m.kv_lora_rank), dtype=torch.float32)
         kv1 = torch.zeros((2, 128, m.qk_rope_head_dim), dtype=torch.float32)
-        sink_k_pe = torch.zeros((128, m.kv_lora_rank), dtype=torch.bfloat16)
-        sink_compressed_kv = torch.zeros((128, m.qk_rope_head_dim), dtype=torch.bfloat16)
+        sink_k_pe = torch.zeros((128, m.qk_rope_head_dim), dtype=torch.bfloat16)
+        sink_compressed_kv = torch.zeros((128, m.kv_lora_rank), dtype=torch.bfloat16)
         m.attn = SimpleNamespace(impl=impl, kv_cache=[(kv0, kv1)], sink_k_pe=sink_k_pe,
                                 sink_compressed_kv=sink_compressed_kv,
                                 sink_populated=True)
@@ -409,6 +419,37 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
 
         # Verify output shape combines both outputs
         self.assertEqual(out.shape, (num_actual_tokens, m.hidden_size))
+
+    def test_forward_decode_only_slices_to_num_actual_tokens_and_pads_back(self):
+        m = self._make_stub()
+        bs = 5
+        num_actual_tokens = 2
+        hs = torch.randn((bs, m.hidden_size), dtype=torch.float32)
+        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
+        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
+
+        decode_meta = _make_decode_meta(num_actual_tokens)
+        m._forward_decode = MagicMock(return_value=torch.full((num_actual_tokens, m.hidden_size), 3.0))
+        meta = SimpleNamespace(
+            prefill=None,
+            decode=decode_meta,
+            num_actual_tokens=num_actual_tokens,
+            num_decodes=num_actual_tokens,
+            num_prefills=0,
+            num_decode_tokens=num_actual_tokens,
+            slot_mapping=torch.arange(num_actual_tokens, dtype=torch.int64),
+        )
+        fc = SimpleNamespace(attn_metadata=meta, virtual_engine=0, no_compile_layers={m.prefix: m}, capturing=False)
+
+        with patch.object(npu_mla_mod, "get_forward_context", return_value=fc):
+            out = npu_mla_mod.NPUDeepseekMLAAttention.forward(m, hs, cos, sin)
+
+        call_hs = m._forward_decode.call_args[0][0]
+        self.assertEqual(call_hs.shape[0], num_actual_tokens)
+        self.assertEqual(meta.decode.slot_mapping.shape[0], num_actual_tokens)
+        self.assertEqual(tuple(out.shape), tuple(hs.shape))
+        self.assertTrue(torch.equal(out[:num_actual_tokens], torch.full((num_actual_tokens, m.hidden_size), 3.0)))
+        self.assertTrue(torch.equal(out[num_actual_tokens:], hs[num_actual_tokens:]))
 
 
 class TestNPUMLAInit(unittest.TestCase):
