@@ -22,7 +22,7 @@ class NPUAggregateConv(AggregateConv):
         padding: bool = False
     ):
         super().__init__(hidden_size, config, vllm_config, output_parallel, attn_prefix, padding)
-        self.conv_weight = None
+        self.conv_weight = torch.zeros(self.router_sliding_window, self.hidden_size)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
