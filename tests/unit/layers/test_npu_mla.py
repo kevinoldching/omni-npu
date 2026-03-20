@@ -36,7 +36,7 @@ class _FakeLayerNorm:
 
 
 class _FakeAggregateConv:
-    def __call__(self, x, only_prefill=False, force_decode=False):
+    def __call__(self, x, only_prefill=False, force_decode=False, short_prefill=False):
         return x
 
 
