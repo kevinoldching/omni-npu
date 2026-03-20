@@ -5,7 +5,7 @@ import os
 from typing import Any, List, Optional
 
 import torch
-from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
+from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy, QuantizationType
 
 from vllm.model_executor.layers.fused_moe.layer import FusedMoE
 from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase, UnquantizedLinearMethod
@@ -24,10 +24,12 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
 )
 
 from omni_npu.layers.quantization.compressed_tensors.compressed_tensors_moe import \
-    NPUCompressedTensorsW8A8Int8MoEMethod, NPUCompressedTensorsW4A8Int4MoEMethod
+    NPUCompressedTensorsW8A8Int8MoEMethod, NPUCompressedTensorsW4A8Int4MoEMethod, NPUCompressedTensorsW8A8Hif8MoEMethod
 from omni_npu.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import \
     NPUCompressedTensorsW8A8Int8
-    
+from omni_npu.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_hif8 import \
+    NPUCompressedTensorsW8A8Hif8
+
 
 NPU_COMPRESSED_TENSORS = "npu-compressed-tensors"
 
@@ -162,11 +164,19 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
                 return None
 
             if self._is_dynamic_token_w8a8(weight_quant, input_quant, weight_num_bits):
-                return NPUCompressedTensorsW8A8Int8(
-                    strategy=weight_quant.strategy,
-                    is_static_input_scheme=False,
-                    input_symmetric=input_quant.symmetric,
-                )
+                # TODO wjc: int8 & fp8
+                if weight_quant.type == QuantizationType.HIFLOAT:
+                    return NPUCompressedTensorsW8A8Hif8(
+                        strategy=weight_quant.strategy,
+                        is_static_input_scheme=False,
+                        input_symmetric=input_quant.symmetric,
+                    )
+                else:
+                    return NPUCompressedTensorsW8A8Int8(
+                        strategy=weight_quant.strategy,
+                        is_static_input_scheme=False,
+                        input_symmetric=input_quant.symmetric,
+                    )
 
             if self._is_dynamic_token_w4a8_int(weight_quant, input_quant, weight_num_bits):
                 raise NotImplementedError
@@ -213,13 +223,15 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
         )
         weight_num_bits = self._get_weight_num_bits("mlp.experts", weight_quant)
         if self._is_dynamic_token_w8a8(weight_quant, input_quant, weight_num_bits):
+            if weight_quant.type == QuantizationType.HIFLOAT:
+                return NPUCompressedTensorsW8A8Hif8MoEMethod(self, layer)
             return NPUCompressedTensorsW8A8Int8MoEMethod(
                 weight_quant, input_quant, layer)
         elif self._is_dynamic_token_w4a8_int(weight_quant, input_quant, weight_num_bits):
-            layer.weight_num_bits = 4
-            if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
-                from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_moe import NPUCompressedTensorsW4A8Int4MoEMethodV1
-                return NPUCompressedTensorsW4A8Int4MoEMethodV1(self, layer)
+            # layer.weight_num_bits = 4
+            # if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
+            #     from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_moe import NPUCompressedTensorsW4A8Int4MoEMethodV1
+            #     return NPUCompressedTensorsW4A8Int4MoEMethodV1(self, layer)
             return NPUCompressedTensorsW4A8Int4MoEMethod(self, layer)
         else:
             raise RuntimeError(
@@ -228,7 +240,10 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
 
     def get_fc_method(self, layer, layer_name: Optional[str] = None) -> Optional[QuantizeMethodBase]:
         from omni_npu.v1.layers.linear import UnquantizedFlashCommLinearMethod
-        from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear import W8A8Int8FCLinearMethod
+        from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear import (
+            W8A8Int8FCLinearMethod,
+            W8A8Hif8FCLinearMethod,
+        )
 
         if should_ignore_layer(
             layer_name, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
@@ -251,7 +266,44 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
                 return UnquantizedFlashCommLinearMethod()
 
             if self._is_dynamic_token_w8a8(weight_quant, input_quant, weight_num_bits):
-                return W8A8Int8FCLinearMethod(self)
+                if weight_quant.type == QuantizationType.HIFLOAT:
+                    return W8A8Hif8FCLinearMethod(self)
+                else:
+                    return W8A8Int8FCLinearMethod(self)
+
+            if self._is_dynamic_token_w4a8_int(weight_quant, input_quant, weight_num_bits):
+                raise NotImplementedError
+
+        raise NotImplementedError("No compressed-tensors compatible method was found.")
+
+    # TODO wjc: mlp
+    def get_quant_mlp_method(self, layer, layer_name: Optional[str] = None) -> Optional[QuantizeMethodBase]:
+        from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear import (
+            W8A8Int8MlpMethod,
+            W8A8Hif8MlpMethod,
+        )
+        if "Linear" in self.target_scheme_map:
+            matched_target = "Linear"
+        else:
+            raise ValueError(
+                f"Unable to find matching target for {layer_name} in the "
+                "compressed-tensors config."
+            )
+
+        scheme_dict = self.target_scheme_map[matched_target]
+        weight_quant = scheme_dict["weights"]
+        input_quant = scheme_dict["input_activations"]
+        format = self.quant_format
+
+        act_quant_format = is_activation_quantization_format(format)
+        if act_quant_format:
+            weight_num_bits = self._get_weight_num_bits(layer_name, weight_quant)
+
+            if self._is_dynamic_token_w8a8(weight_quant, input_quant, weight_num_bits):
+                if weight_quant.type == QuantizationType.HIFLOAT:
+                    return W8A8Hif8MlpMethod(self)
+                else:
+                    return W8A8Int8MlpMethod(self)
 
             if self._is_dynamic_token_w4a8_int(weight_quant, input_quant, weight_num_bits):
                 raise NotImplementedError
@@ -278,9 +330,8 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
         if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
             from omni_npu.v1.layers.fused_mlp.layer import FusedMLP
             from omni_npu.v1.layers.linear import FlashCommLinearBase
-            from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear import W8A8Int8MlpMethod
             if isinstance(layer, FlashCommLinearBase):
                 return self.get_fc_method(layer, prefix)
             if isinstance(layer, FusedMLP):
-                return W8A8Int8MlpMethod(self)
+                return self.get_quant_mlp_method(layer, prefix)
         return None

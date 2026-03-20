@@ -16,3 +16,6 @@ coverage.xml
 .tox/
 .nox/
 *.egg-info
+.vscode/
+CLAUDE.md
+.claude/

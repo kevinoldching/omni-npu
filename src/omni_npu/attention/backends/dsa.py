@@ -92,6 +92,7 @@ class NPUDSAPrefillMetadata(MLACommonPrefillMetadata):
 class NPUDSADecodeMetadata(MLACommonDecodeMetadata):
     query_cumlens: torch.Tensor
     mc2_mask: torch.Tensor = None
+    num_accepted_tokens: torch.Tensor | None = None  # shape: [batch,]
 
 
 @dataclass
@@ -152,12 +153,18 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        num_accepted_tokens: torch.Tensor | None = None,  # Additional parameter for speculative decoding
+        num_decode_draft_tokens_cpu: torch.Tensor | None = None, 
     ) -> NPUDSAMetadata:
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         if metadata.decode is not None and self.vllm_config.kv_transfer_config is not None:
             # for pd-mixed, TP is used, no need to use mc2_mask
             metadata.decode.mc2_mask = self._generate_activate_mask(metadata.num_actual_tokens)
             metadata.slot_mapping = self._align_slot_mapping(metadata.slot_mapping, metadata.num_reqs)
+
+        # Add speculative decoding metadata
+        if metadata.decode is not None and num_accepted_tokens is not None:
+            metadata.decode.num_accepted_tokens = num_accepted_tokens
 
         if metadata.prefill is not None:
             metadata.prefill.query_cumlens = torch.cumsum(metadata.prefill.query_start_loc[1:] - metadata.prefill.query_start_loc[:-1], dim=0)

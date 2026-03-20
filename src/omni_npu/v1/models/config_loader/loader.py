@@ -51,8 +51,10 @@ def load_model_extra_config(model_config, vllm_config, scheduler_config):
         hardware_platform = "A2"
     elif device_name.startswith("Ascend910"):
         hardware_platform = "A3"
+    elif device_name.startswith("Ascend950"):
+        hardware_platform = "A5"
     else:
-        raise ValueError(f"Unsupported device: {device_name}. Only Ascend910/Ascend910B are supported.")
+        raise ValueError(f"Unsupported device: {device_name}. Only Ascend910/Ascend910B/Ascend950 are supported.")
     
     update_task_config(
         model_name = model_name,

@@ -100,7 +100,14 @@ def fused_experts_tp(
     if layer.quant_config is None:
         pertoken_scale = None
     else:
-        sorted_tokens, pertoken_scale = torch_npu.npu_dynamic_quant(sorted_tokens)
+        moe_quant_config = getattr(layer.quant_method, 'moe_quant_config', None)
+        if moe_quant_config is not None and moe_quant_config.use_fp8_w8a8:
+            pertoken_scale = torch.ones(
+                (sorted_tokens.shape[0],), dtype=torch.float32, device=sorted_tokens.device
+            )
+            sorted_tokens = torch_npu.npu_dtype_cast(sorted_tokens, torch_npu.hifloat8).view(dtype=torch.int8)
+        else:
+            sorted_tokens, pertoken_scale = torch_npu.npu_dynamic_quant(sorted_tokens)
 
     out = _apply_experts(layer, sorted_tokens, expert_tokens, pertoken_scale)
     

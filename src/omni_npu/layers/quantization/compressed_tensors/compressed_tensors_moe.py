@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-from typing import Optional, Callable, Union, Dict
 import os
+from typing import Optional, Callable, Union, Dict
 
 import torch
 import torch_npu
+
+from compressed_tensors.quantization import QuantizationStrategy
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -15,12 +17,18 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
     get_tensor_model_parallel_world_size,
     get_tensor_model_parallel_rank,
-    get_dp_group
+    get_dp_group,
+    get_world_group,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import CompressedTensorsW8A8Int8MoEMethod
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+    CompressedTensorsW8A8Int8MoEMethod,
+    CompressedTensorsMoEMethod,
+)
 from vllm.model_executor.layers.fused_moe.layer import FusedMoeWeightScaleSupported
-from vllm.distributed import get_world_group
+from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config, FusedMoEQuantConfig
+
 
 from omni_npu.layers.fused_moe.layer import NPUFusedMoE
 from omni_npu.layers.fused_moe.fused_moe import fused_experts_tp
@@ -509,6 +517,7 @@ class NPUCompressedTensorsW4A8Int4MoEMethod(NPUCompressedTensorsW8A8Int8MoEMetho
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ):
+        # TODO: int4_w4a8_moe_quant_config not set in vllm 0.14.0, fix when int4 MoE is needed
         return int4_w4a8_moe_quant_config(
             w1_scale=layer.w13_weight_int4_scale,
             w2_scale=layer.w2_weight_int4_scale,
@@ -558,3 +567,396 @@ class NPUCompressedTensorsW4A8Int4MoEMethod(NPUCompressedTensorsW8A8Int8MoEMetho
                                                   group_list_type=1, tuning_config=tuning_config)[0]
 
         return out_hidden
+
+
+class NPUCompressedTensorsW8A8Hif8MoEMethod(CompressedTensorsMoEMethod, NPUFusedMoEMethodBase):
+    all2all_threshold: int = 64
+    def __init__(
+        self,
+        parent,
+        layer,
+    ):
+        # super().__init__(parent, layer.moe_config)
+        CompressedTensorsMoEMethod.__init__(self, layer.moe_config)
+        self.init_base(parent, layer.moe_config)
+        
+        self.init_eplb(layer)
+
+        NPUFusedMoEMethodBase.__init__(self)
+        self.tp_size = get_tensor_model_parallel_world_size() 
+        self.tp_rank = get_tensor_model_parallel_rank() 
+        self.shared_experts_stream = named_stream("shared_experts_stream") 
+
+    def init_base(
+        self,
+        quant_config: "CompressedTensorsConfig",  # type: ignore # noqa E501
+        moe: FusedMoEConfig,
+        layer_name: str | None = None,
+    ):
+        self.quant_config = quant_config
+        self.weight_quant = self.quant_config.target_scheme_map["Linear"].get("weights")
+        self.input_quant = self.quant_config.target_scheme_map["Linear"].get(
+            "input_activations"
+        )
+
+        per_tensor = (
+            self.weight_quant.strategy == QuantizationStrategy.TENSOR
+            and self.input_quant.strategy == QuantizationStrategy.TENSOR
+        )
+        per_channel = (
+            self.weight_quant.strategy == QuantizationStrategy.CHANNEL
+            and self.input_quant.strategy == QuantizationStrategy.TOKEN
+        )
+        if not (per_tensor or per_channel):
+            raise ValueError(
+                    "For Hif8 Fused MoE layers, we require either per tensor or"
+                    " channelwise, dynamic per token quantization. Found "
+                    f"{self.weight_quant}, {self.input_quant}"
+                )
+
+    def init_eplb(self, layer):
+        self.enable_eplb = layer.enable_eplb
+        self.n_routed_experts = layer.moe_config.num_experts
+        self.prefix = layer.layer_name
+        self.vllm_config = get_current_vllm_config().model_config.hf_config
+        self.num_of_redundant_experts = 0
+        if self.enable_eplb:
+            from omni_placement.omni_planner import OmniPlanner
+            self.planner = OmniPlanner(config_file=None,
+                            device="npu",
+                            rank=get_world_group().rank_in_group,
+                            world_size=get_world_group().world_size,
+                            num_experts=self.n_routed_experts,
+                            num_redundancy_shared_expert_rank=0)
+            self.moe_layer_idx = OmniPlanner.get_deepseek_v3_moe_layer_idx(self.prefix, self.vllm_config.first_k_dense_replace)
+            self.expert_mapping = self.planner.expert_mapping_on_current_layer(self.moe_layer_idx)
+            self.num_of_redundant_experts = self.planner.get_num_of_redundant_experts(moe_layer_idx=self.moe_layer_idx,
+                                                                                      num_expert_per_device_origin=layer.local_num_experts,
+                                                                                      rank_device=get_world_group().rank_in_group)
+
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        params_dtype = torch.uint8
+        num_experts = num_experts + self.num_of_redundant_experts
+        # WEIGHTS
+        w13_weight = torch.nn.Parameter(
+            torch.empty(
+                num_experts,
+                2 * intermediate_size_per_partition,
+                hidden_size,
+                dtype=params_dtype,
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight", w13_weight)
+        set_weight_attrs(w13_weight, extra_weight_attrs)
+
+        w2_weight = torch.nn.Parameter(
+            torch.empty(
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                dtype=params_dtype,
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight", w2_weight)
+        set_weight_attrs(w2_weight, extra_weight_attrs)
+        
+        # WEIGHT_SCALES
+        w13_weight_scale = torch.nn.Parameter(
+            torch.ones(
+                num_experts, 2 * intermediate_size_per_partition, 1, dtype=torch.float32
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight_scale", w13_weight_scale)
+        w2_weight_scale = torch.nn.Parameter(
+            torch.ones(num_experts, hidden_size, 1, dtype=torch.float32),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight_scale", w2_weight_scale)
+        # Add PER-CHANNEL quantization for FusedMoE.weight_loader.
+        extra_weight_attrs.update(
+            {"quant_method": FusedMoeWeightScaleSupported.CHANNEL.value}
+        )
+        set_weight_attrs(w13_weight_scale, extra_weight_attrs)
+        set_weight_attrs(w2_weight_scale, extra_weight_attrs)
+        
+        # INPUT_SCALES
+        assert self.input_quant.dynamic
+        layer.w13_input_scale = None
+        layer.w2_input_scale = None
+
+        # WEIGHT_OFFSETS
+        w13_weight_offset = torch.nn.Parameter(
+            torch.zeros(num_experts,
+                        2 * intermediate_size_per_partition,
+                        1,
+                        dtype=torch.float32
+                        if params_dtype == torch.float16 else torch.bfloat16),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight_offset", w13_weight_offset)
+        w2_weight_offset = torch.nn.Parameter(
+            torch.zeros(num_experts,
+                        hidden_size,
+                        1,
+                        dtype=torch.float32
+                        if params_dtype == torch.float16 else torch.bfloat16),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight_offset", w2_weight_offset)
+        set_weight_attrs(w13_weight_offset, extra_weight_attrs)
+        set_weight_attrs(w2_weight_offset, extra_weight_attrs)
+
+        if self.moe.has_bias:
+            w13_bias = torch.nn.Parameter(
+                torch.zeros(num_experts,
+                            2 * intermediate_size_per_partition,
+                            dtype=torch.bfloat16),
+                requires_grad=False,
+            )
+            layer.register_parameter("w13_bias", w13_bias)
+            w2_bias = torch.nn.Parameter(
+                torch.zeros(num_experts,
+                            hidden_size,
+                            dtype=torch.bfloat16),
+                requires_grad=False,
+            )
+            layer.register_parameter("w2_bias", w2_bias)
+            set_weight_attrs(w13_bias, extra_weight_attrs)
+            set_weight_attrs(w2_bias, extra_weight_attrs)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.w13_weight = torch.nn.Parameter(layer.w13_weight.transpose(1, 2).contiguous(), requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(layer.w2_weight.transpose(1, 2).contiguous(), requires_grad=False)
+        
+        # layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 29)
+        # layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, 29)
+
+        layer.w13_weight_scale = torch.nn.Parameter(layer.w13_weight_scale.to(torch.float32).squeeze(-1), requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(layer.w2_weight_scale.to(torch.float32).squeeze(-1), requires_grad=False)
+
+    def get_fused_moe_quant_config(self, layer: torch.nn.Module) -> Optional[FusedMoEQuantConfig]:
+        return fp8_w8a8_moe_quant_config(
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            a1_scale=None,
+            a2_scale=None,
+            per_act_token_quant=True,
+        )
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        top_k: int,
+        renormalize: bool,
+        use_grouped_topk: bool = False,
+        topk_group: Optional[int] = None,
+        num_expert_group: Optional[int] = None,
+        global_num_experts: int = -1,
+        expert_map: Optional[torch.Tensor] = None,
+        custom_routing_function: Optional[Callable] = None,
+        scoring_func: str = "softmax",
+        routed_scaling_factor: float = 1.0,
+        e_score_correction_bias: Optional[torch.Tensor] = None,
+        apply_router_weight_on_input: bool = False,
+        activation: str = "silu",
+        enable_eplb: bool = False,
+        expert_load_view: Optional[torch.Tensor] = None,
+        logical_to_physical_map: Optional[torch.Tensor] = None,
+        logical_replica_count: Optional[torch.Tensor] = None,
+    ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        # TODO: Support TP-only mode
+        if not layer.moe_parallel_config.use_ep:
+            return fused_experts_tp(
+                layer=layer,
+                x=x_slice,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+            )
+
+        orig_num_tokens = hidden_states.shape[0]
+        strategy, strategy_impl = self.select_communication_strategy(orig_num_tokens)
+
+        is_need_slice = self.tp_size > 1 and (strategy == "all2all" or strategy == "dispatch_combine")
+        x_slice = hidden_states
+        if is_need_slice:
+            padded_num_tokens = -(orig_num_tokens // -self.tp_size) * self.tp_size
+            local_num_tokens = padded_num_tokens // self.tp_size
+            num_pads = padded_num_tokens - orig_num_tokens
+
+            if num_pads > 0:
+                x_slice = torch.nn.functional.pad(
+                    x_slice, (0, 0, 0, num_pads), value=0
+                )
+
+            start = self.tp_rank * local_num_tokens
+            end = (self.tp_rank + 1) * local_num_tokens
+            x_slice = x_slice[start:end]
+
+        if layer.gate is not None:
+            router_logits, _ = layer.gate(x_slice)
+        else:
+            assert router_logits is not None, "Expected gate or router_logits must be provided."
+            if is_need_slice:
+                if num_pads > 0:
+                    router_logits = torch.nn.functional.pad(
+                        router_logits, (0, 0, 0, num_pads), value=0
+                    )
+                router_logits = router_logits[start:end]
+
+        topk_weights, topk_ids = NPUFusedMoE.select_experts(
+            router_logits=router_logits,
+            top_k=top_k,
+            use_grouped_topk=use_grouped_topk,
+            renormalize=renormalize,
+            topk_group=topk_group,
+            num_expert_group=num_expert_group,
+            custom_routing_function=custom_routing_function,
+            scoring_func=scoring_func,
+            routed_scaling_factor=routed_scaling_factor,
+            e_score_correction_bias=e_score_correction_bias,
+        )
+        if enable_eplb:
+            _, topk_ids, _ = self.planner.plan(
+                layer_idx_moe=self.moe_layer_idx,
+                tokens=x_slice,
+                token_expert_ids=topk_ids,
+                token_expert_scores=topk_weights,
+                top_k=top_k,
+                expert_mapping=self.expert_mapping,
+            )
+            layer.planner = self.planner
+            layer.moe_layer_idx = self.moe_layer_idx
+
+        prepare_permute_result = self.apply_prepare_permute(
+            strategy_impl, layer, x_slice, topk_ids
+        )
+
+        if enable_eplb:
+            self.planner.record_activation(self.moe_layer_idx, prepare_permute_result.expert_tokens, support_multi_stream=False)
+
+        use_grouped_matmul_finalize_routing = (strategy == "agrs" and prepare_permute_result.row_idx_type == 1)
+        output = self.apply_experts(
+            layer=layer,
+            prepare_permute_result=prepare_permute_result,
+            activation=activation,
+            use_grouped_matmul_finalize_routing=use_grouped_matmul_finalize_routing
+        )
+
+        shared_output = None
+        if layer.shared_experts is not None:
+            cur_stream = torch.npu.current_stream()
+            self.shared_experts_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.shared_experts_stream):
+                if layer.shared_experts.gate_up_proj.tp_size > 1:
+                    shared_output = layer.shared_experts(hidden_states)
+                else:
+                    shared_output = layer.shared_experts(x_slice)
+
+        routed_output = self.apply_unpermute_finalize(
+            strategy_impl,
+            layer,
+            output,
+            topk_ids,
+            topk_weights,
+            prepare_permute_result,
+        )
+
+        if layer.shared_experts is not None:
+            cur_stream.wait_stream(self.shared_experts_stream)
+            if layer.shared_experts.gate_up_proj.tp_size > 1:
+                shared_output = tensor_model_parallel_all_reduce(shared_output)
+            if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
+                routed_output = routed_output + shared_output
+
+        if is_need_slice:
+            routed_output = tensor_model_parallel_all_gather(routed_output, dim=0)[:orig_num_tokens]
+
+        if shared_output is not None:
+            return shared_output, routed_output
+        return routed_output
+
+    def apply_experts(
+        self,
+        layer: torch.nn.Module,
+        prepare_permute_result: PreparePermuteResult,
+        activation: str = "silu",
+        use_grouped_matmul_finalize_routing: bool = False
+    ) -> torch.Tensor:
+        hidden_states = prepare_permute_result.hidden_states_sorted_by_experts
+        expert_tokens = prepare_permute_result.expert_tokens
+        avg_tokens_per_expert = prepare_permute_result.avg_tokens_per_expert or [0]
+        pertoken_scale = prepare_permute_result.dynamic_scale
+        if pertoken_scale.dim() > 1:
+            pertoken_scale = pertoken_scale.reshape(-1)
+            hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+
+        gate_up_proj = torch_npu.npu_grouped_matmul(
+            [hidden_states],
+            [layer.w13_weight],
+            bias=None,
+            scale=[layer.w13_weight_scale],
+            per_token_scale=[pertoken_scale],
+            group_list=expert_tokens,
+            split_item=3,
+            output_dtype=torch.bfloat16,
+            group_type=0,
+            x_dtype=torch_npu.hifloat8,
+            weight_dtype=torch_npu.hifloat8,
+            group_list_type=1)[0]
+
+        quant_scale = torch.ones(
+            (expert_tokens.shape[0], layer.w13_weight_scale.shape[-1] // 2),
+            dtype=torch.float32,
+            device=current_platform.device_type
+        )
+        # TODO wjc: not dequant here.
+        intermediate_hidden_states, pertoken_scale = torch_npu.npu_dequant_swiglu_quant(
+            gate_up_proj,
+            weight_scale=None,
+            activation_scale=None,
+            bias=None,
+            quant_offset=None,
+            quant_scale=quant_scale,
+            group_index=expert_tokens,
+            activate_left=True,
+            quant_mode=1,
+            dst_type=torch_npu.hifloat8,
+            round_mode=1)
+
+        if use_grouped_matmul_finalize_routing:
+            return intermediate_hidden_states, pertoken_scale
+
+        hidden_states_experts = torch_npu.npu_grouped_matmul(
+            [intermediate_hidden_states],
+            [layer.w2_weight],
+            scale=[layer.w2_weight_scale],
+            per_token_scale=[pertoken_scale],
+            bias=None,
+            group_list=expert_tokens,
+            split_item=3,
+            output_dtype=torch.bfloat16,
+            group_type=0,
+            x_dtype=torch_npu.hifloat8,
+            weight_dtype=torch_npu.hifloat8,
+            group_list_type=1,
+            tuning_config=avg_tokens_per_expert)[0]
+
+        return hidden_states_experts
+
+    @property
+    def supports_eplb(self) -> bool:
+        return True

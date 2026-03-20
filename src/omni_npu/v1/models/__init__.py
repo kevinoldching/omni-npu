@@ -1,7 +1,14 @@
 from vllm import ModelRegistry
+from transformers import AutoConfig
+from transformers.configuration_utils import PretrainedConfig
 
+class PanguV2MoEConfig(PretrainedConfig):
+    model_type = "pangu_v2_moe"          # config.json
+    keys_to_ignore_at_inference = ["past_key_values"]
 
 def register_models():
+    AutoConfig.register("pangu_v2_moe", PanguV2MoEConfig)
+
     ModelRegistry.register_model(
         "DeepseekV32ForCausalLM",
         "omni_npu.v1.models.deepseek.deepseek_v3:DeepseekV3ForCausalLM")
@@ -11,6 +18,9 @@ def register_models():
     ModelRegistry.register_model(
         "DeepSeekMTPModel",
         "omni_npu.v1.models.deepseek.deepseek_mtp:DeepSeekMTP")
+    ModelRegistry.register_model(
+        "Qwen2ForCausalLM",
+        "omni_npu.v1.models.qwen.qwen2:Qwen2ForCausalLM")
     ModelRegistry.register_model(
         "Qwen3ForCausalLM",
         "omni_npu.v1.models.qwen.qwen3:Qwen3ForCausalLM")
@@ -41,7 +51,13 @@ def register_models():
     ModelRegistry.register_model(
         "PanguProMoEV2ForCausalLM",
         "omni_npu.v1.models.pangu.pangu_pro_moe:PanguProMoEV2ForCausalLM")
-
+    ModelRegistry.register_model(
+        "PanguV2MoEForCausalLM",
+        "omni_npu.v1.models.pangu.pangu_v2_moe:PanguV2MoEForCausalLM")
+    ModelRegistry.register_model(
+        "PanguV2MTPModel",
+        "omni_npu.v1.models.pangu.pangu_v2_moe_mtp:PanguV2MTP")
+        
     import os
 
     if (
