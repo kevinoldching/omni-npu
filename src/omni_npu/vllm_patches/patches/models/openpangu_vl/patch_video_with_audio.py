@@ -111,14 +111,26 @@ class GPUModelRunner(VLLMPatch):
         scheduler_output: "SchedulerOutput",
         shift_computed_tokens: int = 0,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        # Ensure multimodal attributes are initialized before calling original method
+        if not hasattr(self, 'is_mm_embed_idx'):
+            self.is_mm_embed_idx = 0
+        if not hasattr(self, 'is_mm_embed_buffers'):
+            self.is_mm_embed_buffers = [
+                self._make_buffer(self.max_num_tokens, dtype=torch.bool),
+                self._make_buffer(self.max_num_tokens, dtype=torch.bool),
+            ]
         start_pos_list = [mm_feature.mm_position.offset 
                             for req_id in self.input_batch.req_ids 
                                 for mm_feature in self.requests[req_id].mm_features]
         if(len(start_pos_list) > len(set(start_pos_list))):
             total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+            # Swap to the other buffer to avoid race condition with previous
+            # iteration's async copy that may still be reading from CPU.
+            self.is_mm_embed_idx = 1 - self.is_mm_embed_idx
+            is_mm_embed_buf = self.is_mm_embed_buffers[self.is_mm_embed_idx]
 
             mm_embeds = list[torch.Tensor]()
-            is_mm_embed = self.is_mm_embed.cpu
+            is_mm_embed = is_mm_embed_buf.cpu
             is_mm_embed[:total_num_scheduled_tokens] = False
 
             req_start_idx = 0
@@ -158,6 +170,13 @@ class GPUModelRunner(VLLMPatch):
                         num_encoder_tokens,
                     )
                     assert start_idx < end_idx
+                    curr_embeds_start, curr_embeds_end = (
+                        pos_info.get_embeds_indices_in_range(start_idx, end_idx)
+                    )
+                    # If there are no embeddings in the current range, we skip
+                    # gathering the embeddings.
+                    if curr_embeds_start == curr_embeds_end:
+                        continue
 
                     mm_hash = mm_feature.identifier
                     encoder_output = self.encoder_cache.get(mm_hash, None)
@@ -165,24 +184,26 @@ class GPUModelRunner(VLLMPatch):
 
                     if (is_embed := pos_info.is_embed) is not None:
                         is_embed = is_embed[start_idx:end_idx]
+                        if start_pos == pre_start_pos:
+                            mm_embeds_item = torch.zeros((len(is_embed), encoder_output.shape[1]), dtype=encoder_output.dtype, device=encoder_output.device)
+                            mm_embeds_item[is_embed] = encoder_output[curr_embeds_start:curr_embeds_end]
+                            mm_embeds_item[pre_is_embed] = mm_embeds_req[-1]
+                            is_embed = is_embed | pre_is_embed
+                            mm_embeds_item = mm_embeds_item[is_embed]
+                            mm_embeds_req.pop(-1)
+                        else:
+                            mm_embeds_item = encoder_output[curr_embeds_start:curr_embeds_end]
+                    else:
+                        mm_embeds_item = encoder_output[start_idx:end_idx]
 
-                    if start_pos == pre_start_pos:
-                        encoder_output[start_idx:end_idx][pre_is_embed] = mm_embeds_req[-1]
-                        is_embed = is_embed | pre_is_embed
-                        mm_embeds_req.pop(-1)
-                    
                     req_start_pos = req_start_idx + start_pos - num_computed_tokens
                     is_mm_embed[req_start_pos + start_idx : req_start_pos + end_idx] = (
                         True if is_embed is None else is_embed
                     )
 
-                    mm_embeds_item = gather_mm_placeholders(
-                        encoder_output[start_idx:end_idx],
-                        is_embed=is_embed,
-                    )
-                    mm_embeds_req.append(mm_embeds_item)
                     pre_start_pos = start_pos
                     pre_is_embed = is_embed
+                    mm_embeds_req.append(mm_embeds_item)
 
                 if self.is_multimodal_pruning_enabled and self.uses_mrope:
                     assert req_state.mrope_positions is not None
@@ -201,7 +222,7 @@ class GPUModelRunner(VLLMPatch):
                 mm_embeds.extend(mm_embeds_req)
                 req_start_idx += num_scheduled_tokens
 
-            is_mm_embed = self.is_mm_embed.copy_to_gpu(total_num_scheduled_tokens)
+            is_mm_embed = is_mm_embed_buf.copy_to_gpu(total_num_scheduled_tokens)
 
             if should_sync_mrope_positions:
                 self._calc_mrope_positions(scheduler_output)
@@ -213,12 +234,5 @@ class GPUModelRunner(VLLMPatch):
 
             return mm_embeds, is_mm_embed
         else:
-            # Ensure multimodal attributes are initialized before calling original method
-            if not hasattr(self, 'is_mm_embed_idx'):
-                self.is_mm_embed_idx = 0
-            if not hasattr(self, 'is_mm_embed_buffers'):
-                self.is_mm_embed_buffers = [
-                    self._make_buffer(self.max_num_tokens, dtype=torch.bool),
-                    self._make_buffer(self.max_num_tokens, dtype=torch.bool),
-                ]
+            
             return _original_gather_mm_embeddings(self, scheduler_output, shift_computed_tokens)
