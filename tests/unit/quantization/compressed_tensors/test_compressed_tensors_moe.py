@@ -632,3 +632,105 @@ def test_init_eplb_sets_redundant_experts(compressed_moe_module, monkeypatch):
 
     assert method.num_of_redundant_experts == 1
     assert layer.w13_weight.shape[0] == 3
+
+
+def _npu_to_cpu(monkeypatch):
+    """Redirect torch.ones/torch.zeros device='npu' to 'cpu' for CI without NPU."""
+    _orig_ones = torch.ones
+    _orig_zeros = torch.zeros
+
+    def _ones(*args, **kwargs):
+        if kwargs.get("device") == "npu":
+            kwargs["device"] = "cpu"
+        return _orig_ones(*args, **kwargs)
+
+    def _zeros(*args, **kwargs):
+        if kwargs.get("device") == "npu":
+            kwargs["device"] = "cpu"
+        return _orig_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "ones", _ones)
+    monkeypatch.setattr(torch, "zeros", _zeros)
+
+
+@pytest.mark.unit
+def test_w4a8_apply_experts_calls_grouped_matmul_and_swiglu(compressed_moe_module, monkeypatch):
+    """Test that W4A8 apply_experts calls gate_up matmul, dequant_swiglu_quant, and down matmul."""
+    _npu_to_cpu(monkeypatch)
+    module = compressed_moe_module
+    torch_npu = sys.modules["torch_npu"]
+
+    gate_up_out = torch.randn(3, 8)
+    swiglu_out = torch.randn(3, 4)
+    swiglu_scale = torch.ones(3)
+    down_out = torch.randn(3, 4)
+
+    torch_npu.npu_grouped_matmul = MagicMock(side_effect=[[gate_up_out], [down_out]])
+    torch_npu.npu_dequant_swiglu_quant = MagicMock(return_value=(swiglu_out, swiglu_scale))
+
+    W4A8 = module.NPUCompressedTensorsW4A8Int4MoEMethod
+    method = W4A8.__new__(W4A8)
+
+    layer = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(use_ep=True),
+        w13_weight=torch.randn(2, 4, 4),
+        w13_weight_bias=torch.zeros(2, 8),
+        w13_weight_int4_scale=torch.ones(2, 1, 8, dtype=torch.int64),
+        w2_weight=torch.randn(2, 4, 4),
+        w2_weight_bias=torch.zeros(2, 4),
+        w2_weight_int4_scale=torch.ones(2, 1, 4, dtype=torch.int64),
+    )
+
+    prepare_result = SimpleNamespace(
+        hidden_states_sorted_by_experts=torch.randn(3, 4),
+        expert_tokens=torch.tensor([2, 1], dtype=torch.int64),
+        dynamic_scale=torch.ones(3),
+    )
+
+    result = method.apply_experts(layer, prepare_result)
+
+    assert torch_npu.npu_grouped_matmul.call_count == 2
+    assert torch_npu.npu_dequant_swiglu_quant.call_count == 1
+    assert result is down_out
+
+
+@pytest.mark.unit
+def test_w4a8_apply_experts_finalize_routing_returns_intermediate(compressed_moe_module, monkeypatch):
+    """W4A8 apply_experts ignores use_grouped_matmul_finalize_routing; still returns final down output."""
+    _npu_to_cpu(monkeypatch)
+    module = compressed_moe_module
+    torch_npu = sys.modules["torch_npu"]
+
+    gate_up_out = torch.randn(3, 8)
+    swiglu_out = torch.randn(3, 4)
+    swiglu_scale = torch.ones(3)
+    down_out = torch.randn(3, 4)
+
+    torch_npu.npu_grouped_matmul = MagicMock(side_effect=[[gate_up_out], [down_out]])
+    torch_npu.npu_dequant_swiglu_quant = MagicMock(return_value=(swiglu_out, swiglu_scale))
+
+    W4A8 = module.NPUCompressedTensorsW4A8Int4MoEMethod
+    method = W4A8.__new__(W4A8)
+
+    layer = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(use_ep=True),
+        w13_weight=torch.randn(2, 4, 4),
+        w13_weight_bias=torch.zeros(2, 8),
+        w13_weight_int4_scale=torch.ones(2, 1, 8, dtype=torch.int64),
+        w2_weight=torch.randn(2, 4, 4),
+        w2_weight_bias=torch.zeros(2, 4),
+        w2_weight_int4_scale=torch.ones(2, 1, 4, dtype=torch.int64),
+    )
+
+    prepare_result = SimpleNamespace(
+        hidden_states_sorted_by_experts=torch.randn(3, 4),
+        expert_tokens=torch.tensor([2, 1], dtype=torch.int64),
+        dynamic_scale=torch.ones(3),
+    )
+
+    result = method.apply_experts(layer, prepare_result, use_grouped_matmul_finalize_routing=True)
+
+    assert not isinstance(result, tuple)
+    assert result is down_out
+    assert torch_npu.npu_grouped_matmul.call_count == 2
+    assert torch_npu.npu_dequant_swiglu_quant.call_count == 1

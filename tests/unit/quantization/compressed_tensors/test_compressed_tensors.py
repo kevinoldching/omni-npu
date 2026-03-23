@@ -77,7 +77,8 @@ class DummyNPUCompressedTensorsW8A8Int8MoEMethod:
 
 
 class DummyNPUCompressedTensorsW4A8Int4MoEMethod:
-    def __init__(self, parent, layer):
+    def __init__(self, weight_quant, parent, layer):
+        self.weight_quant = weight_quant
         self.parent = parent
         self.layer = layer
 

@@ -93,8 +93,16 @@ def _stub_fused_moe_deps(monkeypatch: pytest.MonkeyPatch) -> None:
     class UnquantizedFusedMoEMethod(_Registerable):
         pass
 
+    import enum
+    class FusedMoeWeightScaleSupported(enum.Enum):
+        TENSOR = "tensor"
+        CHANNEL = "channel"
+        GROUP = "group"
+        BLOCK = "block"
+
     fused_moe_layer_module.FusedMoE = FusedMoE
     fused_moe_layer_module.UnquantizedFusedMoEMethod = UnquantizedFusedMoEMethod
+    fused_moe_layer_module.FusedMoeWeightScaleSupported = FusedMoeWeightScaleSupported
 
     fused_moe_config_module = _ensure_module(monkeypatch, "vllm.model_executor.layers.fused_moe.config")
 

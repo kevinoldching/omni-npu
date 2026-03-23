@@ -392,6 +392,7 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
                 )[0]
             attn_output = attn_output.transpose(0, 1).contiguous() # TND -> NTD
         else:
+            actual_query_cumlens = attn_metadata.query_cumlens
             sparse_mode = 3
             input_layout = "TND_NTD"
             attn_output_shape = (self.num_local_heads, num_tokens, self.kv_lora_rank)
@@ -399,10 +400,10 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
             num_key_value_heads = 1
             block_size = 128
             kwargs = {
-                "query": q_nope,
+                "query": q_nope[:actual_query_cumlens[-1]],
                 "key": k_nope,
                 "value": k_nope,
-                "query_rope": q_pe,
+                "query_rope": q_pe[:actual_query_cumlens[-1]],
                 "key_rope": k_rope,
                 "num_heads": self.num_local_heads,
                 "num_key_value_heads": num_key_value_heads,
@@ -414,10 +415,10 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
                 "antiquant_scale": None,
                 "block_table": attn_metadata.block_table,
                 "block_size": block_size,
-                "actual_seq_lengths": attn_metadata.query_cumlens,
+                "actual_seq_lengths": actual_query_cumlens,
                 "actual_seq_lengths_kv": attn_metadata.seq_lens,
             }
-            attn_output = torch.empty(attn_output_shape, dtype=q_nope.dtype, device=q_nope.device)
+            attn_output = torch.zeros(attn_output_shape, dtype=q_nope.dtype, device=q_nope.device)
             softmax_lse = torch.empty(num_tokens, dtype=q_nope.dtype, device=q_nope.device)
             if forward_context.capturing:
                 capture_multi_fia_graph_size(
@@ -426,7 +427,7 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
                     num_tokens=num_tokens,
                     const_args=kwargs)
             else:
-                attn_output = torch.ops.npu.npu_fused_infer_attention_score(**kwargs)[0]
+                attn_output[:,:actual_query_cumlens[-1],:] = torch.ops.npu.npu_fused_infer_attention_score(**kwargs)[0]
 
         if self.param_sink_number > 0:
             attn_output = attn_output[:self.num_local_heads]
@@ -694,10 +695,6 @@ def npu_mla_forward(
     forward_context = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
     attn_metadata = forward_context.attn_metadata
-    if self.quant_symbol:
-        hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-        hidden_states = {'x_int8': hidden_states, 'pertoken_scale': pertoken_scale}
-                
     if isinstance(attn_metadata, dict):
         attn_metadata = attn_metadata[f"{self.prefix}.attn"]
 
@@ -710,62 +707,50 @@ def npu_mla_forward(
             if self_kv_cache is not None and len(self_kv_cache) > 0:
                 self.attn.populate_sink_kv(self_kv_cache[0], self_kv_cache[1])
 
-    if attn_metadata is None:
-        return self._forward_prefill(hidden_states, cos, sin, attn_metadata)
+    def _maybe_quant(hs):
+        if not self.quant_symbol:
+            return hs
+        x_int8, scale = torch_npu.npu_dynamic_quant(hs)
+        return {"x_int8": x_int8, "pertoken_scale": scale}
 
-    num_actual_toks = attn_metadata.num_actual_tokens
+    if attn_metadata is None:
+        return self._forward_prefill(_maybe_quant(hidden_states), cos, sin, attn_metadata)
+
+    num_actual_tokens = attn_metadata.num_actual_tokens
+    num_decode_tokens = attn_metadata.num_decode_tokens
     has_decode = attn_metadata.num_decodes > 0
     has_prefill = attn_metadata.num_prefills > 0
 
     if has_decode and has_prefill:
+        prefill_hs = hidden_states[num_decode_tokens:num_actual_tokens]
+        prefill_cos = cos[num_decode_tokens:num_actual_tokens]
+        prefill_sin = sin[num_decode_tokens:num_actual_tokens]
+        attn_metadata.prefill.slot_mapping = attn_metadata.slot_mapping[num_decode_tokens:num_actual_tokens]
+        prefill_output = self._forward_prefill(_maybe_quant(prefill_hs), prefill_cos, prefill_sin, attn_metadata.prefill, pd_mixed_flag=True)
 
-        num_decode_tokens = attn_metadata.num_decode_tokens
-        prefill_hidden_states = _slice_hidden_states(hidden_states, num_decode_tokens, num_actual_toks)
-        prefill_cos = cos[num_decode_tokens:num_actual_toks, ...]
-        prefill_sin = sin[num_decode_tokens:num_actual_toks, ...]
-        attn_metadata.prefill.slot_mapping = attn_metadata.slot_mapping[num_decode_tokens:num_actual_toks]
-        prefill_output = self._forward_prefill(prefill_hidden_states, prefill_cos, prefill_sin, attn_metadata.prefill, pd_mixed_flag=True)
-
-        decode_hidden_states = _slice_hidden_states(hidden_states, end=num_decode_tokens)
+        decode_hs = hidden_states[:num_decode_tokens]
         decode_cos = cos[:num_decode_tokens]
         decode_sin = sin[:num_decode_tokens]
         attn_metadata.decode.slot_mapping = attn_metadata.slot_mapping[:num_decode_tokens]
         pd_mixed_flag = 2 if num_decode_tokens > attn_metadata.num_decodes else 1 # short prefill in decode or pure decode 
-        decode_output = self._forward_decode(decode_hidden_states, decode_cos, decode_sin, attn_metadata.decode, pd_mixed_flag=pd_mixed_flag)
+        decode_output = self._forward_decode(_maybe_quant(decode_hs), decode_cos, decode_sin, attn_metadata.decode, pd_mixed_flag=pd_mixed_flag)
 
         mixed_output = torch.cat([decode_output, prefill_output], dim=0)
-        if mixed_output.shape[0] != num_actual_toks:
-            raise RuntimeError(
-                f"mixed attention output tokens ({mixed_output.shape[0]}) do not match num_actual_tokens ({num_actual_toks})"
-            )
         return _pad_output_to_input_tokens(mixed_output)
 
-    if attn_metadata.prefill is not None:
-        # Keep prefill inputs aligned with slot_mapping length expected by
-        # npu_kv_rmsnorm_rope_cache (index size must equal B*S).
-        prefill_hidden_states = _slice_hidden_states(hidden_states, end=num_actual_toks)
-        prefill_cos = cos[:num_actual_toks, ...]
-        prefill_sin = sin[:num_actual_toks, ...]
-        attn_metadata.prefill.slot_mapping = attn_metadata.slot_mapping[:num_actual_toks]
-        prefill_output = self._forward_prefill(prefill_hidden_states, prefill_cos, prefill_sin, attn_metadata.prefill)
-        if prefill_output.shape[0] != num_actual_toks:
-            raise RuntimeError(
-                f"prefill attention output tokens ({prefill_output.shape[0]}) do not match num_actual_tokens ({num_actual_toks})"
-            )
+    if has_prefill:
+        prefill_hs = hidden_states[num_decode_tokens:num_actual_tokens]
+        prefill_cos = cos[num_decode_tokens:num_actual_tokens]
+        prefill_sin = sin[num_decode_tokens:num_actual_tokens]
+        attn_metadata.prefill.slot_mapping = attn_metadata.slot_mapping[num_decode_tokens:num_actual_tokens]
+        prefill_output = self._forward_prefill(_maybe_quant(prefill_hs), prefill_cos, prefill_sin, attn_metadata.prefill)
         return _pad_output_to_input_tokens(prefill_output)
     else:
-        # Keep decode-only inputs aligned with slot_mapping length expected by
-        # npu_kv_rmsnorm_rope_cache (index size must equal B*S).
-        decode_hidden_states = _slice_hidden_states(hidden_states, end=num_actual_toks)
-        decode_cos = cos[:num_actual_toks, ...]
-        decode_sin = sin[:num_actual_toks, ...]
-        attn_metadata.decode.slot_mapping = attn_metadata.slot_mapping[:num_actual_toks]
-        decode_output = self._forward_decode(
-            decode_hidden_states,
-            decode_cos,
-            decode_sin,
-            attn_metadata.decode,
-        )
+        decode_hs = hidden_states[:num_decode_tokens]
+        decode_cos = cos[:num_decode_tokens]
+        decode_sin = sin[:num_decode_tokens]
+        attn_metadata.decode.slot_mapping = attn_metadata.slot_mapping[:num_decode_tokens]
+        decode_output = self._forward_decode(_maybe_quant(decode_hs), decode_cos, decode_sin, attn_metadata.decode)
         return _pad_output_to_input_tokens(decode_output)
     
     

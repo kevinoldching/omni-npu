@@ -156,6 +156,51 @@ def test_forward_npu_handles_logprobs_modes(topk_mod, monkeypatch, logprobs_mode
         assert torch.allclose(logits_to_return, expected)
 
 
+@pytest.mark.parametrize(
+    "logprobs_mode,expect_none",
+    [
+        ("raw_logprobs", True),
+        ("processed_logits", False),
+        ("processed_logprobs", False),
+    ],
+)
+def test_forward_npu_disable_bypass_path(topk_mod, monkeypatch, logprobs_mode, expect_none):
+    """Test the disable_npu_top_k_top_p_sample bypass path."""
+    mod, _, _ = topk_mod
+
+    # Mock model_extra_config to enable the bypass
+    fake_config = types.SimpleNamespace(
+        operator_opt_config=types.SimpleNamespace(disable_npu_top_k_top_p_sample=True)
+    )
+    monkeypatch.setattr(mod, "model_extra_config", fake_config)
+
+    # Mock omni_npu.sample.sampler module (imported inside forward_npu at call time)
+    fake_logits = torch.tensor([[2.0, 1.0], [0.5, 0.5]], dtype=torch.float32)
+    fake_idx = torch.tensor([0, 1], dtype=torch.int64)
+    fake_token_ids = torch.tensor([0, 1], dtype=torch.int32)
+
+    sampler_mod = types.ModuleType("omni_npu.sample.sampler")
+    sampler_mod.apply_top_k_top_p = lambda logits, k, p: (fake_logits, fake_idx)
+    sampler_mod.random_sample = lambda probs, idx, gens, stream: fake_token_ids
+    monkeypatch.setitem(sys.modules, "omni_npu.sample.sampler", sampler_mod)
+
+    sampler = mod.NPUTopKTopPSampler.__new__(mod.NPUTopKTopPSampler)
+    sampler.logprobs_mode = logprobs_mode
+    sampler.dsa_stream = object()
+
+    logits = torch.randn(2, 2, dtype=torch.float32)
+    token_ids, logits_to_return = sampler.forward_npu(logits, generators={}, k=None, p=None)
+
+    assert torch.equal(token_ids, fake_token_ids)
+    if expect_none:
+        assert logits_to_return is None
+    elif logprobs_mode == "processed_logits":
+        assert logits_to_return is not None
+    else:
+        assert logits_to_return is not None
+        assert logits_to_return.dtype == torch.float32
+
+
 def test_sampler_init_sets_npu_specific_attributes(topk_mod, monkeypatch):
     mod, fake_torch_npu, _ = topk_mod
     parent_called = {}

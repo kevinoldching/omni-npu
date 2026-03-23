@@ -17,6 +17,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.layer import (
     FusedMoE,
+    FusedMoeWeightScaleSupported,
     UnquantizedFusedMoEMethod,
 )
 from vllm.model_executor.utils import set_weight_attrs
@@ -31,6 +32,7 @@ from omni_npu.layers.fused_moe.fused_moe_method_base import NPUFusedMoEMethodBas
 
 torch.npu.config.allow_internal_format = True
 logger = init_logger(__name__)
+FULL_LOAD_WEIGHT_NDIM = 3
 
 
 @UnquantizedFusedMoEMethod.register_oot
@@ -225,7 +227,7 @@ class NPUFusedMoE(FusedMoE):
     ) -> bool | None:
 
         self._transpose_if_needed(param)
-
+        full_load = loaded_weight.dim() == FULL_LOAD_WEIGHT_NDIM
         if "bias" in weight_name or "int4_scale" in weight_name:
             shard_dim = 0 if "bias" in weight_name else 1
             quant_method = getattr(param, "quant_method", None)

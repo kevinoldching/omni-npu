@@ -217,10 +217,7 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
                 weight_quant, input_quant, layer)
         elif self._is_dynamic_token_w4a8_int(weight_quant, input_quant, weight_num_bits):
             layer.weight_num_bits = 4
-            if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
-                from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_moe import NPUCompressedTensorsW4A8Int4MoEMethodV1
-                return NPUCompressedTensorsW4A8Int4MoEMethodV1(self, layer)
-            return NPUCompressedTensorsW4A8Int4MoEMethod(self, layer)
+            return NPUCompressedTensorsW4A8Int4MoEMethod(weight_quant, input_quant, layer)
         else:
             raise RuntimeError(
                 f"Unsupported FusedMoe scheme: {weight_quant}, {input_quant}"

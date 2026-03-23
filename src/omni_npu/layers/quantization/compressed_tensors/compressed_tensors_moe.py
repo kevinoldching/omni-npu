@@ -24,6 +24,7 @@ from vllm.config import get_current_vllm_config
 
 from omni_npu.layers.fused_moe.layer import NPUFusedMoE
 from omni_npu.layers.fused_moe.fused_moe import fused_experts_tp
+from omni_npu.layers.fused_moe.config import int4_w4a8_moe_quant_config
 from omni_npu.layers.fused_moe.fused_moe_method_base import NPUFusedMoEMethodBase
 from omni_npu.layers.fused_moe.prepare_permute_unpermute_finalize import PreparePermuteResult
 from omni_npu.layers.utils import named_stream
@@ -519,42 +520,68 @@ class NPUCompressedTensorsW4A8Int4MoEMethod(NPUCompressedTensorsW8A8Int8MoEMetho
             per_act_token_quant=True,
         )
 
-    def gmm_expert(self, layer, h, expert_tokens, dynamic_scale=None, avg_tokens_per_expert=None):
-        # no need to transpose weight here if weight_nz enabled
-        hidden_size = h.size(-1)
-        pertoken_scale = dynamic_scale
+    def apply_experts(
+        self,
+        layer: torch.nn.Module,
+        prepare_permute_result: PreparePermuteResult,
+        activation: str = "silu",
+        use_grouped_matmul_finalize_routing: bool = False
+    ) -> torch.Tensor:
+        hidden_states = prepare_permute_result.hidden_states_sorted_by_experts
+        expert_tokens = prepare_permute_result.expert_tokens
+        pertoken_scale = prepare_permute_result.dynamic_scale
         if pertoken_scale.dim() > 1:
             pertoken_scale = pertoken_scale.reshape(-1)
-            h = h.view(-1, hidden_size)
+            hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
 
         assert layer.moe_parallel_config.use_ep, "W4A8 only support ep"
 
-        avg_tokens_per_expert = avg_tokens_per_expert or [0]
         tuning_config = None
-        
-        mm1_mm3 = torch_npu.npu_grouped_matmul([h], [layer.w13_weight], bias=[layer.w13_weight_bias], scale=[layer.w13_weight_int4_scale],
-                                               offset=None, antiquant_scale=None, antiquant_offset=None,
-                                               per_token_scale=[pertoken_scale],
-                                               group_list=expert_tokens,
-                                               activation_input=None, activation_quant_scale=None,
-                                               activation_quant_offset=None, split_item=3, group_type=0,
-                                               group_list_type=1, act_type=0, output_dtype=torch.bfloat16,
-                                               tuning_config=tuning_config)[0]
 
-        # dequant_swiglu_quant
+        gate_up_proj = torch_npu.npu_grouped_matmul(
+            [hidden_states],
+            [layer.w13_weight],
+            bias=[layer.w13_weight_bias],
+            scale=[layer.w13_weight_int4_scale],
+            offset=None,
+            antiquant_scale=None,
+            antiquant_offset=None,
+            per_token_scale=[pertoken_scale],
+            group_list=expert_tokens,
+            activation_input=None,
+            activation_quant_scale=None,
+            activation_quant_offset=None,
+            split_item=3,
+            group_type=0,
+            group_list_type=1,
+            act_type=0,
+            tuning_config=tuning_config,
+            output_dtype=torch.bfloat16)[0]
+
         fake_scale = torch.ones(layer.w13_weight_int4_scale.shape, dtype=torch.float32, device="npu").view(-1, layer.w13_weight_int4_scale.shape[-1])
         pertoken_scale = torch.ones(pertoken_scale.shape, dtype=torch.float32, device="npu")
-        intermediate_h, pertoken_scale = torch_npu.npu_dequant_swiglu_quant(mm1_mm3, weight_scale=fake_scale,
-                                                                            activation_scale=pertoken_scale,
-                                                                            bias=None, quant_scale=None,
-                                                                            quant_offset=None,
-                                                                            group_index=expert_tokens,
-                                                                            activate_left=True, quant_mode=1)
+        gate_up_proj, pertoken_scale = torch_npu.npu_dequant_swiglu_quant(
+            gate_up_proj,
+            weight_scale=fake_scale,
+            activation_scale=pertoken_scale,
+            bias=None,
+            quant_scale=None,
+            quant_offset=None,
+            group_index=expert_tokens,
+            activate_left=True,
+            quant_mode=1)
 
-        out_hidden = torch_npu.npu_grouped_matmul([intermediate_h], [layer.w2_weight], bias=[layer.w2_weight_bias],
-                                                  scale=[layer.w2_weight_int4_scale], per_token_scale=[pertoken_scale],
-                                                  group_list=expert_tokens, split_item=3,
-                                                  output_dtype=torch.bfloat16, group_type=0,
-                                                  group_list_type=1, tuning_config=tuning_config)[0]
+        hidden_states_experts = torch_npu.npu_grouped_matmul(
+            [gate_up_proj],
+            [layer.w2_weight],
+            scale=[layer.w2_weight_int4_scale],
+            per_token_scale=[pertoken_scale],
+            bias=[layer.w2_weight_bias],
+            group_list=expert_tokens,
+            split_item=3,
+            output_dtype=torch.bfloat16,
+            group_type=0,
+            group_list_type=1,
+            tuning_config=tuning_config)[0]
 
-        return out_hidden
+        return hidden_states_experts

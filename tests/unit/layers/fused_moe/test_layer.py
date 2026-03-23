@@ -529,6 +529,34 @@ def test_weight_loader_handles_non_full_load_transposed_branch(layer_module, mon
 
 
 @pytest.mark.unit
+def test_weight_loader_bias_branch_channel_quant(layer_module, monkeypatch):
+    module, _, _ = layer_module
+    fused = module.NPUFusedMoE.__new__(module.NPUFusedMoE)
+    fused.tp_rank = 0
+    fused._map_global_expert_id_to_local_expert_id = lambda eid: eid
+    fused._transpose_if_needed = lambda p: None
+    load_called = {}
+    fused._load_per_channel_weight_scale = lambda **kw: load_called.update(kw)
+
+    param = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.float32))
+    setattr(param, "quant_method", "channel")
+    setattr(param, "is_weight_transposed", False)
+
+    result = fused.weight_loader(
+        param=param,
+        loaded_weight=torch.ones(4),
+        weight_name="w13_weight_int4_scale",
+        shard_id="0",
+        expert_id=0,
+        return_success=True,
+    )
+
+    assert result is True
+    assert "shard_dim" in load_called
+    assert load_called["shard_dim"] == 1
+
+
+@pytest.mark.unit
 def test_maybe_init_modular_kernel_returns_none(layer_module):
     module, _, _ = layer_module
     fused = module.NPUFusedMoE.__new__(module.NPUFusedMoE)

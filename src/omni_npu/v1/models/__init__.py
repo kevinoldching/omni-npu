@@ -41,6 +41,9 @@ def register_models():
     ModelRegistry.register_model(
         "PanguProMoEV2ForCausalLM",
         "omni_npu.v1.models.pangu.pangu_pro_moe:PanguProMoEV2ForCausalLM")
+    ModelRegistry.register_model(
+        "KimiK25ForConditionalGeneration",
+        "omni_npu.vllm_patches.patches.models.kimi.kimi_k25:KimiK25ForConditionalGeneration")
 
     import os
 
