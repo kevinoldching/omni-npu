@@ -1889,3 +1889,126 @@ class TestNPUModelRunner:
 
         # Verify populate_sink_kv was still called
         assert mock_module.populate_sink_kv_called is True
+    
+    def test_kv_cache_after_wake_up_with_static_sink_mla_available(self, monkeypatch):
+        """Test kv_cache_after_wake_up when StaticSinkMLAAttention is available."""
+        # Create mock classes
+        class MockStaticSinkAttention:
+            def __init__(self, name):
+                self.name = name
+                self.kv_cache = [[torch.zeros((1, 2, 4, 8), dtype=torch.float16),
+                                torch.zeros((1, 2, 4, 8), dtype=torch.float16)]]
+                self.populate_sink_kv_called = False
+            
+            def populate_sink_kv(self, k_cache, v_cache):
+                self.populate_sink_kv_called = True
+        
+        class MockStaticSinkMLAAttention:
+            def __init__(self, name):
+                self.name = name
+                self.kv_cache = [[torch.zeros((1, 2, 4, 8), dtype=torch.float16),
+                                torch.zeros((1, 2, 4, 8), dtype=torch.float16)]]
+                self.populate_sink_kv_called = False
+            
+            def populate_sink_kv(self, k_cache, v_cache):
+                self.populate_sink_kv_called = True
+        
+        # Mock the imports
+        mock_module = types.ModuleType("vllm.model_executor.layers.attention.static_sink_attention")
+        mock_module.StaticSinkAttention = MockStaticSinkAttention
+        mock_module.StaticSinkMLAAttention = MockStaticSinkMLAAttention
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.model_executor.layers.attention.static_sink_attention",
+            mock_module
+        )
+
+        # Create mock modules
+        mock_static_sink_module = MockStaticSinkAttention("static_sink")
+        mock_mla_module = MockStaticSinkMLAAttention("mla_sink")
+
+        # Setup compilation config with mixed attention layers
+        self.runner.compilation_config = MagicMock()
+        self.runner.compilation_config.static_forward_context = {
+            "static_sink_layer": mock_static_sink_module,
+            "mla_sink_layer": mock_mla_module,
+        }
+
+        # Setup model config
+        self.runner.model_config = MagicMock()
+        self.runner.model_config.enable_sleep_mode = True
+
+        # Setup kv cache config and attention groups
+        mock_kv_cache_config = MagicMock()
+        mock_kv_cache_config.kv_cache_groups = [MagicMock()]
+        setattr(self.runner, "kv_cache_config", mock_kv_cache_config)
+
+        mock_builder = MagicMock()
+        mock_builder.reinit_block_table_with_sink = MagicMock()
+
+        mock_attn_group = MagicMock()
+        mock_attn_group.metadata_builders = [mock_builder]
+        setattr(self.runner, "attn_groups", [[mock_attn_group]])
+
+        # Call kv_cache_after_wake_up
+        self.runner.kv_cache_after_wake_up()
+
+        # Verify populate_sink_kv was called for both StaticSinkAttention and StaticSinkMLAAttention
+        assert mock_static_sink_module.populate_sink_kv_called is True
+        assert mock_mla_module.populate_sink_kv_called is True
+
+    def test_kv_cache_after_wake_up_with_import_error(self, monkeypatch):
+        """Test kv_cache_after_wake_up when StaticSinkMLAAttention import fails."""
+        # Create mock class
+        class MockStaticSinkAttention:
+            def __init__(self, name):
+                self.name = name
+                self.kv_cache = [[torch.zeros((1, 2, 4, 8), dtype=torch.float16),
+                                torch.zeros((1, 2, 4, 8), dtype=torch.float16)]]
+                self.populate_sink_kv_called = False
+            
+            def populate_sink_kv(self, k_cache, v_cache):
+                self.populate_sink_kv_called = True
+
+        # Mock the imports
+        mock_module = types.ModuleType("vllm.model_executor.layers.attention.static_sink_attention")
+        mock_module.StaticSinkAttention = MockStaticSinkAttention
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.model_executor.layers.attention.static_sink_attention",
+            mock_module
+        )
+
+        # Create mock modules
+        mock_static_sink_module = MockStaticSinkAttention("static_sink")
+        mock_mla_module = MagicMock()
+
+        # Setup compilation config with mixed attention layers
+        self.runner.compilation_config = MagicMock()
+        self.runner.compilation_config.static_forward_context = {
+            "static_sink_layer": mock_static_sink_module,
+            "mla_sink_layer": mock_mla_module,
+        }
+
+        # Setup model config
+        self.runner.model_config = MagicMock()
+        self.runner.model_config.enable_sleep_mode = True
+
+        # Setup kv cache config and attention groups
+        mock_kv_cache_config = MagicMock()
+        mock_kv_cache_config.kv_cache_groups = [MagicMock()]
+        setattr(self.runner, "kv_cache_config", mock_kv_cache_config)
+
+        mock_builder = MagicMock()
+        mock_builder.reinit_block_table_with_sink = MagicMock()
+
+        mock_attn_group = MagicMock()
+        mock_attn_group.metadata_builders = [mock_builder]
+        setattr(self.runner, "attn_groups", [[mock_attn_group]])
+
+        # Call kv_cache_after_wake_up
+        self.runner.kv_cache_after_wake_up()
+
+        # Verify StaticSinkAttention was still processed
+        assert mock_static_sink_module.populate_sink_kv_called is True
+        mock_builder.reinit_block_table_with_sink.assert_called_once()
