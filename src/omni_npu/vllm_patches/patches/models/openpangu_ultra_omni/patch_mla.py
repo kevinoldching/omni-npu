@@ -137,8 +137,10 @@ class mlaPatch(VLLMPatch):
 
             if self.rotary_emb is not None:
                 q_pe, k_pe = self.rotary_emb(
-                    positions, q[..., self.qk_nope_head_dim :], k_pe, is_mla=True
+                    positions, q[..., self.qk_nope_head_dim :], k_pe
                 )
+                q_pe = q_pe.view(-1, self.num_heads, self.qk_rope_head_dim)
+                k_pe = k_pe.unsqueeze(1)
                 q[..., self.qk_nope_head_dim :], k_pe = q_pe, k_pe
 
             if self.indexer and self.is_sparse:
