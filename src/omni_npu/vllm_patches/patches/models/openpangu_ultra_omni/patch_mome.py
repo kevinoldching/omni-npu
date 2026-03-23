@@ -13,6 +13,7 @@ from vllm.model_executor import layers
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.forward_context import get_forward_context
 
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 

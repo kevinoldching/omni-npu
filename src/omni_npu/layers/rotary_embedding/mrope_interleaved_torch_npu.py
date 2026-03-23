@@ -55,6 +55,7 @@ class NPUMRotaryEmbeddingInterleaved(MRotaryEmbeddingInterleaved):
         query: torch.Tensor,
         key: Optional[torch.Tensor] = None,
         output_cos_sin: Optional[bool] = False,
+        is_mla: Optional[bool] = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward pass with interleaved rotary embedding."""
         if self.layer_counts % self.num_hidden_layers_cache == 0:
@@ -76,7 +77,10 @@ class NPUMRotaryEmbeddingInterleaved(MRotaryEmbeddingInterleaved):
             query_rot = torch_npu.npu_rotary_mul(
                 query_rot.unsqueeze(2).contiguous(), cos, sin, rotary_mode=self.rotary_mode
             ).squeeze(2)
-        query = torch.cat((query_rot, query_pass), dim=-1).reshape(num_tokens, -1)
+        if is_mla:
+            query = torch.cat((query_rot, query_pass), dim=-1)
+        else:
+            query = torch.cat((query_rot, query_pass), dim=-1).reshape(num_tokens, -1)
 
         # key may be None in some cases, e.g. cross-layer KV sharing
         if key is not None:
@@ -89,7 +93,10 @@ class NPUMRotaryEmbeddingInterleaved(MRotaryEmbeddingInterleaved):
                 key_rot = torch_npu.npu_rotary_mul(
                     key_rot.unsqueeze(2).contiguous(), cos, sin, rotary_mode=self.rotary_mode
                 ).squeeze(2)
-            key = torch.cat((key_rot, key_pass), dim=-1).reshape(num_tokens, -1)
+            if is_mla:
+                key = torch.cat((key_rot, key_pass), dim=-1)
+            else:
+                key = torch.cat((key_rot, key_pass), dim=-1).reshape(num_tokens, -1)
 
         if output_cos_sin:
             return query, key, cos, sin

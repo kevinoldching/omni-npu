@@ -69,7 +69,7 @@ class mlaPatch(VLLMPatch):
                 self.topk_tokens = self.indexer.topk_tokens
                 self.topk_indices_buffer = mla_modules.topk_indices_buffer
                 
-            from vllm.attention.layers.static_sink_attention import StaticSinkMLAAttention
+            from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkMLAAttention
             self.mla_attn = StaticSinkMLAAttention(
                 num_heads=self.num_heads,
                 scale=scale,
@@ -137,7 +137,7 @@ class mlaPatch(VLLMPatch):
 
             if self.rotary_emb is not None:
                 q_pe, k_pe = self.rotary_emb(
-                    positions, q[..., self.qk_nope_head_dim :], k_pe
+                    positions, q[..., self.qk_nope_head_dim :], k_pe, is_mla=True
                 )
                 q[..., self.qk_nope_head_dim :], k_pe = q_pe, k_pe
 
