@@ -369,4 +369,10 @@ class NPUFusedMoE(FusedMoE):
 
 @SharedFusedMoE.register_oot
 class NPUSharedFusedMoE(SharedFusedMoE, NPUFusedMoE):
-    pass
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Overlap is for shared-expert computation during all2all communication.
+        # Without EP there is no all2all, so disable overlap to avoid the
+        # TP-only apply path being expected to return a two-element tuple.
+        if not self.moe_parallel_config.use_ep:
+            self.use_overlapped = False

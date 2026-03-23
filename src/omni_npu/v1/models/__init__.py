@@ -51,12 +51,6 @@ def register_models():
     ModelRegistry.register_model(
         "PanguProMoEV2ForCausalLM",
         "omni_npu.v1.models.pangu.pangu_pro_moe:PanguProMoEV2ForCausalLM")
-    ModelRegistry.register_model(
-        "PanguV2MoEForCausalLM",
-        "omni_npu.v1.models.pangu.pangu_v2_moe:PanguV2MoEForCausalLM")
-    ModelRegistry.register_model(
-        "PanguV2MTPModel",
-        "omni_npu.v1.models.pangu.pangu_v2_moe_mtp:PanguV2MTP")
         
     import os
 

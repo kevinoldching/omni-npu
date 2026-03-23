@@ -134,8 +134,8 @@ class NPUCompressedTensorsW8A8Hif8(CompressedTensorsScheme):
                 offset=None,
                 pertoken_scale=pertoken_scale,
                 bias=bias,
-                x1_dtype=torch.hifloat8,
-                x2_dtype=torch.hifloat8,
+                x1_dtype=torch_npu.hifloat8,
+                x2_dtype=torch_npu.hifloat8,
                 output_dtype=torch.bfloat16
             )
         # if squeezed:

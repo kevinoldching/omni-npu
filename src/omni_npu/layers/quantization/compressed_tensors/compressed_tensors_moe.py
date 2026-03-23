@@ -211,9 +211,23 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         # TODO: Support TP-only mode
         if not layer.moe_parallel_config.use_ep:
+            if layer.gate is not None:
+                router_logits, _ = layer.gate(hidden_states)
+            topk_weights, topk_ids = NPUFusedMoE.select_experts(
+                router_logits=router_logits,
+                top_k=top_k,
+                use_grouped_topk=use_grouped_topk,
+                renormalize=renormalize,
+                topk_group=topk_group,
+                num_expert_group=num_expert_group,
+                custom_routing_function=custom_routing_function,
+                scoring_func=scoring_func,
+                routed_scaling_factor=routed_scaling_factor,
+                e_score_correction_bias=e_score_correction_bias,
+            )
             return fused_experts_tp(
                 layer=layer,
-                x=x_slice,
+                x=hidden_states,
                 topk_ids=topk_ids,
                 topk_weights=topk_weights,
             )
@@ -780,9 +794,23 @@ class NPUCompressedTensorsW8A8Hif8MoEMethod(CompressedTensorsMoEMethod, NPUFused
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         # TODO: Support TP-only mode
         if not layer.moe_parallel_config.use_ep:
+            if layer.gate is not None:
+                router_logits, _ = layer.gate(hidden_states)
+            topk_weights, topk_ids = NPUFusedMoE.select_experts(
+                router_logits=router_logits,
+                top_k=top_k,
+                use_grouped_topk=use_grouped_topk,
+                renormalize=renormalize,
+                topk_group=topk_group,
+                num_expert_group=num_expert_group,
+                custom_routing_function=custom_routing_function,
+                scoring_func=scoring_func,
+                routed_scaling_factor=routed_scaling_factor,
+                e_score_correction_bias=e_score_correction_bias,
+            )
             return fused_experts_tp(
                 layer=layer,
-                x=x_slice,
+                x=hidden_states,
                 topk_ids=topk_ids,
                 topk_weights=topk_weights,
             )

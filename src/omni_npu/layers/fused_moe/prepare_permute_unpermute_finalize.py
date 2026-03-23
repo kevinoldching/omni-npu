@@ -417,11 +417,16 @@ class CommunicationStrategySelector:
         self.tp_size = get_tensor_model_parallel_world_size()
         self.dp_size = get_dp_group().world_size
 
-        self.prepare_permute_and_unpermute_finalize_dict = {
-            "all2all": All2AllPrepPmtAndUnpmtFinal(moe),
-            "agrs": AGRSPrepPmtAndUnpmtFinal(moe),
-            "dispatch_combine": DispatchCombinePrepPmtAndUnpmtFinal(moe),
-        }
+        if not self.is_a5_device:
+            self.prepare_permute_and_unpermute_finalize_dict = {
+                "all2all": All2AllPrepPmtAndUnpmtFinal(moe),
+                "agrs": AGRSPrepPmtAndUnpmtFinal(moe),
+                "dispatch_combine": DispatchCombinePrepPmtAndUnpmtFinal(moe),
+            }
+        else:
+            self.prepare_permute_and_unpermute_finalize_dict = {
+                "agrs": AGRSPrepPmtAndUnpmtFinal(moe),
+            }
 
     def select_communication_strategy(self, num_tokens: int):
         forward_ctx = get_forward_context()
