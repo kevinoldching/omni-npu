@@ -4,87 +4,109 @@
 # This patch is used for enable_eplb fix in ParallelConfig and FusedMoE
 # Please use this patch by adding VLLM_PLUGINS="omni-npu,omni_npu_patches" OMNI_NPU_VLLM_PATCHES="EPLBEngineConfig,EPLBSharedFusedMoE" before vllm serve
 
-import os
 import torch
-from typing import Callable, TYPE_CHECKING, Any, Literal, Optional, Union
-from typing_extensions import Self
-
-import vllm.envs as envs
+from typing import Optional, Sequence
 from vllm.logger import init_logger
-from vllm.config import VllmConfig
-from vllm import EngineArgs
-from vllm.model_executor.layers.fused_moe.shared_fused_moe import SharedFusedMoE
-if TYPE_CHECKING:
-    from vllm.usage.usage_lib import UsageContext
-else:
-    UsageContext = Any
-from omni_npu.vllm_patches.core import VLLMPatch, register_patch
-
+from vllm.config import ModelConfig, ParallelConfig
+from vllm.model_executor.models.interfaces import MixtureOfExperts
+from vllm.distributed.eplb.eplb_state import EplbState
 logger = init_logger(__name__)
-_orig_create_engine_config = EngineArgs.create_engine_config
+from omni_npu.vllm_patches.core import VLLMPatch, register_patch
+try:
+    from omni_placement.omni_planner import OmniPlanner
+except ImportError:
+    logger.warning("OmniPlanner is not installed, please install it when use vllm and set --enable_eplb True")
+    OmniPlanner = None
 
-ExpertPlacementStrategy = Literal["linear", "round_robin"]
-DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
-
-@register_patch("EPLBEngineConfig", EngineArgs)
-class EngineConfigPatch(VLLMPatch):
+@register_patch("EPLBState", EplbState)
+class EPLBStatePatch(VLLMPatch):
     """
-    EngineConfig for EPLB on NPU devices (when eplb enabled).
+    EPLBState Patch for EPLB on NPU devices (when eplb enabled).
     """
-    _attr_names_to_apply = ['create_engine_config']
+    _attr_names_to_apply = ['__init__', 'build_initial_global_physical_to_logical_map', 'add_model', 'step', 'rearrange', 'start_async_loop', 'recv_state', 'get_eep_state']
 
-    def create_engine_config(
+    planner: Optional[OmniPlanner] = None
+    start_step: bool = False
+
+    def __init__(self, parallel_config: ParallelConfig, device: torch.device):
+        self.planner = None
+        self.start_step = None
+        self.is_async = False
+
+    @staticmethod
+    def build_initial_global_physical_to_logical_map(
+        num_routed_experts: int,
+        num_redundant_experts: int,
+    ) -> Sequence[int]:
+        global_physical_to_logical_map = list(range(num_routed_experts))
+        global_physical_to_logical_map += [
+            i % num_routed_experts for i in range(num_redundant_experts)
+        ]
+        return global_physical_to_logical_map
+
+    def add_model(
         self,
-        usage_context: UsageContext | None = None,
-        headless: bool = False,
-    ) -> VllmConfig:
-
-        from vllm.platforms import current_platform
-
-        _orig_is_cuda_alike = current_platform.is_cuda_alike
-
-        def _npu_temp_cuda_alike_true():
-            if getattr(current_platform, "device_type", None) == "npu":
-                return True
-            return _orig_is_cuda_alike()
-
-        current_platform.is_cuda_alike = _npu_temp_cuda_alike_true
-        try:
-            vllm_config: VllmConfig = _orig_create_engine_config(self, usage_context, headless)
-            # adapter reasoning_config
-            self_reasoning_config = getattr(self, "reasoning_config", None)
-            if self_reasoning_config is not None and vllm_config.model_config is not None:
-                self_reasoning_config.initialize_token_ids(vllm_config.model_config)
-                vllm_config.reasoning_config = self_reasoning_config
-            return vllm_config
-        finally:
-            current_platform.is_cuda_alike = _orig_is_cuda_alike
-
-@register_patch("EPLBSharedFusedMoE", SharedFusedMoE)
-class SharedFusedMoEPatch(VLLMPatch):
-    """
-    A FusedMoE operation that also computes the results of shared experts.
-    If an all2all communicator is being used the shared expert computation
-    can be interleaved with the fused all2all dispatch communication step.
-    """
-    _attr_names_to_apply = ['__init__']
-
-    def __init__(
-        self,
-        shared_experts: torch.nn.Module | None,
-        gate: torch.nn.Module | None = None,
-        use_overlapped: bool = True,
-        **kwargs,
+        model: MixtureOfExperts,
+        model_config: ModelConfig,
+        global_expert_load: torch.Tensor | None = None,
+        old_global_expert_indices: torch.Tensor | None = None,
+        rank_mapping: dict[int, int] | None = None,
     ):
-        super(SharedFusedMoE, self).__init__(**kwargs)
-        self._shared_experts = shared_experts
-        self.use_overlapped = (
-            use_overlapped
-            and not (
-                # TODO(wentao): find the root cause and remove this condition
-                False
-                or (self.moe_config.use_flashinfer_cutlass_kernels and self.dp_size > 1)
-            )
-            and self._shared_experts is not None
+        if OmniPlanner is not None and model_config.runner != "draft":
+            param_dict = dict(model.named_parameters())
+            planner = OmniPlanner()
+            planner.init_dram_weights(param_dict, first_k_dense_replace=3)
+            self.planner = planner
+        else:
+            self.planner = None
+
+    def step(
+        self,
+        is_dummy: bool = False,
+        is_profile: bool = False,
+        log_stats: bool = False,
+    ) -> None:
+        if OmniPlanner is not None:
+            if not self.start_step:
+                self.planner.start_dynamic_optimize_expert_load_balance()
+                self.start_step = True
+            self.planner.place_experts()
+        else:
+            pass
+
+    def rearrange(
+        self,
+        is_profile: bool = False,
+        execute_shuffle: bool = True,
+        global_expert_loads: list[torch.Tensor] | None = None,
+        rank_mapping: dict[int, int] | None = None,
+    ) -> torch.Tensor | None:
+        pass
+
+    def start_async_loop(
+        self,
+        rank_mapping: dict[int, int] | None = None,
+        is_profile: bool = False,
+    ):
+        pass
+
+    @staticmethod
+    def recv_state() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        pass
+
+    @classmethod
+    def get_eep_state(
+        cls, parallel_config: ParallelConfig
+    ) -> tuple[
+        list[torch.Tensor] | None,
+        list[torch.Tensor] | None,
+        dict[int, int] | None,
+    ]:
+        global_expert_loads = None
+        old_global_expert_indices_per_model = None
+        rank_mapping = None
+        return (
+            global_expert_loads, 
+            old_global_expert_indices_per_model, 
+            rank_mapping,
         )
-        self._gate = gate

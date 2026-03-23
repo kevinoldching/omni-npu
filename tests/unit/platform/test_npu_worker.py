@@ -140,13 +140,6 @@ class TestNpuWorker:
         mock_profiler = MagicMock()
         worker._init_profiler = MagicMock(return_value=mock_profiler)
 
-        # Mock _init_omni_eplb_configs to avoid dependencies
-        mock_init_eplb = MagicMock()
-        monkeypatch.setattr(
-            "omni_npu.distributed.eplb_state._init_omni_eplb_configs",
-            mock_init_eplb,
-        )
-
         # Mock load_model_extra_config to avoid dependencies
         mock_load_config = MagicMock()
         monkeypatch.setattr(
@@ -177,7 +170,6 @@ class TestNpuWorker:
         mock_load_config.assert_called_once_with(worker.model_config,
                                                  worker.vllm_config,
                                                  worker.scheduler_config)
-        mock_init_eplb.assert_called_once()
 
     @pytest.mark.skip(reason="Skipping test_init_device_with_custom_model_enable due to mock conflicts @sunhaochen")
     def test_init_device_with_custom_model_enable(self, monkeypatch):
@@ -242,13 +234,6 @@ class TestNpuWorker:
         monkeypatch.setattr(
             "omni_npu.worker.npu_worker.NPUModelRunner",
             MagicMock(return_value=mock_model_runner),
-        )
-
-        # Mock _init_omni_eplb_configs to avoid dependencies
-        mock_init_eplb = MagicMock()
-        monkeypatch.setattr(
-            "omni_npu.distributed.eplb_state._init_omni_eplb_configs",
-            mock_init_eplb,
         )
 
         worker.init_device()

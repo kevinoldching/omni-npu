@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import traceback
 from typing import Optional
 import torch
 import os
@@ -96,6 +97,15 @@ class NPUPlatform(Platform):
     def mem_get_info(cls) -> tuple[int, int]:
         return torch.npu.mem_get_info()
 
+    def is_cuda_alike(self) -> bool:
+        """Stateless version of [torch.cuda.is_available][]."""
+        scope = traceback.format_stack()[-2]
+        is_npu = getattr(self, "device_type", None) == "npu"
+        if is_npu:
+            if "parallel.py" in scope and "is_cuda_alike" in scope:
+                return True
+        return self._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM)
+
     @classmethod
     def pre_register_and_update(
         cls, parser: Optional["FlexibleArgumentParser"] = None
@@ -111,7 +121,6 @@ class NPUPlatform(Platform):
         registered here dynamically.
         """
         from omni_npu import layers
-        from omni_npu.distributed.eplb_state import EplbState
         if "omni_models_v0" in os.environ.get("VLLM_PLUGINS", ""):
             from omni_npu.v0.patches.model_patch import patch_all
             patch_all()
