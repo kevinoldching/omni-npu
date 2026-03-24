@@ -22,7 +22,7 @@ from omni_npu.layers.rotary_embedding.deepseek_scaling_rope import NPUDeepseekSc
 from omni_npu.layers.rotary_embedding.mrope import NPUMRotaryEmbedding
 from omni_npu.layers.rotary_embedding.yarn_scaling_rope import NPUYaRNScalingRotaryEmbedding
 patches_dir = os.getenv("OMNI_NPU_PATCHES_DIR", "")
-if patches_dir == "pangu_sink_swa_mla":
+if patches_dir in ["pangu_sink_swa_mla", "openpangu_ultra_omni"]:
     from omni_npu.layers.mhc.mhc import NPUmHCModule
     from omni_npu.layers.mome.mome import NPUAggregateConv
 else:
