@@ -775,10 +775,10 @@ class NPUModelRunner(GPUModelRunner):
     def kv_cache_after_wake_up(self) -> None:
         attn_layers = self.compilation_config.static_forward_context
         if self.model_config.enable_sleep_mode:
-            from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkAttention
+            from vllm.attention.layers import StaticSinkAttention
             sink_mla_available = False
             try:
-                from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkMLAAttention
+                from vllm.attention.layers.static_sink_attention import StaticSinkMLAAttention
                 sink_mla_available = True
             except ImportError:
                 logger.warning("StaticSinkMLAAttention has not been defined, skipping...")
