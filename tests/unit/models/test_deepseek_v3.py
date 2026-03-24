@@ -631,7 +631,7 @@ class TestInitHeavyPaths(unittest.TestCase):
         with patch.object(
             deepseek_v3_mod, "get_pp_group", return_value=_FakePPGroup(True, True)
         ), patch.object(
-            deepseek_v3_mod, "VocabParallelEmbedding", _FakeEmbedding
+            deepseek_v3_mod, "NPUVocabParallelEmbedding", _FakeEmbedding
         ), patch.object(
             deepseek_v3_mod, "make_layers", return_value=(0, 2, fake_layers)
         ), patch.object(
@@ -736,7 +736,7 @@ class TestInitHeavyPaths(unittest.TestCase):
         with patch.object(deepseek_v3_mod.DeepseekV2ForCausalLM, "model_cls", _FakeModelCls), patch.object(
             deepseek_v3_mod, "maybe_prefix", side_effect=lambda p, s: s
         ), patch.object(
-            deepseek_v3_mod, "ParallelLMHead", _FakeLMHead
+            deepseek_v3_mod, "NPUParallelLMHead", _FakeLMHead
         ), patch.object(
             deepseek_v3_mod, "LogitsProcessor", _FakeLogitsProc
         ), patch.object(
@@ -750,7 +750,7 @@ class TestInitHeavyPaths(unittest.TestCase):
         with patch.object(deepseek_v3_mod.DeepseekV2ForCausalLM, "model_cls", _FakeModelCls), patch.object(
             deepseek_v3_mod, "maybe_prefix", side_effect=lambda p, s: s
         ), patch.object(
-            deepseek_v3_mod, "ParallelLMHead", _FakeLMHead
+            deepseek_v3_mod, "NPUParallelLMHead", _FakeLMHead
         ), patch.object(
             deepseek_v3_mod, "LogitsProcessor", _FakeLogitsProc
         ), patch.object(

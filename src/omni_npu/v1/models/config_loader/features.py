@@ -32,6 +32,24 @@ def apply_eager_mode_config(model_extra_config):
         )
 
 
+def apply_seq_parallel(model_extra_config):
+    # validate seq_parallel
+    cfg = model_extra_config.parall_config
+    layer_cfg = cfg.layer_parallel_config
+    ena_sp = cfg.ena_seq_parallel
+
+    def assert_comm(layer: dict, phase: str, type: str, dim=0):
+        linear = layer_cfg.get(layer, {})
+        comm = linear.get(phase, {})
+        if comm.get("tp_size_or_ranks", None) != 1:
+            assert comm.get("type", None) == type
+            assert comm.get("dim", -1) == dim
+
+    if ena_sp:
+        assert_comm("self_attn.o_proj", "y_transform", "ReduceScatter")
+        assert_comm("mlp.gate_up_proj", "x_transform", "AllGather")
+        assert_comm("mlp.down_proj", "y_transform", "ReduceScatter")
+
 
 def apply_omni_cache(additional_config):
     pass

@@ -8,25 +8,27 @@ import torch_npu
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 from vllm.platforms import current_platform
-from vllm.model_executor.models.utils import extract_layer_index
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.config import VllmConfig, CacheConfig
-from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.attention.layer import MLAAttention
 
 from omni_npu.attention.backends.dsa import NPUDSAMetadata
+from omni_npu.layers.utils import named_stream, SPManager
 from omni_npu.v1.layers.utils import yarn_get_mscale
 from omni_npu.v1.layers.linear import (
     RowParallelFlashCommLinear,
     ColumnParallelFlashCommLinear,
-    ReplicatedFlashCommLinear
+    ReplicatedFlashCommLinear,
 )
-from omni_npu.v1.models.config_loader.loader import  model_extra_config
+from omni_npu.v1.models.config_loader.loader import model_extra_config
 from omni_npu.v1.utils import current_stream
 
 
@@ -34,7 +36,9 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+
 class Indexer(torch.nn.Module):
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -74,75 +78,108 @@ class Indexer(torch.nn.Module):
             hidden_size, self.n_head, quant_config=None, prefix=f"{prefix}.weights_proj"
         )
 
+    def _apply_rope(
+        self,
+        x: torch.Tensor,   # TND
+        cos: torch.Tensor, # BNSD
+        sin: torch.Tensor, # BNSD
+    ) -> torch.Tensor:     # TND
+        assert x.dim() == 3 # TND
+        R, D, N = self.rope_dim, self.head_dim, x.size(1)
+        pe, nope = torch.split(x, [R, D - R], dim=-1)
+        pe = torch_npu.npu_rotary_mul(
+            pe.view(-1, N, 1, R), # BNSD
+            cos, sin,             # BNSD
+        ).view(-1, N, R)          # TND
+        return torch.cat([pe, nope], dim=-1) # TND
+
+    def _li_prolog_ext(
+        self,
+        wx: torch.Tensor, # TD
+        qr: torch.Tensor, # TD
+        kx: torch.Tensor, # TD
+        q_cos_sin: tuple, # BNSD, BNSD
+        k_cos_sin: tuple, # BNSD, BNSD
+    ) -> tuple[torch.Tensor]:
+        assert qr.size(0) == q_cos_sin[0].size(0)
+        assert kx.size(0) == k_cos_sin[0].size(0)
+        N, D = self.n_head, self.head_dim
+        wi = self.weights_proj(wx)[0]         # TN
+        qi = self.wq_b(qr)[0].view(-1, N, D)  # TND
+        qi = self._apply_rope(qi, *q_cos_sin) # TND
+        ki = self.wk(kx)[0]                   # TD
+        ki = self.k_norm(ki).view(-1, 1, D)   # T1D
+        ki = self._apply_rope(ki, *k_cos_sin) # T1D
+        return wi, qi, ki # TN, TND, T1D
+
+    def _li_prolog(
+        self,
+        x: torch.Tensor,   # TD
+        qr: torch.Tensor,  # TD
+        cos: torch.Tensor, # BNSD
+        sin: torch.Tensor, # BNSD
+    ) -> tuple[torch.Tensor]:
+        assert qr.size(0) == x.size(0)
+        return self._li_prolog_ext(x, qr, x, (cos, sin), (cos, sin))
+
+    def _update_cache(
+        self,
+        ki: torch.Tensor, # T1D
+        slots: torch.Tensor,
+        ki_cache: torch.Tensor, # [*, pg, 1, D]
+    ):
+        D = self.head_dim
+        torch_npu.npu_scatter_nd_update_(
+            ki_cache.view(-1, 1, D),
+            slots.view(-1, 1),
+            ki.view(-1, 1, D),
+        )
+
     def _apply_lightning_indexer(
         self,
-        q,
-        weights,
-        attn_metadata,
-        kv_cache,
-    ):
-        if attn_metadata.prefill is not None:
-            metadata = attn_metadata.prefill
-        else:
-            metadata = attn_metadata.decode
-        actual_seq_lens_query = metadata.query_cumlens.to(torch.int32)
-        actual_seq_lens_key = metadata.seq_lens.to(torch.int32)
-        block_table = metadata.block_table
-
+        wi: torch.Tensor,       # [T, N]
+        qi: torch.Tensor,       # [T, N, D]
+        ki_cache: torch.Tensor, # [*, pg, 1, D]
+        q_cumlens: torch.Tensor = None, # int32 [B]
+        kv_lens: torch.Tensor = None,   # int32 [B]
+        block_table: torch.Tensor = None, # int32 [T, *]
+    ) -> torch.Tensor: # int32 [T, 1, K]
         return torch_npu.npu_lightning_indexer(
-            query=q,
-            key=kv_cache[2],
-            weights=weights,
-            actual_seq_lengths_query=actual_seq_lens_query,
-            actual_seq_lengths_key=actual_seq_lens_key,
+            weights=wi,
+            query=qi,
+            key=ki_cache,
+            actual_seq_lengths_query=q_cumlens,
+            actual_seq_lengths_key=kv_lens,
             block_table=block_table,
             layout_key="PA_BSND",
             layout_query="TND",
             sparse_count=self.topk_tokens,
-            sparse_mode=3
+            sparse_mode=3,
         )[0]
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
-        qr: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        attn_metadata: Optional['NPUDSAMetadata'] = None,
-        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
-    ) -> torch.Tensor:
-        q, _ = self.wq_b(qr)
-        q = q.view(-1, self.n_head, self.head_dim)
-        q_pe, q_nope = torch.split(
-            q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+        x: torch.Tensor,   # TD
+        qr: torch.Tensor,  # TD
+        cos: torch.Tensor, # BNSD
+        sin: torch.Tensor, # BNSD
+        attn_metadata: NPUDSAMetadata,
+        ki_cache: torch.Tensor, # [*, pg, 1, D]
+    ) -> tuple[torch.Tensor]:
+        wi, qi, ki = self._li_prolog(x, qr, cos, sin)
+        self._update_cache(ki, attn_metadata.slot_mapping, ki_cache)
+        metadata = attn_metadata.prefill or attn_metadata.decode
+        tok_idx = self._apply_lightning_indexer(
+            wi, qi, ki_cache,
+            q_cumlens=metadata.query_cumlens.to(torch.int32),
+            kv_lens=metadata.seq_lens.to(torch.int32),
+            block_table=metadata.block_table,
         )
-        q_pe = q_pe.unsqueeze(2)
-        q_pe = torch_npu.npu_rotary_mul(q_pe, cos, sin)
-        q_pe = q_pe.squeeze(2)
-        q = torch.cat([q_pe, q_nope], dim=-1)
-
-        k, _ = self.wk(hidden_states)
-        k = self.k_norm(k).unsqueeze(1)
-        k_pe, k_nope = torch.split(
-            k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
-        )
-        k_pe = k_pe.unsqueeze(2)
-        k_pe = torch_npu.npu_rotary_mul(k_pe, cos, sin)
-        k_pe = k_pe.squeeze(2)
-        k = torch.cat([k_pe, k_nope], dim=-1)
-
-        if kv_cache[2] is not None:
-            torch_npu.npu_scatter_nd_update_(
-                kv_cache[2].view(-1, 1, k.shape[-1]),
-                attn_metadata.slot_mapping.view(-1, 1),
-                k.view(-1, 1, k.shape[-1])
-            )
-
-        weights, _ = self.weights_proj(hidden_states)
-        return self._apply_lightning_indexer(q, weights, attn_metadata, kv_cache), k
+        return tok_idx, ki
 
 
 class NPUDeepseekSparseAttention(torch.nn.Module):
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -303,157 +340,223 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                                                   torch.arange(1, batch_size * self.tp_size // (
                                                               1 + self.num_speculative_tokens) + 1, dtype=torch.int64,
                                                                device=current_platform.device_type)
+
     def forward(
         self,
-        hidden_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        x: torch.Tensor,   # TD
+        cos: torch.Tensor, # BNSD
+        sin: torch.Tensor, # BNSD
     ) -> torch.Tensor:
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
+        kv_cache = self.attn.kv_cache[forward_context.virtual_engine]
+
         if isinstance(attn_metadata, dict):
             attn_metadata = attn_metadata[f"{self.prefix}.attn"]
 
         if attn_metadata is None or attn_metadata.prefill is not None:
-            return self._forward_prefill(hidden_states, cos, sin, attn_metadata)
+            return self._forward_prefill(x, cos, sin, attn_metadata, kv_cache)
         else:
-            return self._forward_decode(hidden_states, cos, sin, attn_metadata)
+            return self._forward_decode(x, cos, sin, attn_metadata, kv_cache)
 
-    def _apply_attention(
+    def _q_absorb(
         self,
-        topk_indices: torch.Tensor,
-        q_nope: torch.Tensor,
-        q_pe: torch.Tensor,
-        k_nope: torch.Tensor,
-        k_pe: torch.Tensor,
-        attn_metadata: Optional['NPUDSAMetadata'] = None
-    ) -> torch.Tensor:
-        if attn_metadata is None:
-            return torch.zeros(
-                q_nope.shape[0],
-                self.num_local_heads,
-                self.kv_lora_rank,
-                device=q_nope.device,
-                dtype=q_nope.dtype,
-            )
+        q_lora: torch.Tensor, # TD
+        cos: torch.Tensor,    # BNSD
+        sin: torch.Tensor,    # BNSD
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        Q = self.qk_nope_head_dim
+        R = self.qk_rope_head_dim
+        tok = q_lora.size(0)
+        q = self.q_b_proj(q_lora)[0].view(tok, -1, Q + R) # TND
+        q_nope, q_pe = torch.split(q, [Q, R], dim=-1)     # TND
+        q_nope = torch_npu.npu_transpose_batchmatmul(
+            q_nope.transpose(0, 1),       # TND -> NTD
+            weight=self.attn.impl.W_UK_T, # [Q, L]
+            perm_y=(1, 0, 2),             # NTD -> TND
+        )
+        q_pe = torch_npu.npu_interleave_rope(
+            q_pe.view(tok, -1, 1, R), # BNSD
+            cos, sin,                 # BNSD
+        ).view(tok, -1, R)            # TND
+        return q_nope, q_pe
 
-        if attn_metadata.prefill is not None:
-            metadata = attn_metadata.prefill
+    def _kv_norm_rope_cache(
+        self,
+        latent_kv: torch.Tensor, # TD
+        cos: torch.Tensor,       # BNSD
+        sin: torch.Tensor,       # BNSD
+        attn_metadata: NPUDSAMetadata = None,
+        kv_cache: tuple[torch.Tensor] = None,
+        fused_op: bool = True,
+    ) -> tuple: # [*, pg, 1, L], [*, pg, 1, R], T1D, T1D
+        R, L = self.qk_rope_head_dim, self.kv_lora_rank
+        no_cache = kv_cache is None or attn_metadata is None
+        if no_cache or not fused_op:
+            latent_kv = latent_kv.view(-1, L + R)                 # TD
+            k_nope, k_pe = torch.split(latent_kv, [L, R], dim=-1) # TD
+            k_nope = self.kv_a_layernorm(k_nope).view(-1, 1, L)   # T1D
+            k_pe = torch_npu.npu_interleave_rope(
+                k_pe.view(-1, 1, 1, R), # BNSD
+                cos, sin,               # BNSD
+            ).view(-1, 1, R)            # T1D
+
+            if no_cache:
+                return None, None, k_nope, k_pe
+
+            def cache_kv(x: torch.Tensor, cache: torch.Tensor):
+                slots = attn_metadata.slot_mapping.view(-1, 1)
+                cache = cache.view(-1, 1, cache.size(-1)) # T1D
+                torch_npu.npu_scatter_nd_update_(cache, slots, x)
+            cache_kv(k_nope, kv_cache[0])
+            cache_kv(k_pe, kv_cache[1])
+            return kv_cache[0], kv_cache[1], k_nope, k_pe
         else:
-            metadata = attn_metadata.decode
-        actual_seq_lens_query = metadata.query_cumlens.to(torch.int32)
-        actual_seq_lens_kv = metadata.seq_lens.to(torch.int32)
-        block_table = metadata.block_table
+            rope_cache, nope_cache, _, _ = torch_npu.npu_kv_rmsnorm_rope_cache(
+                latent_kv.view(-1, 1, 1, L + R), # BNSD
+                self.kv_a_layernorm.weight,
+                cos, sin, # BNSD
+                attn_metadata.slot_mapping,
+                kv_cache[1].view(-1, 128, 1, R),
+                kv_cache[0].view(-1, 128, 1, L),
+                epsilon=self.kv_a_layernorm.variance_epsilon,
+                cache_mode="PA",
+            ) # -> [*, pg, 1, L], [*, pg, 1, R], BNSD, BNSD
+            return nope_cache, rope_cache, None, None
 
+    def _apply_attention( # absorb
+        self,
+        q_nope: torch.Tensor, # [T, N, D]
+        q_pe: torch.Tensor,   # [T, N, R]
+        k_nope: torch.Tensor, # [*, pg, 1, L]
+        k_pe: torch.Tensor,   # [*, pg, 1, R]
+        q_cumlens: torch.Tensor = None,   # int32 [B]
+        kv_lens: torch.Tensor = None,     # int32 [B]
+        topk_idx: torch.Tensor = None,    # int32 [T, 1, K]
+        block_table: torch.Tensor = None, # int32 [T, *]
+    ) -> torch.Tensor: # [T, N, L]
+        if None in [q_cumlens, kv_lens, block_table, topk_idx]:
+            return torch.zeros_like(q_nope) # dummy
         return torch_npu.npu_sparse_flash_attention(
-            query=q_nope,
-            key=k_nope,
-            value=k_nope,
-            sparse_indices=topk_indices,
-            scale_value=self.scaling,
+            query=q_nope,            # [T, N, L]
+            key=k_nope,              # [*, pg, 1, L]
+            value=k_nope,            # [*, pg, 1, L]
+            query_rope=q_pe,         # [T, N, R]
+            key_rope=k_pe,           # [*, pg, 1, R]
+            sparse_indices=topk_idx, # [T, 1, 2048]
             sparse_block_size=1,
-            block_table=block_table,
-            actual_seq_lengths_query=actual_seq_lens_query,
-            actual_seq_lengths_kv=actual_seq_lens_kv,
-            query_rope=q_pe,
-            key_rope=k_pe,
-            pre_tokens=(1<<63)-1,
-            next_tokens=(1<<63)-1,
-            attention_mode=2,
             layout_query="TND",
             layout_kv="PA_BSND",
+            block_table=block_table,
+            actual_seq_lengths_query=q_cumlens,
+            actual_seq_lengths_kv=kv_lens,
+            scale_value=self.scaling,
+            attention_mode=2,
             sparse_mode=3,
-        )[0]
-            
-    def _mla_epilog(
-        self,
-        attn_output: torch.Tensor,
-    ):
-        attn_output = attn_output.transpose(0, 1)
-        attn_output = torch_npu.npu_transpose_batchmatmul(attn_output, self.attn.impl.W_UV, perm_y=(1, 0, 2))
-        attn_output = attn_output.reshape(-1, self.num_local_heads * self.v_head_dim)
-        
-        return self.o_proj(attn_output)[0]
+        )[0] # -> [T, N, L]
+
+    def _mla_epilog(self, out: torch.Tensor):
+        assert out.dim() == 3
+        out = torch_npu.npu_transpose_batchmatmul(
+            out.transpose(0, 1),        # TND -> NTD
+            weight=self.attn.impl.W_UV, # [N, L, V]
+            perm_y=(1, 0, 2),           # NTD -> TND
+        ).reshape(out.size(0), -1)      # [T, NV]
+        return self.o_proj(out)[0]
 
     def _forward_prefill(
         self,
-        hidden_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        attn_metadata: Optional['NPUDSAMetadata'] = None,
+        x: torch.Tensor,   # TD
+        cos: torch.Tensor, # BNSD
+        sin: torch.Tensor, # BNSD
+        attn_metadata: NPUDSAMetadata = None,
+        kv_cache: tuple[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q_lora = self.q_a_proj(hidden_states)[0]
-        latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
+        q_cumlens, kv_lens, block_table, topk_idx = None, None, None, None
+        if attn_metadata:
+            metadata = attn_metadata.prefill or attn_metadata.decode
+            kv_lens = metadata.seq_lens.to(torch.int32)
+            q_cumlens = metadata.query_cumlens.to(torch.int32)
+            block_table = metadata.block_table
 
-        q_lora = self.q_a_layernorm(q_lora)
-        q = self.q_b_proj(q_lora)[0].view(-1, self.num_local_heads, self.qk_head_dim)
-        q_nope, q_pe = torch.split(
-            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-        )
-        q_nope = q_nope.view(-1, self.num_local_heads, self.qk_nope_head_dim).transpose(0, 1)
-        q_nope = torch_npu.npu_transpose_batchmatmul(q_nope, self.attn.impl.W_UK_T, perm_y=(1, 0, 2))
-        q_nope = q_nope.view(-1, self.num_local_heads, self.kv_lora_rank)
-
-        q_pe = q_pe.unsqueeze(2)
-        q_pe = torch_npu.npu_interleave_rope(q_pe, cos, sin)
-        q_pe = q_pe.squeeze(2)
-
-        kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
-        if self.use_omni_cache and attn_metadata is not None:
+        if self.use_omni_cache and attn_metadata:
             assert kv_cache is None, f"When using OmniCache, model should not have KV cache, but got {type(kv_cache)}."
             from omni_cache.cache import omni_cache
             kv_cache = omni_cache.device_cache
 
-        # if kv_cache is not None and isinstance(kv_cache, Tuple) and kv_cache[0].numel() > 0:
-        if attn_metadata is not None:
-            k_pe, k_nope, _, _ = torch_npu.npu_kv_rmsnorm_rope_cache(
-                latent_cache.view(-1, 1, 1, self.kv_lora_rank + self.qk_rope_head_dim), # bnsd
-                self.kv_a_layernorm.weight,
-                cos.view(-1, 1, 1, self.qk_rope_head_dim),
-                sin.view(-1, 1, 1, self.qk_rope_head_dim),
-                attn_metadata.slot_mapping,
-                kv_cache[1],
-                kv_cache[0],
-                k_rope_scale=None,
-                c_kv_scale=None,
-                k_rope_offset=None,
-                c_kv_offset=None,
-                epsilon=self.kv_a_layernorm.variance_epsilon,
-                cache_mode="PA"
-            )
-            if model_extra_config.operator_opt_config.use_omni_cache:
-                latent_cache = latent_cache.view(-1, latent_cache.size(-1))
-                kv_a, kv_rope = torch.split(latent_cache, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-                kv_a = self.kv_a_layernorm(kv_a).unsqueeze(1)
-                kv_rope = kv_rope.view(kv_rope.shape[0], 1, 1, kv_rope.shape[-1])
-                kv_rope = torch_npu.npu_interleave_rope(kv_rope, cos, sin)
-                kv_rope = kv_rope.squeeze(2)
-        else:
-            latent_cache = latent_cache.view(-1, latent_cache.size(-1))
-            # adapt end
-            kv_a, _ = torch.split(latent_cache, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-            latent_cache = latent_cache.unsqueeze(1)
-            kv_a = self.kv_a_layernorm(kv_a)
-            k_pe = latent_cache[:, :, self.kv_lora_rank:]
-            k_pe = k_pe.unsqueeze(2)
-            k_pe = torch_npu.npu_interleave_rope(k_pe, cos, sin)
-            k_pe = k_pe.squeeze(2)
-            k_nope = None
+        seq_parallel = model_extra_config.parall_config.ena_seq_parallel
+        seq_parallel = SPManager(
+            tok=cos.size(0),
+            sp_group=get_tp_group(),
+        ) if seq_parallel else None
 
-        topk_indices = None
-        if attn_metadata is not None:
-            topk_indices, k_indexer = self.indexer(hidden_states, q_lora, cos, sin, attn_metadata, kv_cache)
+        if seq_parallel:
+            cur_stream = torch.npu.current_stream()
+            com_stream = named_stream("comm_stream")
+            com_stream.wait_stream(cur_stream)
+            cur_stream.wait_stream(com_stream)
 
-        attn_output = self._apply_attention(
-            topk_indices, q_nope, q_pe, k_nope, k_pe, attn_metadata
-        )
+        latent_kv = self.kv_a_proj_with_mqa(x)[0] # TD
 
-        if self.use_omni_cache and attn_metadata is not None:
+        if seq_parallel:
+            com_stream.wait_stream(cur_stream)
+            with torch.npu.stream(com_stream):
+                latent_kv = seq_parallel.ag_tokens(latent_kv)
+
+        q_lora = self.q_a_proj(x)[0]        # TD
+        q_lora = self.q_a_layernorm(q_lora) # TD
+
+        if seq_parallel:
+            cur_stream.wait_stream(com_stream)
+        k_nope, k_pe, tnd_k_nope, tnd_k_pe = self._kv_norm_rope_cache(
+            latent_kv, cos, sin,
+            attn_metadata, kv_cache,
+            fused_op=False)
+
+        if attn_metadata:
+            cos_sin = (cos, sin)
+            if seq_parallel:
+                cos_sin = (seq_parallel.slice_tokens(it) for it in cos_sin)
+            wi, qi, ki = self.indexer._li_prolog(x, q_lora, *cos_sin)
+            if seq_parallel:
+                com_stream.wait_stream(cur_stream)
+                with torch.npu.stream(com_stream):
+                    ki = seq_parallel.ag_tokens(ki)
+                cur_stream.wait_stream(com_stream)
+            self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
+
+        if seq_parallel:
+            with torch.npu.stream(com_stream):
+                q_lora = seq_parallel.ag_tokens(q_lora)
+            cur_stream.wait_stream(com_stream)
+        q_nope, q_pe = self._q_absorb(q_lora, cos, sin)
+
+        if attn_metadata:
+            if seq_parallel:
+                with torch.npu.stream(com_stream):
+                    wi = seq_parallel.ag_tokens(wi)
+                    qi = seq_parallel.ag_tokens(qi)
+                cur_stream.wait_stream(com_stream)
+            topk_idx = self.indexer._apply_lightning_indexer(
+                wi, qi, kv_cache[2], q_cumlens, kv_lens, block_table)
+
+        if seq_parallel:
+            com_stream.wait_stream(cur_stream)
+
+        attn_out = self._apply_attention(
+            q_nope, q_pe, # [T, N, D]
+            k_nope, k_pe, # [*, pg, 1, D]
+            q_cumlens, kv_lens,
+            topk_idx,    # int32 [T, 1, K]
+            block_table, # int32 [T, *]
+        ) # [T, N, L]
+
+        if self.use_omni_cache and attn_metadata:
             from omni_cache.cache import omni_cache
             main_stream = current_stream()
             kv_event = torch.npu.Event(blocking=False, enable_timing=False)
             kv_event.record(main_stream)
-            kv_states = [kv_a, kv_rope, k_indexer]
+            kv_states = [tnd_k_nope, tnd_k_pe, ki]
             omni_cache.synchronize_d2h(
                 kv_states,
                 self.layer_idx,
@@ -464,7 +567,10 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 prefix_meta=attn_metadata.prefill.prefix_meta,
                 layer_idx=self.layer_idx + 1,
             )
-        return self._mla_epilog(attn_output)
+
+        if seq_parallel:
+            attn_out = seq_parallel.align_tokens(attn_out)
+        return self._mla_epilog(attn_out)
 
     def _forward_mlaprolog(
         self,
@@ -510,106 +616,37 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
 
     def _forward_decode(
         self,
-        hidden_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        attn_metadata: Optional['NPUDSAMetadata'] = None,
+        x: torch.Tensor,   # TD
+        cos: torch.Tensor, # BNSD
+        sin: torch.Tensor, # BNSD
+        attn_metadata: NPUDSAMetadata = None,
+        kv_cache: tuple[torch.Tensor] = None,
     ) -> torch.Tensor:
-        kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
+        # TODO: support decode ena_seq_parallel in the future
+        assert not model_extra_config.parall_config.ena_seq_parallel
+
         if self.use_mlaprolog:
-            q_nope, q_pe, q_norm, k_nope, k_pe, dequant_scale_q_nope, dequant_scale_q_norm = \
-                self._forward_mlaprolog(hidden_states, cos, sin, kv_cache, attn_metadata)
+            q_nope, q_pe, q_lora, k_nope, k_pe, _, _ = self._forward_mlaprolog(
+                x, cos, sin, kv_cache, attn_metadata)
         else:
-            q_lora = self.q_a_proj(hidden_states)[0]
-            kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+            q_lora = self.q_a_proj(x)[0]        # TD
+            q_lora = self.q_a_layernorm(q_lora) # TD
+            q_nope, q_pe = self._q_absorb(q_lora, cos, sin) # TND
 
-            q_norm = self.q_a_layernorm(q_lora)
-            q = self.q_b_proj(q_norm)[0]
+            kv = self.kv_a_proj_with_mqa(x)[0]  # TD
+            k_nope, k_pe, _, _ = self._kv_norm_rope_cache(
+                kv, cos, sin, attn_metadata, kv_cache,
+            ) # -> [*, pg, 1, D]
 
-            bsz, _ = q.shape
-            q = q.view(bsz, self.num_local_heads, 1, self.qk_head_dim)
-            q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1) # b,n,s,d
-            q_nope = q_nope.view(-1, self.num_local_heads, self.qk_nope_head_dim).transpose(0, 1) # n, bs, d
+        topk_idx = self.indexer(x, q_lora, cos, sin, attn_metadata, kv_cache[2])[0]
 
-            q_nope = torch_npu.npu_transpose_batchmatmul(q_nope, self.attn.impl.W_UK_T, perm_y=(1, 0, 2))
-            q_nope = q_nope.view(bsz, 1, self.num_local_heads, -1)
+        attn_out = self._apply_attention(
+            q_nope, q_pe, # [T, N, D]
+            k_nope, k_pe, # [*, pg, 1, D]
+            q_cumlens=attn_metadata.decode.query_cumlens.to(torch.int32),
+            kv_lens=attn_metadata.decode.seq_lens.to(torch.int32),
+            block_table=attn_metadata.decode.block_table,
+            topk_idx=topk_idx, # int32 [T, 1, K]
+        ) # [T, N, L]
 
-            k_pe, k_nope, _, _ = torch_npu.npu_kv_rmsnorm_rope_cache(
-                kv.unsqueeze(1).unsqueeze(1),
-                self.kv_a_layernorm.weight,
-                cos,
-                sin,
-                attn_metadata.slot_mapping,
-                kv_cache[1],
-                kv_cache[0],
-                epsilon=self.kv_a_layernorm.variance_epsilon,
-                cache_mode="PA"
-            )
-            q_pe = torch_npu.npu_interleave_rope(q_pe, cos, sin) # BNSD
-            q_nope = q_nope.view(bsz, self.num_local_heads, self.kv_lora_rank)
-            q_pe = q_pe.view(bsz, self.num_local_heads, -1)
-        tok_indices = self.indexer(hidden_states, q_norm, cos, sin, attn_metadata, kv_cache)[0]
-        bs = q_nope.shape[0]
-
-        # call decode attn
-        if self.use_omni_cache and attn_metadata and False:
-            from omni_cache.cache import omni_cache
-            headnum = omni_cache.headnum
-            s_block_size = omni_cache.s_block_size
-            topk = omni_cache.topk
-            selection_max_seq_len = omni_cache.selection_max_seq_len
-            s_max_block_num = omni_cache.s_max_block_num
-
-            kv_actual_seqlen = torch_npu.npu_gather_selection_kv_cache(
-                selection_k_rope=omni_cache.selection_k_rope[self.layer_idx][:s_max_block_num * bsz * headnum],
-                selection_kv_cache=omni_cache.selection_kv_cache[self.layer_idx][:s_max_block_num * bsz * headnum],
-                selection_kv_block_table=omni_cache.selection_kv_block_table[:bsz * headnum],
-                selection_kv_block_status=omni_cache.selection_kv_block_status_list[self.layer_idx][:bsz],
-                selection_topk_indices=tok_indices.unsqueeze(1),
-                full_k_rope=k_pe.squeeze(-2),
-                full_kv_cache=k_nope.squeeze(-2),
-                full_kv_block_table=attn_metadata.decode.block_table,
-                full_kv_actual_seq=attn_metadata.decode.seq_lens.to(torch.int32),
-                full_q_actual_seq=self.actual_seq_lengths[bs].to(torch.int32),
-                selection_topk_block_size=omni_cache.selection_topk_block_size)
-
-            selection_topk_indices = omni_cache.selection_topk_indices[:bsz].clone()
-            bsz_seq_t, num_head_t, topk_len_t = selection_topk_indices.shape
-            kv_actual_seqlen_t = kv_actual_seqlen.view(bsz_seq_t, num_head_t, 1)
-            indices_t = torch.arange(topk_len_t, device=selection_topk_indices.device).view(1, 1, topk_len_t)
-            mask_t = indices_t >= kv_actual_seqlen_t
-            selection_topk_indices = torch.where(mask_t, -1, selection_topk_indices)
-
-            kv_dsa = omni_cache.selection_kv_cache[self.layer_idx][:s_max_block_num * bsz * headnum].unsqueeze(-2)
-            topk_indices_dsa = selection_topk_indices
-            block_table_dsa = omni_cache.selection_kv_block_table[:bsz * headnum]
-            kv_actual_seqlen_dsa = kv_actual_seqlen
-            key_rope_dsa = omni_cache.selection_k_rope[self.layer_idx][:s_max_block_num * bsz * headnum].unsqueeze(-2)
-        else:
-            kv_dsa = k_nope
-            topk_indices_dsa = tok_indices
-            block_table_dsa = attn_metadata.decode.block_table
-            kv_actual_seqlen_dsa = attn_metadata.decode.seq_lens.to(torch.int32)
-            key_rope_dsa = k_pe
-
-        actual_seq_lens_query = attn_metadata.decode.query_cumlens.to(torch.int32)
-        attn_output = torch_npu.npu_sparse_flash_attention(
-            query=q_nope,
-            key=kv_dsa,
-            value=kv_dsa,
-            sparse_indices=topk_indices_dsa,
-            scale_value=self.scaling,
-            sparse_block_size=1,
-            block_table=block_table_dsa,
-            actual_seq_lengths_query=actual_seq_lens_query,
-            actual_seq_lengths_kv=kv_actual_seqlen_dsa,
-            query_rope=q_pe,
-            key_rope=key_rope_dsa,
-            pre_tokens=(1<<63)-1,
-            next_tokens=(1<<63)-1,
-            attention_mode=2,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=3,
-        )[0]
-        return self._mla_epilog(attn_output)
+        return self._mla_epilog(attn_out)

@@ -26,10 +26,6 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
-    VocabParallelEmbedding,
-)
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -51,6 +47,10 @@ from omni_npu.v1.layers.fused_mlp.layer import FusedMLP
 from omni_npu.layers.fused_moe.layer import NPUSharedFusedMoE
 from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
 from omni_npu.v1.layers.attention.npu_dsa import NPUDeepseekSparseAttention
+from omni_npu.v1.layers.vocab_parallel_embedding import (
+    NPUVocabParallelEmbedding,
+    NPUParallelLMHead,
+)
 from omni_npu.v1.models.config_loader.loader import model_extra_config
 
 
@@ -363,7 +363,7 @@ class DeepseekV2Model(nn.Module):
         self.vocab_size = config.vocab_size
 
         if get_pp_group().is_first_rank:
-            self.embed_tokens = VocabParallelEmbedding(
+            self.embed_tokens = NPUVocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
@@ -371,6 +371,7 @@ class DeepseekV2Model(nn.Module):
             )
         else:
             self.embed_tokens = PPMissingLayer()
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: DeepseekV2DecoderLayer(
@@ -383,6 +384,7 @@ class DeepseekV2Model(nn.Module):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
@@ -421,6 +423,7 @@ class DeepseekV2Model(nn.Module):
             if selected_moe.quant_config:
                 selected_moe.prefetch_tensors_map["kv_a_proj_with_mqa_weight"] = (next_attn.kv_a_proj_with_mqa.weight, 
                                                                                   selected_moe.attn_prefetch)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -450,7 +453,8 @@ class DeepseekV2Model(nn.Module):
                 {"hidden_states": hidden_states, "residual": residual}
             )
 
-        hidden_states, _ = self.norm(hidden_states, residual)
+        kw = {"y_transform": "AG"} if model_extra_config.parall_config.ena_seq_parallel else {}
+        hidden_states, _ = self.norm(hidden_states, residual, **kw)
         return hidden_states
 
 
@@ -511,7 +515,7 @@ class DeepseekV2ForCausalLM(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         if get_pp_group().is_last_rank:
-            self.lm_head = ParallelLMHead(
+            self.lm_head = NPUParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
@@ -771,6 +775,7 @@ class DeepseekV2ForCausalLM(
                 loaded_params.add(name)
 
         return loaded_params
+
 
 class DeepseekV3ForCausalLM(DeepseekV2ForCausalLM):
     pass

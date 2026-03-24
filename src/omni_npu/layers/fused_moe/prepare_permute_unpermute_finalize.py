@@ -19,6 +19,8 @@ from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
+from omni_npu.v1.models.config_loader.loader import model_extra_config
+
 DEFAULT_ALL2ALL_THRESHOLD = 64
 GROUPED_FINALIZE_ROW_INDEX_STRIDE = 991
 
@@ -436,7 +438,10 @@ class CommunicationStrategySelector:
             # TP or DP only
             if self.dp_size == 1 or self.tp_size == 1:
                 # tokens per rank
-                local_num_tokens = cdiv(num_tokens, self.tp_size)
+                if model_extra_config.parall_config.ena_seq_parallel:
+                    local_num_tokens = num_tokens
+                else:
+                    local_num_tokens = cdiv(num_tokens, self.tp_size)
                 if local_num_tokens > self.all2all_threshold:
                     strategy = "all2all"
                 else:

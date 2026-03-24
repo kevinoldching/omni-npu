@@ -1,7 +1,17 @@
 {
     "model_parallel_config": {
-        "dense_mlp_tp_size": 4,
-        "o_proj_tp_size": 1
+        "layer_parallel_config": {
+            "self_attn.o_proj": {
+                "y_transform": {
+                    "type": "AllReduce"
+                }
+            },
+            "mlp.down_proj": {
+                "y_transform": {
+                    "type": "AllReduce"
+                }
+            }
+        }
     },
     "operator_optimization_config": {
         "enable_kv_rmsnorm_rope_cache": true,

@@ -1,949 +1,644 @@
+# npu_dsa UT 成品。由 ut.py 与 mock0/1/2 合并，mock 内嵌，可直接 pytest 运行。
 import sys
-import types
-import unittest
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-import os
 
 import torch
 
-import omni_npu.v1.layers.attention.npu_dsa as npu_dsa_mod
+DSA_MODULE = "omni_npu.v1.layers.attention.npu_dsa"
 
 
-# -----------------------------
-# Helpers: minimal fake modules
-# -----------------------------
-class _FakeLinear:
-    """Mimic FlashCommLinear-like modules: call(x) -> (y, None)."""
+# =========================
+# 1. 无效果或简单 mock
+# =========================
 
-    def __init__(self, out_features: int, *, return_dtype=None):
-        self.out_features = int(out_features)
-        self.return_dtype = return_dtype
+@contextmanager
+def _mock_torch_npu_stream():
+    mock_npu = MagicMock()
+    mock_npu.current_stream.return_value = MagicMock()
+    mock_npu.Stream.return_value = MagicMock()
+    mock_npu.stream.side_effect = lambda x: nullcontext()
+    with patch("torch.npu", mock_npu):
+        yield
 
-    def __call__(self, x: torch.Tensor):
-        y = torch.zeros(
-            (x.shape[0], self.out_features),
-            device=x.device,
-            dtype=(self.return_dtype or x.dtype),
-        )
-        return y, None
-
-
-class _FakeLinearWithWeight(_FakeLinear):
-    """Used for _forward_mlaprolog path: must expose .weight (and optionally .weight_scale)."""
-
-    def __init__(self, in_features: int, out_features: int, *, return_dtype=torch.float32, has_weight_scale=False):
-        super().__init__(out_features, return_dtype=return_dtype)
-        self.weight = torch.zeros((out_features, in_features), dtype=return_dtype)
-        if has_weight_scale:
-            self.weight_scale = torch.ones((out_features,), dtype=torch.float32)
-
-
-class _FakeLayerNorm:
-    def __call__(self, x: torch.Tensor):
-        return x
-
-
-class _FakeRMSNorm:
-    """Need to be callable AND provide .weight and .variance_epsilon."""
-
-    def __init__(self, dim: int, eps: float = 1e-6, dtype=torch.float32):
-        self.weight = torch.ones((dim,), dtype=dtype)
-        self.variance_epsilon = eps
-
-    def __call__(self, x: torch.Tensor):
-        return x
-
-
-def _make_decode_meta(bs: int, topk_tokens: int):
-    class _Decode:
-        def __init__(self):
-            self.query_cumlens = torch.arange(1, bs + 1, dtype=torch.int32)
-            self.seq_lens = torch.full((bs,), 10, dtype=torch.int32)
-            self.block_table = torch.zeros((bs, 4), dtype=torch.int32)
-
-    return _Decode()
-
-
-def _make_prefill_meta(bs: int):
-    class _Prefill:
-        def __init__(self):
-            self.query_start_loc = torch.tensor([0, bs], dtype=torch.int64)
-            self.query_cumlens = torch.arange(1, bs + 1, dtype=torch.int32)
-            self.seq_lens = torch.full((bs,), 10, dtype=torch.int32)
-            self.block_table = torch.zeros((bs, 4), dtype=torch.int32)
-            self.chunked_context = None
-
-    return _Prefill()
-
-
-# ======================================================================
-# Indexer tests
-# ======================================================================
-class TestIndexer(unittest.TestCase):
-    def _make_indexer_stub(
-        self,
-        *,
-        hidden_size=16,
-        q_lora_rank=12,
-        topk_tokens=8,
-        n_head=4,
-        head_dim=8,
-        rope_dim=4,
-        dtype=torch.float32,
+@contextmanager
+def _mock_misc(yarn_get_mscale_ret: float = 1.0):
+    with (
+        patch("vllm.logger.init_logger", return_value=MagicMock()),
+        patch(f"{DSA_MODULE}.current_platform", MagicMock(device_type="cpu")),
+        patch(f"{DSA_MODULE}.current_stream", MagicMock()),
+        patch(f"{DSA_MODULE}.extract_layer_index", return_value=0),
+        patch(f"{DSA_MODULE}.get_rope", return_value=None),
+        patch(f"{DSA_MODULE}.yarn_get_mscale", return_value=yarn_get_mscale_ret),
     ):
-        idx = SimpleNamespace()
-        idx.topk_tokens = topk_tokens
-        idx.n_head = n_head
-        idx.head_dim = head_dim
-        idx.rope_dim = rope_dim
-        idx.q_lora_rank = q_lora_rank
+        yield
 
-        idx.wq_b = _FakeLinear(n_head * head_dim, return_dtype=dtype)
-        idx.wk = _FakeLinear(head_dim, return_dtype=dtype)
-        idx.k_norm = _FakeLayerNorm()
-        idx.weights_proj = _FakeLinear(n_head, return_dtype=dtype)
 
-        idx._apply_lightning_indexer = lambda q, weights, attn_metadata, kv_cache: (
-            npu_dsa_mod.Indexer._apply_lightning_indexer(idx, q, weights, attn_metadata, kv_cache)
-        )
+# =========================
+# 2. 功能模块 mock
+# =========================
 
-        return idx
+@contextmanager
+def _mock_torch_npu():
+    def lightning_indexer(query, key, weights, sparse_count=2048, **kw):
+        assert query.dim() == 3
+        assert key.shape[-1] == query.shape[-1]
+        assert weights.dim() >= 2
+        T, N, D = query.shape
+        assert sparse_count > 0
+        K = sparse_count
+        indices = torch.zeros(T, 1, K, dtype=torch.int32, device="cpu")
+        attn_out = torch.zeros(T, N, K, dtype=torch.bfloat16, device="cpu")
+        return (indices, attn_out)
 
-    def test_indexer_apply_lightning_indexer_prefill_or_decode_selects_metadata(self):
-        idx = self._make_indexer_stub(topk_tokens=8, n_head=4, head_dim=8, rope_dim=4)
-        bs = 3
+    def mla_prolog_v3(token_x, weight_uk, kv_cache, rope_sin, rope_cos, rmsnorm_gamma_cq, **kw):
+        assert token_x.dim() == 3
+        assert kv_cache.dim() == 4
+        assert rope_sin.shape[-1] == rope_cos.shape[-1]
+        assert token_x.shape[0] == rope_sin.shape[0]
+        bs, _, _ = token_x.shape
+        kv_lora_rank = kv_cache.shape[-1]
+        rope_dim = rope_sin.shape[-1]
+        q_lora_rank = rmsnorm_gamma_cq.shape[0]
+        n_head = weight_uk.shape[0]  # W_UK_T: (num_heads, qk_nope_head_dim, kv_lora_rank)
+        assert n_head > 0
+        q_nope = torch.zeros(bs, n_head, kv_lora_rank, dtype=torch.bfloat16, device="cpu")
+        q_pe = torch.zeros(bs, n_head, rope_dim, dtype=torch.bfloat16, device="cpu")
+        q_norm = torch.zeros(bs, q_lora_rank, dtype=torch.bfloat16, device="cpu")
+        return (q_nope, q_pe, None, q_norm, None)
 
-        q = torch.randn((bs, idx.n_head, idx.head_dim), dtype=torch.float32)
-        weights = torch.randn((bs, idx.n_head), dtype=torch.float32)
-        kv_cache = (None, None, torch.randn((16, 1, idx.head_dim), dtype=torch.float32))
+    def scatter_nd_update_(x, indices, updates):
+        return x
 
-        attn_metadata = SimpleNamespace(prefill=_make_prefill_meta(bs), decode=None)
+    def rotary_mul(x, cos, sin):
+        return x
 
-        def _fake_lightning_indexer(**kwargs):
-            self.assertEqual(kwargs.get("layout_query"), "TND")
-            self.assertEqual(kwargs.get("layout_key"), "PA_BSND")
-            self.assertEqual(kwargs.get("sparse_count"), idx.topk_tokens)
-            self.assertEqual(kwargs.get("sparse_mode"), 3)
-            return torch.zeros((bs, 1, idx.topk_tokens), dtype=torch.int32), None
+    def interleave_rope(x, cos, sin):
+        return x
 
-        with patch.object(npu_dsa_mod.torch_npu, "npu_lightning_indexer", side_effect=_fake_lightning_indexer, create=True):
-            out = npu_dsa_mod.Indexer._apply_lightning_indexer(idx, q, weights, attn_metadata, kv_cache)
-        self.assertEqual(tuple(out.shape), (bs, 1, idx.topk_tokens))
-
-        attn_metadata = SimpleNamespace(prefill=None, decode=_make_decode_meta(bs, idx.topk_tokens))
-        with patch.object(npu_dsa_mod.torch_npu, "npu_lightning_indexer", side_effect=_fake_lightning_indexer, create=True):
-            out2 = npu_dsa_mod.Indexer._apply_lightning_indexer(idx, q, weights, attn_metadata, kv_cache)
-        self.assertEqual(tuple(out2.shape), (bs, 1, idx.topk_tokens))
-
-    def test_indexer_forward_applies_rotary_and_calls_lightning_indexer_and_returns_k(self):
-        T = 5
-        hidden_size = 16
-        q_lora_rank = 12
-
-        idx = self._make_indexer_stub(
-            hidden_size=hidden_size,
-            q_lora_rank=q_lora_rank,
-            topk_tokens=8,
-            n_head=4,
-            head_dim=8,
-            rope_dim=4,
-            dtype=torch.float32,
-        )
-
-        hidden_states = torch.randn((T, hidden_size), dtype=torch.float32)
-        qr = torch.randn((T, q_lora_rank), dtype=torch.float32)
-
-        cos = torch.zeros((T, 1, 1, idx.rope_dim), dtype=torch.float32)
-        sin = torch.zeros((T, 1, 1, idx.rope_dim), dtype=torch.float32)
-
-        attn_metadata = SimpleNamespace()
-        attn_metadata.prefill = None
-        attn_metadata.decode = _make_decode_meta(T, idx.topk_tokens)
-        attn_metadata.slot_mapping = torch.arange(T, dtype=torch.int64)
-
-        k_dim = idx.head_dim
-        kv_cache = (None, None, torch.zeros((T, 1, k_dim), dtype=torch.float32))
-
-        rotary_calls = {"n": 0}
-        lightning_calls = {"n": 0}
-        scatter_calls = {"n": 0}
-
-        def _fake_rotary_mul(x, cos_arg, sin_arg):
-            rotary_calls["n"] += 1
+    def transpose_batchmatmul(x, weight=None, perm_x1=None, perm_x2=None, perm_y=None):
+        if weight is not None:
+            assert x.dim() == 3
+            assert weight.dim() == 3
+            x_perm = x.permute(*perm_x1) if perm_x1 else x
+            weight_perm = weight.permute(*perm_x2) if perm_x2 else weight
+            out = torch.bmm(x_perm, weight_perm)
+            if perm_y is not None:
+                out = out.permute(*perm_y)
+            return out
+        else:
             return x
 
-        def _fake_scatter(dst, indices, src):
-            scatter_calls["n"] += 1
-            return dst
-
-        def _fake_lightning_indexer(**kwargs):
-            lightning_calls["n"] += 1
-            return torch.zeros((T, 1, idx.topk_tokens), dtype=torch.int32), None
-
-        with patch.object(npu_dsa_mod.torch_npu, "npu_rotary_mul", side_effect=_fake_rotary_mul, create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_scatter_nd_update_", side_effect=_fake_scatter, create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_lightning_indexer", side_effect=_fake_lightning_indexer, create=True):
-
-            topk_indices, k_out = npu_dsa_mod.Indexer.forward(
-                idx,
-                hidden_states=hidden_states,
-                qr=qr,
-                cos=cos,
-                sin=sin,
-                attn_metadata=attn_metadata,
-                kv_cache=kv_cache,
-            )
-
-        self.assertEqual(rotary_calls["n"], 2)
-        self.assertEqual(lightning_calls["n"], 1)
-        self.assertEqual(scatter_calls["n"], 1)
-        self.assertEqual(tuple(topk_indices.shape), (T, 1, idx.topk_tokens))
-        self.assertEqual(tuple(k_out.shape), (T, 1, idx.head_dim))
-
-    def test_indexer_forward_when_kv_cache_indexer_none_skips_scatter(self):
-        T = 4
-        idx = self._make_indexer_stub(topk_tokens=8, n_head=4, head_dim=8, rope_dim=4)
-        hidden_states = torch.randn((T, 16), dtype=torch.float32)
-        qr = torch.randn((T, idx.q_lora_rank), dtype=torch.float32)
-        cos = torch.zeros((T, 1, 1, idx.rope_dim), dtype=torch.float32)
-        sin = torch.zeros((T, 1, 1, idx.rope_dim), dtype=torch.float32)
-
-        attn_metadata = SimpleNamespace(
-            prefill=None,
-            decode=_make_decode_meta(T, idx.topk_tokens),
-            slot_mapping=torch.arange(T, dtype=torch.int64),
-        )
-
-        kv_cache = (None, None, None)
-
-        scatter_calls = {"n": 0}
-
-        def _fake_scatter(*args, **kwargs):
-            scatter_calls["n"] += 1
-            return args[0]
-
-        def _fake_lightning_indexer(**kwargs):
-            return torch.zeros((T, 1, idx.topk_tokens), dtype=torch.int32), None
-
-        with patch.object(npu_dsa_mod.torch_npu, "npu_rotary_mul", side_effect=lambda x, c, s: x, create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_scatter_nd_update_", side_effect=_fake_scatter, create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_lightning_indexer", side_effect=(_fake_lightning_indexer), create=True):
-            topk, k = npu_dsa_mod.Indexer.forward(idx, hidden_states, qr, cos, sin, attn_metadata, kv_cache)
-
-        self.assertEqual(scatter_calls["n"], 0)
-        self.assertEqual(tuple(topk.shape), (T, 1, idx.topk_tokens))
-        self.assertEqual(tuple(k.shape), (T, 1, idx.head_dim))
-
-
-# ======================================================================
-# forward routing
-# ======================================================================
-class TestNPUDeepseekSparseAttentionForwardRouting(unittest.TestCase):
-    def _make_attn_stub(self):
-        m = SimpleNamespace()
-        m.prefix = "layers.0"
-        m._forward_prefill = MagicMock(return_value=torch.tensor([111]))
-        m._forward_decode = MagicMock(return_value=torch.tensor([222]))
-        return m
-
-    def test_forward_routes_none_and_prefill_and_decode(self):
-        m = self._make_attn_stub()
-        hidden_states = torch.randn((3, 16), dtype=torch.float32)
-        cos = torch.zeros((3, 1, 1, 4), dtype=torch.float32)
-        sin = torch.zeros((3, 1, 1, 4), dtype=torch.float32)
-
-        fc = SimpleNamespace(attn_metadata=None, virtual_engine=0)
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc):
-            out = npu_dsa_mod.NPUDeepseekSparseAttention.forward(m, hidden_states, cos, sin)
-        self.assertTrue(torch.equal(out, torch.tensor([111])))
-
-        m._forward_prefill.reset_mock()
-        m._forward_decode.reset_mock()
-        meta = SimpleNamespace(prefill=object(), decode=None)
-        fc = SimpleNamespace(attn_metadata=meta, virtual_engine=0)
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc):
-            out = npu_dsa_mod.NPUDeepseekSparseAttention.forward(m, hidden_states, cos, sin)
-        self.assertTrue(torch.equal(out, torch.tensor([111])))
-
-        m._forward_prefill.reset_mock()
-        m._forward_decode.reset_mock()
-        meta = SimpleNamespace(prefill=None, decode=object())
-        fc = SimpleNamespace(attn_metadata=meta, virtual_engine=0)
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc):
-            out = npu_dsa_mod.NPUDeepseekSparseAttention.forward(m, hidden_states, cos, sin)
-        self.assertTrue(torch.equal(out, torch.tensor([222])))
-
-    def test_forward_attn_metadata_dict_extracts_by_prefix_attn(self):
-        m = self._make_attn_stub()
-        m.prefix = "layers.7"
-        hidden_states = torch.randn((2, 16), dtype=torch.float32)
-        cos = torch.zeros((2, 1, 1, 4), dtype=torch.float32)
-        sin = torch.zeros((2, 1, 1, 4), dtype=torch.float32)
-
-        meta = SimpleNamespace(prefill=None, decode=object())
-        fc = SimpleNamespace(attn_metadata={f"{m.prefix}.attn": meta}, virtual_engine=0)
-
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc):
-            out = npu_dsa_mod.NPUDeepseekSparseAttention.forward(m, hidden_states, cos, sin)
-
-        self.assertTrue(torch.equal(out, torch.tensor([222])))
-        self.assertEqual(m._forward_decode.call_count, 1)
-
-
-# ======================================================================
-# Core methods
-# ======================================================================
-class TestNPUDeepseekSparseAttentionCore(unittest.TestCase):
-    def _make_core_stub(self):
-        m = SimpleNamespace()
-        m.num_local_heads = 2
-        m.kv_lora_rank = 3
-        m.v_head_dim = 4
-        m.scaling = 0.5
-
-        impl = SimpleNamespace()
-        impl.W_UV = torch.randn((m.num_local_heads, m.kv_lora_rank, m.v_head_dim), dtype=torch.float32)
-        m.attn = SimpleNamespace(impl=impl)
-
-        m.o_proj = MagicMock(side_effect=lambda x: (torch.ones((x.shape[0], 8), dtype=x.dtype), None))
-        return m
-
-    def test_apply_attention_returns_zeros_when_metadata_none(self):
-        m = self._make_core_stub()
-        q_nope = torch.randn((5, m.num_local_heads, m.kv_lora_rank), dtype=torch.float32)
-        q_pe = torch.randn((5, m.num_local_heads, 4), dtype=torch.float32)
-        k_nope = torch.randn((5, 1, 1, m.kv_lora_rank), dtype=torch.float32)
-        k_pe = torch.randn((5, 1, 1, 4), dtype=torch.float32)
-
-        out = npu_dsa_mod.NPUDeepseekSparseAttention._apply_attention(
-            m,
-            topk_indices=torch.zeros((5, 1, 8), dtype=torch.int32),
-            q_nope=q_nope,
-            q_pe=q_pe,
-            k_nope=k_nope,
-            k_pe=k_pe,
-            attn_metadata=None,
-        )
-        self.assertEqual(tuple(out.shape), (5, m.num_local_heads, m.kv_lora_rank))
-        self.assertTrue(torch.all(out == 0))
-
-    def test_apply_attention_calls_custom_sparse_flash_attention_with_decode(self):
-        m = self._make_core_stub()
-        meta = SimpleNamespace(prefill=None, decode=_make_decode_meta(3, 8))
-
-        q_nope = torch.randn((3, m.num_local_heads, m.kv_lora_rank), dtype=torch.float32)
-        q_pe = torch.randn((3, m.num_local_heads, 4), dtype=torch.float32)
-        k_nope = torch.randn((3, 1, 1, m.kv_lora_rank), dtype=torch.float32)
-        k_pe = torch.randn((3, 1, 1, 4), dtype=torch.float32)
-        topk_indices = torch.zeros((3, 1, 8), dtype=torch.int32)
-
-        def _fake_sparse_flash_attention(**kwargs):
-            B = kwargs["query"].shape[0]
-            N = kwargs["query"].shape[1]
-            return torch.zeros((B, N, m.kv_lora_rank), dtype=torch.float32), None
-
-        with patch.object(npu_dsa_mod.torch_npu, "npu_sparse_flash_attention", side_effect=_fake_sparse_flash_attention, create=True) as mock_sparse:
-            out = npu_dsa_mod.NPUDeepseekSparseAttention._apply_attention(
-                m,
-                topk_indices=topk_indices,
-                q_nope=q_nope,
-                q_pe=q_pe,
-                k_nope=k_nope,
-                k_pe=k_pe,
-                attn_metadata=meta,
-            )
-
-        self.assertEqual(tuple(out.shape), (3, m.num_local_heads, m.kv_lora_rank))
-        self.assertEqual(mock_sparse.call_count, 1)
-
-    def test_apply_attention_calls_custom_sparse_flash_attention_with_prefill(self):
-        m = self._make_core_stub()
-        meta = SimpleNamespace(prefill=_make_prefill_meta(3), decode=None)
-
-        q_nope = torch.randn((3, m.num_local_heads, m.kv_lora_rank), dtype=torch.float32)
-        q_pe = torch.randn((3, m.num_local_heads, 4), dtype=torch.float32)
-        k_nope = torch.randn((3, 1, 1, m.kv_lora_rank), dtype=torch.float32)
-        k_pe = torch.randn((3, 1, 1, 4), dtype=torch.float32)
-        topk_indices = torch.zeros((3, 1, 8), dtype=torch.int32)
-
-        def _fake_sparse_flash_attention(**kwargs):
-            B = kwargs["query"].shape[0]
-            N = kwargs["query"].shape[1]
-            return torch.zeros((3, m.num_local_heads, m.kv_lora_rank), dtype=torch.float32), None
-
-        with patch.object(npu_dsa_mod.torch_npu, "npu_sparse_flash_attention", side_effect=_fake_sparse_flash_attention, create=True) as mock_sparse:
-            out = npu_dsa_mod.NPUDeepseekSparseAttention._apply_attention(
-                m,
-                topk_indices=topk_indices,
-                q_nope=q_nope,
-                q_pe=q_pe,
-                k_nope=k_nope,
-                k_pe=k_pe,
-                attn_metadata=meta,
-            )
-        self.assertEqual(tuple(out.shape), (3, m.num_local_heads, m.kv_lora_rank))
-        self.assertEqual(mock_sparse.call_count, 1)
-
-    def test_mla_epilog_matmul_then_calls_o_proj_and_returns_first(self):
-        m = self._make_core_stub()
-        B = 6
-        attn_output = torch.randn((B, m.num_local_heads, m.kv_lora_rank), dtype=torch.float32)
-
-        with patch.object(npu_dsa_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=lambda attn_output, W_UV, perm_y=None: torch.zeros((attn_output.shape[0], attn_output.shape[1], W_UV.shape[2]), dtype=attn_output.dtype), create=True):
-            out = npu_dsa_mod.NPUDeepseekSparseAttention._mla_epilog(m, attn_output)
-        
-        self.assertEqual(tuple(out.shape), (B, 8))
-        self.assertTrue(m.o_proj.called)
-        self.assertTrue(torch.all(out == 1))
-
-
-# ======================================================================
-# Prefill / Decode high-coverage tests
-# ======================================================================
-class TestNPUDeepseekSparseAttentionPrefillDecode(unittest.TestCase):
-    def _make_attn_impl_stub(self, *, use_omni_cache=False, use_mlaprolog=False, q_lora_rank=12, quant_symbol=False):
-        m = SimpleNamespace()
-
-        m.hidden_size = 16
-        m.num_local_heads = 2
-        m.qk_nope_head_dim = 4
-        m.qk_rope_head_dim = 4
-        m.qk_head_dim = m.qk_nope_head_dim + m.qk_rope_head_dim
-        m.v_head_dim = 4
-        m.kv_lora_rank = 3
-        m.scaling = 0.5
-
-        m.q_lora_rank = q_lora_rank
-        m.use_omni_cache = use_omni_cache
-        m.use_mlaprolog = use_mlaprolog
-        m.layer_idx = 0
-
-        m.quant_symbol = quant_symbol
-
-        if m.q_lora_rank is not None:
-            m.q_a_proj = _FakeLinear(m.q_lora_rank, return_dtype=torch.float32)
-            m.q_proj = None
-        else:
-            m.q_a_proj = None
-            m.q_proj = _FakeLinear(m.num_local_heads * m.qk_head_dim, return_dtype=torch.float32)
-
-        m.kv_a_proj_with_mqa = _FakeLinear(m.kv_lora_rank + m.qk_rope_head_dim, return_dtype=torch.float32)
-        m.q_a_layernorm = _FakeLayerNorm()
-
-        m.kv_a_layernorm = _FakeRMSNorm(m.kv_lora_rank, eps=1e-6, dtype=torch.float32)
-        m.q_b_proj = _FakeLinear(m.num_local_heads * m.qk_head_dim, return_dtype=torch.float32)
-        m.o_proj = MagicMock(side_effect=lambda x: (torch.zeros((x.shape[0], 8), dtype=x.dtype), None))
-
-        if use_mlaprolog:
-            m.q_a_proj = _FakeLinearWithWeight(m.hidden_size, m.q_lora_rank, has_weight_scale=False)
-            m.q_b_proj = _FakeLinearWithWeight(m.q_lora_rank, m.num_local_heads * m.qk_head_dim, has_weight_scale=quant_symbol)
-            m.kv_a_proj_with_mqa = _FakeLinearWithWeight(m.hidden_size, m.kv_lora_rank + m.qk_rope_head_dim, has_weight_scale=False)
-            m.q_a_layernorm = _FakeRMSNorm(m.q_lora_rank, eps=1e-6, dtype=torch.float32)
-
-        impl = SimpleNamespace()
-        impl.W_UK_T = torch.randn((m.num_local_heads, m.qk_nope_head_dim, m.kv_lora_rank), dtype=torch.float32)
-        impl.W_UV = torch.randn((m.num_local_heads, m.kv_lora_rank, m.v_head_dim), dtype=torch.float32)
-
-        if use_omni_cache:
-            m.attn = SimpleNamespace(impl=impl, kv_cache=[None])
-        else:
-            kv0 = torch.zeros((64, 1, 1, m.kv_lora_rank), dtype=torch.float32)
-            kv1 = torch.zeros((64, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-            m.attn = SimpleNamespace(impl=impl, kv_cache=[(kv0, kv1)])
-
-        def _fake_indexer(hidden_states, q_norm, cos, sin, attn_metadata, kv_cache):
-            bs = hidden_states.shape[0]
-            return (
-                torch.zeros((bs, 1, 8), dtype=torch.int32),
-                torch.zeros((bs, 1, m.qk_rope_head_dim), dtype=torch.float32),
-            )
-
-        m.indexer = MagicMock(side_effect=_fake_indexer)
-
-        m._apply_attention = lambda *args, **kwargs: npu_dsa_mod.NPUDeepseekSparseAttention._apply_attention(m, *args, **kwargs)
-        m._mla_epilog = lambda attn_output: npu_dsa_mod.NPUDeepseekSparseAttention._mla_epilog(m, attn_output)
-        m._forward_prefill = lambda *args, **kwargs: npu_dsa_mod.NPUDeepseekSparseAttention._forward_prefill(m, *args, **kwargs)
-        m._forward_decode = lambda *args, **kwargs: npu_dsa_mod.NPUDeepseekSparseAttention._forward_decode(m, *args, **kwargs)
-        m._forward_mlaprolog = lambda *args, **kwargs: npu_dsa_mod.NPUDeepseekSparseAttention._forward_mlaprolog(m, *args, **kwargs)
-
-        m.actual_seq_lengths = {
-            1: torch.tensor([1], dtype=torch.int64),
-            2: torch.tensor([1, 2], dtype=torch.int64),
-            3: torch.tensor([1, 2, 3], dtype=torch.int64),
-            4: torch.tensor([1, 2, 3, 4], dtype=torch.int64),
-        }
-        m.num_speculative_tokens = 0
-        m.tp_size = 1
-
-        return m
-
-    def test_forward_prefill_attn_metadata_none_hits_zeros_attention_and_epilog(self):
-        m = self._make_attn_impl_stub(use_omni_cache=False, use_mlaprolog=False, q_lora_rank=12)
-        bs = 4
-        hidden_states = torch.randn((bs, m.hidden_size), dtype=torch.float32)
-        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-
-        fc = SimpleNamespace(attn_metadata=None, virtual_engine=0)
-
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=lambda attn_output, W_UK_T, perm_y=None: torch.zeros((attn_output.shape[0], attn_output.shape[1], W_UK_T.shape[2]), dtype=attn_output.dtype), create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_interleave_rope", side_effect=lambda x, c, s: x, create=True):
-            out = m._forward_prefill(hidden_states, cos, sin, attn_metadata=None)
-
-        self.assertEqual(tuple(out.shape), (bs, 8))
-        self.assertEqual(m.indexer.call_count, 0)
-
-    def test_forward_prefill_with_metadata_calls_kv_rmsnorm_rope_cache_and_indexer_and_attention(self):
-        m = self._make_attn_impl_stub(use_omni_cache=False, use_mlaprolog=False, q_lora_rank=12)
-        bs = 3
-        hidden_states = torch.randn((bs, m.hidden_size), dtype=torch.float32)
-        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-
-        attn_metadata = SimpleNamespace(
-            prefill=_make_prefill_meta(bs),
-            decode=None,
-            slot_mapping=torch.arange(bs, dtype=torch.int64),
-        )
-        fc = SimpleNamespace(attn_metadata=attn_metadata, virtual_engine=0)
-
-        def _fake_kv_rmsnorm_rope_cache(*args, **kwargs):
-            k_pe = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-            k_nope = torch.zeros((bs, 1, 1, m.kv_lora_rank), dtype=torch.float32)
-            return k_pe, k_nope, None, None
-
-        def _fake_sparse_flash_attention(**kwargs):
-            B = kwargs["query"].shape[0]
-            N = kwargs["query"].shape[1]
-            return torch.zeros((B, N, m.kv_lora_rank), dtype=torch.float32), None
-
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_interleave_rope", side_effect=lambda x, c, s: x, create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=lambda attn_output, W_UK_T, perm_y=None: torch.zeros((attn_output.shape[0], attn_output.shape[1], W_UK_T.shape[2]), dtype=attn_output.dtype), create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_kv_rmsnorm_rope_cache", side_effect=_fake_kv_rmsnorm_rope_cache, create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_sparse_flash_attention", side_effect=_fake_sparse_flash_attention, create=True) as mock_sparse:
-            out = m._forward_prefill(hidden_states, cos, sin, attn_metadata=attn_metadata)
-
-        self.assertEqual(tuple(out.shape), (bs, 8))
-        self.assertEqual(m.indexer.call_count, 1)
-        self.assertEqual(mock_sparse.call_count, 1)
-
-    def test_forward_prefill_with_omni_cache_triggers_synchronize_d2h(self):
-        m = self._make_attn_impl_stub(use_omni_cache=True, use_mlaprolog=False, q_lora_rank=12)
-        bs = 2
-        hidden_states = torch.randn((bs, m.hidden_size), dtype=torch.float32)
-        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-
-        class _Prefill:
-            def __init__(self):
-                self.query_start_loc = torch.tensor([0, 2, 5], dtype=torch.long)
-                self.chunked_context = None
-                self.seq_lens = torch.tensor([2, 3], dtype=torch.long)
-                self.query_cumlens = torch.tensor([2, 5], dtype=torch.long)
-                self.prefix_meta = None
-                self.block_table = torch.zeros((2, 1), dtype=torch.int32)
-
-        class _Meta:
-            def __init__(self):
-                self.prefill = _Prefill()
-                self.decode = None
-                self.num_actual_tokens = 5
-                self.num_reqs = bs
-                self.slot_mapping = torch.arange(5, dtype=torch.int64)
-
-        attn_metadata = _Meta()
-        fc = SimpleNamespace(attn_metadata=attn_metadata, virtual_engine=0)
-
-        fake_omni_cache_obj = SimpleNamespace(
-            device_cache=(
-                torch.zeros((64, 1, 1, m.kv_lora_rank), dtype=torch.float32),
-                torch.zeros((64, 1, 1, m.qk_rope_head_dim), dtype=torch.float32),
-            ),
-            synchronize_d2h=MagicMock(),
-            synchronize_h2d=MagicMock(),
-        )
-        fake_cache_mod = types.ModuleType("omni_cache.cache")
-        fake_cache_mod.omni_cache = fake_omni_cache_obj
-
-        fake_operator_opt = SimpleNamespace(use_omni_cache=True)
-        fake_model_extra = SimpleNamespace(operator_opt_config=fake_operator_opt)
-
-        class _FakeEvent:
-            def __init__(self, *args, **kwargs):
-                pass
-            def record(self, stream):
-                return None
-
-        def _fake_npu_transpose_batchmatmul(q_nope, W_UK_T, perm_y=None):
-            num_heads, batch_size, _ = q_nope.shape
-            return torch.zeros((num_heads, batch_size, m.kv_lora_rank), dtype=q_nope.dtype)
-
-        # q_nope: [num_heads, num_tokens, kv_lora_rank]
-        # output: [num_heads, num_tokens, kv_lora_rank] --> [num_tokens, num_heads, kv_lora_rank]
-        def _fake_npu_sparse_flash_attention(**kwargs):
-            query = kwargs["query"]  # [num_heads, num_tokens, kv_lora_rank]
-            num_heads, num_tokens, kv_lora_rank = query.shape
-            return torch.zeros((num_heads, num_tokens, kv_lora_rank), dtype=query.dtype), None
-
-        def _fake_npu_kv_rmsnorm_rope_cache(*args, **kwargs):
-            batch_size = args[0].shape[0] if args else 5
-            return (
-                torch.zeros((batch_size, 1, m.qk_rope_head_dim), dtype=torch.float32),
-                torch.zeros((batch_size, 1, m.kv_lora_rank), dtype=torch.float32),
-                None,
-                None,
-            )
-
-        def _fake_mla_epilog(attn_output):
-            # output: [num_tokens, num_local_heads * v_head_dim]
-            num_tokens = attn_output.shape[1] if attn_output.dim() == 3 else attn_output.shape[0]
-            return torch.zeros((num_tokens, m.num_local_heads * m.v_head_dim), dtype=torch.float32)
-
-        fake_stream = object()
-
-        with patch.object(npu_dsa_mod, "model_extra_config", fake_model_extra, create=True), \
-            patch("omni_npu.v1.layers.attention.npu_dsa.model_extra_config", fake_model_extra, create=True), \
-            patch.object(npu_dsa_mod, "get_forward_context", return_value=fc), \
-            patch.object(npu_dsa_mod, "current_stream", return_value=fake_stream), \
-            patch.object(npu_dsa_mod.torch_npu, "npu_transpose_batchmatmul", 
-                        side_effect=_fake_npu_transpose_batchmatmul, create=True), \
-            patch.object(npu_dsa_mod.torch_npu, "npu_interleave_rope", 
-                        side_effect=lambda x, c, s: x, create=True), \
-            patch.object(npu_dsa_mod.torch_npu, "npu_sparse_flash_attention", 
-                        side_effect=_fake_npu_sparse_flash_attention, create=True), \
-            patch.object(npu_dsa_mod.torch_npu, "npu_kv_rmsnorm_rope_cache", 
-                        side_effect=_fake_npu_kv_rmsnorm_rope_cache, create=True), \
-            patch.object(m, "_mla_epilog", _fake_mla_epilog), \
-            patch.object(torch, "npu", create=True) as torch_npu_ns, \
-            patch.dict(sys.modules, {"omni_cache.cache": fake_cache_mod}):
-            
-            torch_npu_ns.Event = _FakeEvent
-            out = m._forward_prefill(hidden_states, cos, sin, attn_metadata=attn_metadata)
-
-        self.assertEqual(tuple(out.shape), (bs, 8))
-        self.assertTrue(fake_omni_cache_obj.synchronize_d2h.called)
-        self.assertTrue(fake_omni_cache_obj.synchronize_h2d.called)
-
-    def test_forward_prefill_use_omni_cache_true_attn_metadata_none_does_not_import_omni_cache_and_skips_indexer(self):
-        m = self._make_attn_impl_stub(use_omni_cache=True, use_mlaprolog=False, q_lora_rank=12)
-        bs = 3
-        hidden_states = torch.randn((bs, m.hidden_size), dtype=torch.float32)
-        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-
-        fc = SimpleNamespace(attn_metadata=None, virtual_engine=0)
-
-        class _Boom(types.ModuleType):
-            def __getattr__(self, item):
-                raise AssertionError("should not import omni_cache when attn_metadata is None")
-
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=lambda attn_output, W_UK_T, perm_y=None: torch.zeros((attn_output.shape[0], attn_output.shape[1], W_UK_T.shape[2]), dtype=attn_output.dtype), create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_interleave_rope", side_effect=lambda x, c, s: x, create=True), \
-             patch.dict(sys.modules, {"omni_cache.cache": _Boom("omni_cache.cache")}):
-            out = m._forward_prefill(hidden_states, cos, sin, attn_metadata=None)
-
-        self.assertEqual(tuple(out.shape), (bs, 8))
-        self.assertEqual(m.indexer.call_count, 0)
-
-    def test_forward_decode_use_mlaprolog_false_q_lora_rank_not_none_path(self):
-        m = self._make_attn_impl_stub(use_omni_cache=False, use_mlaprolog=False, q_lora_rank=12)
-        bs = 3
-        hidden_states = torch.randn((bs, m.hidden_size), dtype=torch.float32)
-        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-
-        attn_metadata = SimpleNamespace(
-            prefill=None,
-            decode=_make_decode_meta(bs, 8),
-            slot_mapping=torch.arange(bs, dtype=torch.int64),
-        )
-        fc = SimpleNamespace(attn_metadata=attn_metadata, virtual_engine=0)
-
-        def _fake_kv_rmsnorm_rope_cache(*args, **kwargs):
-            k_pe = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-            k_nope = torch.zeros((bs, 1, 1, m.kv_lora_rank), dtype=torch.float32)
-            return k_pe, k_nope, None, None
-
-        def _fake_sparse_flash_attention(**kwargs):
-            B = kwargs["query"].shape[0]
-            N = kwargs["query"].shape[1]
-            return torch.zeros((B, N, m.kv_lora_rank), dtype=torch.float32), None
-
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc), \
-            patch.object(npu_dsa_mod.torch_npu, "npu_kv_rmsnorm_rope_cache", side_effect=_fake_kv_rmsnorm_rope_cache, create=True), \
-            patch.object(npu_dsa_mod.torch_npu, "npu_interleave_rope", side_effect=lambda x, c, s: x, create=True), \
-            patch.object(npu_dsa_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=lambda attn_output, W_UK_T, perm_y=None: torch.zeros((attn_output.shape[0], attn_output.shape[1], W_UK_T.shape[2]), dtype=attn_output.dtype), create=True), \
-            patch.object(npu_dsa_mod.torch_npu, "npu_sparse_flash_attention", side_effect=_fake_sparse_flash_attention, create=True) as mock_sparse:
-            out = m._forward_decode(hidden_states, cos, sin, attn_metadata=attn_metadata)
-
-        self.assertEqual(tuple(out.shape), (bs, 8))
-        self.assertTrue(m.indexer.called)
-        self.assertEqual(mock_sparse.call_count, 1)
-
-    def test_forward_decode_use_mlaprolog_true_quant_symbol_true_wraps_q_norm_dict(self):
-        m = self._make_attn_impl_stub(use_omni_cache=False, use_mlaprolog=True, q_lora_rank=12, quant_symbol=True)
-        bs = 3
-        hidden_states = torch.randn((bs, m.hidden_size), dtype=torch.float32)
-        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-
-        attn_metadata = SimpleNamespace(
-            prefill=None,
-            decode=_make_decode_meta(bs, 8),
-            slot_mapping=torch.arange(bs, dtype=torch.int64),
-        )
-        fc = SimpleNamespace(attn_metadata=attn_metadata, virtual_engine=0)
-
-        def _fake_mla_prolog_v3(**kwargs):
-            q_nope = torch.zeros((bs, m.num_local_heads, m.kv_lora_rank), dtype=torch.float32)
-            q_pe = torch.zeros((bs, m.num_local_heads, m.qk_rope_head_dim), dtype=torch.float32)
-            dequant_scale_q_nope = torch.ones((bs,), dtype=torch.float32)
-            q_norm = torch.zeros((bs, m.q_lora_rank), dtype=torch.int8)
-            dequant_scale_q_norm = torch.ones((bs,), dtype=torch.float32)
-            return q_nope, q_pe, dequant_scale_q_nope, q_norm, dequant_scale_q_norm
-
-        def _fake_sparse_flash_attention(**kwargs):
-            B = kwargs["query"].shape[0]
-            N = kwargs["query"].shape[1]
-            return torch.zeros((B, N, m.kv_lora_rank), dtype=torch.float32), None
-
-        def _indexer_assert_q_norm_dict(hidden_states, q_norm, cos, sin, attn_metadata, kv_cache):
-            self.assertIsInstance(q_norm, dict)
-            self.assertIn("x_int8", q_norm)
-            self.assertIn("pertoken_scale", q_norm)
-            bs_local = hidden_states.shape[0]
-            return (
-                torch.zeros((bs_local, 1, 8), dtype=torch.int32),
-                torch.zeros((bs_local, 1, m.qk_rope_head_dim), dtype=torch.float32),
-            )
-
-        m.indexer = MagicMock(side_effect=_indexer_assert_q_norm_dict)
-
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=lambda attn_output, W_UK_T, perm_y=None: torch.zeros((attn_output.shape[0], attn_output.shape[1], W_UK_T.shape[2]), dtype=attn_output.dtype), create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_mla_prolog_v3", side_effect=_fake_mla_prolog_v3, create=True) as mock_mla_prolog, \
-             patch.object(npu_dsa_mod.torch_npu, "npu_sparse_flash_attention", side_effect=_fake_sparse_flash_attention, create=True) as mock_sparse:
-            out = m._forward_decode(hidden_states, cos, sin, attn_metadata=attn_metadata)
-
-        self.assertEqual(tuple(out.shape), (bs, 8))
-        self.assertTrue(mock_mla_prolog.called)
-        self.assertTrue(m.indexer.called)
-        self.assertEqual(mock_sparse.call_count, 1)
-
-    def test_forward_decode_use_mlaprolog_true_quant_symbol_false_passes_tensor_q_norm(self):
-        m = self._make_attn_impl_stub(use_omni_cache=False, use_mlaprolog=True, q_lora_rank=12, quant_symbol=False)
-        bs = 2
-        hidden_states = torch.randn((bs, m.hidden_size), dtype=torch.float32)
-        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
-
-        attn_metadata = SimpleNamespace(
-            prefill=None,
-            decode=_make_decode_meta(bs, 8),
-            slot_mapping=torch.arange(bs, dtype=torch.int64),
-        )
-        fc = SimpleNamespace(attn_metadata=attn_metadata, virtual_engine=0)
-
-        def _fake_mla_prolog_v3(**kwargs):
-            q_nope = torch.zeros((bs, m.num_local_heads, m.kv_lora_rank), dtype=torch.float32)
-            q_pe = torch.zeros((bs, m.num_local_heads, m.qk_rope_head_dim), dtype=torch.float32)
-            dequant_scale_q_nope = torch.ones((bs,), dtype=torch.float32)
-            q_norm = torch.zeros((bs, m.q_lora_rank), dtype=torch.float32)
-            dequant_scale_q_norm = torch.ones((bs,), dtype=torch.float32)
-            return q_nope, q_pe, dequant_scale_q_nope, q_norm, dequant_scale_q_norm
-
-        def _fake_sparse_flash_attention(**kwargs):
-            B = kwargs["query"].shape[0]
-            N = kwargs["query"].shape[1]
-            return torch.zeros((B, N, m.kv_lora_rank), dtype=torch.float32), None
-
-        def _indexer_assert_q_norm_tensor(hidden_states, q_norm, cos, sin, attn_metadata, kv_cache):
-            self.assertIsInstance(q_norm, torch.Tensor)
-            bs_local = hidden_states.shape[0]
-            return (
-                torch.zeros((bs_local, 1, 8), dtype=torch.int32),
-                torch.zeros((bs_local, 1, m.qk_rope_head_dim), dtype=torch.float32),
-            )
-
-        m.indexer = MagicMock(side_effect=_indexer_assert_q_norm_tensor)
-
-        with patch.object(npu_dsa_mod, "get_forward_context", return_value=fc), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=lambda attn_output, W_UK_T, perm_y=None: torch.zeros((attn_output.shape[0], attn_output.shape[1], W_UK_T.shape[2]), dtype=attn_output.dtype), create=True), \
-             patch.object(npu_dsa_mod.torch_npu, "npu_mla_prolog_v3", side_effect=_fake_mla_prolog_v3, create=True) as mock_mla_prolog, \
-             patch.object(npu_dsa_mod.torch_npu, "npu_sparse_flash_attention", side_effect=_fake_sparse_flash_attention, create=True) as mock_sparse:
-
-            out = m._forward_decode(hidden_states, cos, sin, attn_metadata=attn_metadata)
-
-        self.assertEqual(tuple(out.shape), (bs, 8))
-        self.assertTrue(mock_mla_prolog.called)
-        self.assertTrue(m.indexer.called)
-        self.assertEqual(mock_sparse.call_count, 1)
-
-
-# ======================================================================
-# __init__ coverage tests (FIXED)
-# ======================================================================
-class TestNPUDeepseekSparseAttentionInit(unittest.TestCase):
-    def _fake_config(self, rope_type="default", apply_yarn=True):
-        cfg = SimpleNamespace()
-        cfg.index_topk = 8
-        cfg.index_n_heads = 4
-        cfg.index_head_dim = 8
-        cfg.qk_rope_head_dim = 4
-        cfg.rms_norm_eps = 1e-6
-        cfg.rope_parameters = {
-            "rope_type": rope_type,
-            "apply_yarn_scaling": apply_yarn,
-            "factor": 2.0,
-            "mscale_all_dim": False,
-        }
-        return cfg
-
-    def _fake_vllm_config(self):
-        return SimpleNamespace(
-            speculative_config=None,
-            npu_compilation_config=SimpleNamespace(decode_gear_list=[1]),
-        )
-
-    @patch("omni_npu.v1.layers.attention.npu_dsa.ReplicatedFlashCommLinear")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.LayerNorm")
-    def test_indexer_init_basic(self, mock_ln, mock_linear):
-        mock_linear.return_value = MagicMock()
-        mock_ln.return_value = MagicMock()
-
-        idx = npu_dsa_mod.Indexer(
-            vllm_config=self._fake_vllm_config(),
-            config=self._fake_config(),
-            hidden_size=16,
-            q_lora_rank=12,
-            quant_config=None,
+    def sparse_flash_attention(query, key, value, query_rope, key_rope, sparse_indices, **kw):
+        # only for absorbed PA
+        assert query.dim() == 3
+        assert key.dim() == 4
+        assert value.shape == key.shape
+        assert query_rope.shape[0] == query.shape[0]
+        assert query_rope.shape[1] == query.shape[1]
+        assert sparse_indices.dim() == 3
+        assert sparse_indices.shape[0] == query.shape[0]
+        T, N, D = query.shape
+        attn_out = query.new_zeros(T, N, D)
+        return attn_out, None
+
+    def kv_rmsnorm_rope_cache(
+        latent_kv, weight, cos, sin, slot_mapping, rope_cache, nope_cache, **kw
+    ):
+        assert latent_kv.dim() == 4
+        assert weight.dim() == 1
+        assert cos.shape == sin.shape
+        assert rope_cache.dim() == 4
+        assert nope_cache.dim() == 4
+        assert latent_kv.shape[-1] == rope_cache.shape[-1] + nope_cache.shape[-1]
+        assert slot_mapping.dim() == 1
+        return rope_cache, nope_cache, None, None
+
+    with patch.multiple(
+        "torch_npu",
+        npu_lightning_indexer=MagicMock(side_effect=lightning_indexer),
+        npu_mla_prolog_v3=MagicMock(side_effect=mla_prolog_v3),
+        npu_scatter_nd_update_=MagicMock(side_effect=scatter_nd_update_),
+        npu_rotary_mul=MagicMock(side_effect=rotary_mul),
+        npu_interleave_rope=MagicMock(side_effect=interleave_rope),
+        npu_transpose_batchmatmul=MagicMock(side_effect=transpose_batchmatmul),
+        npu_sparse_flash_attention=MagicMock(side_effect=sparse_flash_attention),
+        npu_kv_rmsnorm_rope_cache=MagicMock(side_effect=kv_rmsnorm_rope_cache),
+    ):
+        yield
+
+
+@contextmanager
+def _mock_vllm_distributed(cards: int = 4, rank: int = 0):
+    class MockGroupCoordinator:
+        def __init__(self, world_size: int, rank_in_group: int):
+            self.world_size = world_size
+            self.rank_in_group = rank_in_group
+
+        def all_reduce(self, x):
+            return x
+
+        def all_gather(self, x, dim=-1):
+            return torch.cat([x] * self.world_size, dim=dim)
+
+        def reduce_scatter(self, x, dim=-1):
+            return torch.chunk(x, self.world_size, dim=dim)[self.rank_in_group]
+
+    coord = MockGroupCoordinator(world_size=cards, rank_in_group=rank)
+    with (
+        patch.multiple(
+            "vllm.distributed.parallel_state",
+            _WORLD=coord,
+            _DP=MockGroupCoordinator(world_size=1, rank_in_group=0),
+            _TP=coord,
+        ),
+        patch(f"{DSA_MODULE}.get_tp_group", return_value=coord),
+    ):
+        yield
+
+
+@contextmanager
+def _mock_omni_cache(
+    kv_lora_rank: int = 512,
+    qk_rope_head_dim: int = 64,
+    index_head_dim: int = 128,
+    num_slots: int = 16,
+    pg: int = 128,
+):
+    fake_omni = MagicMock()
+    kv0 = torch.zeros(num_slots, pg, 1, kv_lora_rank, dtype=torch.bfloat16, device="cpu")
+    kv1 = torch.zeros(num_slots, pg, 1, qk_rope_head_dim, dtype=torch.bfloat16, device="cpu")
+    kv2 = torch.zeros(num_slots, pg, 1, index_head_dim, dtype=torch.bfloat16, device="cpu")
+    fake_omni.device_cache = (kv0, kv1, kv2)
+    fake_omni.synchronize_d2h = MagicMock()
+    fake_omni.synchronize_h2d = MagicMock()
+
+    cache_mod = MagicMock()
+    cache_mod.omni_cache = fake_omni
+    omni_parent = MagicMock()
+    omni_parent.cache = cache_mod
+
+    with patch.dict(
+        sys.modules,
+        {"omni_cache": omni_parent, "omni_cache.cache": cache_mod},
+        clear=False,
+    ):
+        yield
+
+
+@contextmanager
+def _mock_mla_attention(
+    num_slots: int = 64,
+    pg: int = 128,
+    use_omni_cache: bool = False,
+):
+    class MockMLAAttention(torch.nn.Module):
+        def __init__(
+            self,
+            num_heads: int,
+            scale: float,
+            qk_nope_head_dim: int,
+            qk_rope_head_dim: int,
+            v_head_dim: int,
+            q_lora_rank: int | None,
+            kv_lora_rank: int,
+            kv_b_proj: torch.nn.Module,
             cache_config=None,
-            prefix="layers.0.indexer",
-        )
+            quant_config=None,
+            prefix: str = "",
+            use_sparse: bool = True,
+            indexer=None,
+        ):
+            super().__init__()
+            impl = SimpleNamespace()
+            w = kv_b_proj.weight
+            w = w.T.contiguous().view(
+                kv_lora_rank, num_heads, qk_nope_head_dim + v_head_dim
+            )
+            w_uk, w_uv = w.split([qk_nope_head_dim, v_head_dim], dim=-1)
+            impl.W_UK_T = w_uk.permute(1, 2, 0).contiguous()
+            impl.W_UV = w_uv.transpose(0, 1).contiguous()
+            self.impl = impl
 
-        self.assertEqual(idx.topk_tokens, 8)
-        self.assertEqual(idx.n_head, 4)
-        self.assertEqual(idx.head_dim, 8)
-        self.assertTrue(hasattr(idx, "wq_b"))
-        self.assertTrue(hasattr(idx, "wk"))
-        self.assertTrue(hasattr(idx, "k_norm"))
-        self.assertTrue(hasattr(idx, "weights_proj"))
+            if use_omni_cache:
+                self.kv_cache = [None]
+            else:
+                idx_dim = getattr(indexer, "head_dim", 128) if indexer else 128
+                kv0 = torch.zeros(num_slots, pg, 1, kv_lora_rank, dtype=torch.bfloat16, device="cpu")
+                kv1 = torch.zeros(num_slots, pg, 1, qk_rope_head_dim, dtype=torch.bfloat16, device="cpu")
+                kv2 = torch.zeros(num_slots, pg, 1, idx_dim, dtype=torch.bfloat16, device="cpu")
+                self.kv_cache = [(kv0, kv1, kv2)]
 
-    @patch.object(npu_dsa_mod, "get_tensor_model_parallel_world_size", return_value=1)
-    @patch("omni_npu.v1.layers.attention.npu_dsa.MLAAttention")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.get_rope")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.Indexer")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.RowParallelFlashCommLinear")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.ColumnParallelFlashCommLinear")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.ReplicatedFlashCommLinear")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.RMSNorm")
-    def test_attention_init_q_lora_not_none(
-        self,
-        mock_rms,
-        mock_rep,
-        mock_col,
-        mock_row,
-        mock_indexer,
-        mock_rope,
-        mock_attn,
-        mock_tp,
+    with patch(f"{DSA_MODULE}.MLAAttention", MockMLAAttention):
+        yield
+
+
+@contextmanager
+def _mock_flash_comm_linear(
+    tp_size: int,
+    ena_seq_parallel: bool,
+):
+    class MockReplicatedFlashCommLinear(torch.nn.Module):
+        def __init__(self,
+            in_features: int,
+            out_features: int,
+            bias: bool = False,
+            quant_config=None,
+            prefix: str = "",
+        ):
+            super().__init__()
+            self.in_features = in_features
+            self.out_features = out_features
+            self.weight = torch.zeros(out_features, in_features, dtype=torch.bfloat16, device="cpu")
+
+        def forward(self, x: torch.Tensor):
+            assert x.dim() == 2
+            assert x.size(1) == self.in_features
+            return x.new_zeros(x.shape[0], self.out_features), None
+
+    class MockColumnParallelFlashCommLinear(torch.nn.Module):
+        def __init__(self,
+            in_features: int,
+            out_features: int,
+            bias: bool = False,
+            quant_config=None,
+            prefix: str = "",
+        ):
+            super().__init__()
+            self.in_features = in_features
+            self.out_features = out_features
+            out_per_part = max(1, out_features // tp_size)
+            self.weight = torch.zeros(out_per_part, in_features, dtype=torch.bfloat16, device="cpu")
+
+        def forward(self, x: torch.Tensor):
+            assert x.dim() == 2
+            assert x.size(1) == self.in_features
+            out_per_part = max(1, self.out_features // tp_size)
+            return x.new_zeros(x.shape[0], out_per_part), None
+
+    class MockRowParallelFlashCommLinear(torch.nn.Module):
+        def __init__(self,
+            in_features: int,
+            out_features: int,
+            bias: bool = False,
+            quant_config=None,
+            prefix: str = "",
+        ):
+            super().__init__()
+            self.in_features = in_features
+            self.out_features = out_features
+            in_per_part = max(1, in_features // tp_size)
+            self.weight = torch.zeros(
+                out_features, in_per_part, dtype=torch.bfloat16, device="cpu",
+            )
+            self.y_transform = ("ReduceScatter"
+                if ena_seq_parallel and "o_proj" in prefix
+                else "NoOp")
+
+        def forward(self, x: torch.Tensor):
+            assert x.dim() == 2
+            in_per_part = max(1, self.in_features // tp_size)
+            assert x.size(1) == in_per_part
+            out = x.new_zeros(x.shape[0], self.out_features)
+            if self.y_transform == "ReduceScatter":
+                B = out.shape[0]
+                assert B % tp_size == 0
+                out = out.new_zeros(B // tp_size, self.out_features)
+            return out, None
+
+    with (
+        patch(f"{DSA_MODULE}.ReplicatedFlashCommLinear", MockReplicatedFlashCommLinear),
+        patch(f"{DSA_MODULE}.ColumnParallelFlashCommLinear", MockColumnParallelFlashCommLinear),
+        patch(f"{DSA_MODULE}.RowParallelFlashCommLinear", MockRowParallelFlashCommLinear),
     ):
-        mock_rep.return_value = MagicMock()
-        mock_col.return_value = MagicMock()
-        mock_row.return_value = MagicMock()
-        mock_rms.return_value = MagicMock()
-        mock_indexer.return_value = MagicMock()
-        mock_attn.return_value = MagicMock()
-        mock_rope.return_value = MagicMock()
+        yield
 
-        fake_opt_cfg = SimpleNamespace(
-            enable_mlaprolog=False,
+
+@contextmanager
+def _mock_layernorm_rmsnorm():
+    class MockLayerNorm(torch.nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-6):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.ones(dim, dtype=torch.bfloat16, device="cpu"),
+            )
+            self.eps = eps
+
+        def forward(self, x: torch.Tensor):
+            assert x.size(-1) == self.weight.size(0)
+            return x
+
+    class MockRMSNorm(torch.nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-6):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.ones(dim, dtype=torch.bfloat16, device="cpu"),
+            )
+            self.variance_epsilon = eps
+
+        def forward(self, x: torch.Tensor):
+            assert x.size(-1) == self.weight.size(0)
+            return x
+
+    with (
+        patch(f"{DSA_MODULE}.LayerNorm", MockLayerNorm),
+        patch(f"{DSA_MODULE}.RMSNorm", MockRMSNorm),
+    ):
+        yield
+
+
+# =========================
+# 3. 配置相关 mock
+# =========================
+
+def _make_dsa_config(
+    index_topk=2048,
+    index_n_heads=64,
+    index_head_dim=128,
+    qk_rope_head_dim=64,
+    rms_norm_eps=1e-6,
+    rope_type="default",
+    factor=2.0,
+    mscale_all_dim=False,
+    apply_yarn_scaling=True,
+):
+    return SimpleNamespace(
+        index_topk=index_topk,
+        index_n_heads=index_n_heads,
+        index_head_dim=index_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        rms_norm_eps=rms_norm_eps,
+        rope_parameters={
+            "rope_type": rope_type,
+            "factor": factor,
+            "mscale_all_dim": mscale_all_dim,
+            "apply_yarn_scaling": apply_yarn_scaling,
+        },
+    )
+
+
+def _make_vllm_config(
+    speculative_config=None,
+    decode_gear_list=None,
+    cudagraph_capture_sizes=None,
+):
+    return SimpleNamespace(
+        speculative_config=speculative_config,
+        npu_compilation_config=SimpleNamespace(decode_gear_list=decode_gear_list or [1]),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=cudagraph_capture_sizes),
+    )
+
+
+@contextmanager
+def _mock_model_extra_config(
+    seq_parallel=False,
+    omni_cache=False,
+    mlaprolog_op=False,
+    mtp_remove_redundant_kv=False,
+    enable_dsa=False,
+):
+    with patch(
+        f"{DSA_MODULE}.model_extra_config",
+        MagicMock(
+            parall_config=MagicMock(ena_seq_parallel=seq_parallel),
+            operator_opt_config=MagicMock(
+                use_omni_cache=omni_cache,
+                enable_mlaprolog=mlaprolog_op,
+                mtp_remove_redundant_kv=mtp_remove_redundant_kv,
+                enable_dsa=enable_dsa,
+            ),
+        ),
+    ):
+        yield
+
+
+@contextmanager
+def _mock_forward_context(seq_lens: list, prefill: bool = True):
+    ctx = MagicMock()
+    ctx.attn_metadata = MagicMock()
+    ctx.virtual_engine = 0
+    ctx.capturing = False
+
+    class _StageMetadata:
+        def __init__(self, q_lens: list, kv_lens: list, pg: int = 128):
+            cu_q_lens = torch.cumsum(torch.tensor(q_lens, dtype=torch.int32, device="cpu"), dim=0)
+            self.query_cumlens = torch.tensor([0] + cu_q_lens.tolist(), dtype=torch.int32, device="cpu").unsqueeze(0)
+            self.seq_lens = torch.tensor(kv_lens, dtype=torch.int32, device="cpu")
+            self.block_table = torch.zeros(sum(q_lens), pg, dtype=torch.int32, device="cpu")
+            self.prefix_meta = None
+
+    if prefill:
+        ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
+        ctx.attn_metadata.decode = None
+        ctx.attn_metadata.slot_mapping = torch.arange(sum(seq_lens), dtype=torch.int64, device="cpu")
+    else:
+        ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)
+        ctx.attn_metadata.prefill = None
+        ctx.attn_metadata.slot_mapping = torch.arange(len(seq_lens), dtype=torch.int64, device="cpu")
+
+    with patch(f"{DSA_MODULE}.get_forward_context", return_value=ctx):
+        yield
+
+
+# =========================
+# patch_and_gen_configs
+# =========================
+
+@contextmanager
+def _patch_and_gen_configs(
+    prefill: bool = True,
+    ena_seq_parallel: bool = False,
+    use_omni_cache: bool = False,
+    enable_mlaprolog: bool = False,
+    seq_lens: list = [32, 47],
+    hidden_size: int = 2048,
+    q_lora_rank: int = 1536,
+    index_topk: int = 2048,
+    index_n_heads: int = 64,
+    index_head_dim: int = 128,
+    qk_rope_head_dim: int = 64,
+    rms_norm_eps: float = 1e-6,
+    num_heads: int = 32,
+    qk_nope_head_dim: int = 64,
+    v_head_dim: int = 128,
+    kv_lora_rank: int = 512,
+    tp_size: int = 4,
+    tp_rank: int = 0,
+    pg: int = 128,
+    rope_type: str = "default",
+    factor: float = 2.0,
+    mscale_all_dim: bool = False,
+    apply_yarn_scaling: bool = True,
+):
+    env = SimpleNamespace(
+        seq_lens=seq_lens,
+        tp_size=tp_size,
+        cfg_bf16=dict(dtype=torch.bfloat16, device="cpu"),
+        hidden_size=hidden_size,
+        num_heads=num_heads,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+        q_lora_rank=q_lora_rank,
+        kv_lora_rank=kv_lora_rank,
+        pg=pg,
+    )
+    cfg = _make_dsa_config(
+        index_topk=index_topk,
+        index_n_heads=index_n_heads,
+        index_head_dim=index_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        rms_norm_eps=rms_norm_eps,
+        rope_type=rope_type,
+        factor=factor,
+        mscale_all_dim=mscale_all_dim,
+        apply_yarn_scaling=apply_yarn_scaling,
+    )
+    vllm_cfg = _make_vllm_config(
+        speculative_config=None,
+        decode_gear_list=[1],
+    )
+    mock_omni = _mock_omni_cache(
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        index_head_dim=index_head_dim,
+        num_slots=16, pg=pg,
+    ) if use_omni_cache else nullcontext()
+
+    with (
+        _mock_torch_npu_stream(),
+        _mock_torch_npu(),
+        _mock_vllm_distributed(cards=tp_size, rank=tp_rank),
+        _mock_forward_context(seq_lens=seq_lens, prefill=prefill),
+        _mock_model_extra_config(
+            seq_parallel=ena_seq_parallel,
+            omni_cache=use_omni_cache,
+            mlaprolog_op=enable_mlaprolog,
+            enable_dsa=True,
+        ),
+        _mock_mla_attention(num_slots=64, pg=pg, use_omni_cache=use_omni_cache),
+        _mock_flash_comm_linear(tp_size=tp_size, ena_seq_parallel=ena_seq_parallel),
+        _mock_layernorm_rmsnorm(),
+        mock_omni,
+        _mock_misc(),
+    ):
+        yield cfg, vllm_cfg, env
+
+
+# =========================
+# Indexer 用例
+# =========================
+
+class TestIndexer:
+    def test_case_1(self):
+        with _patch_and_gen_configs(
+            prefill=True,
+            ena_seq_parallel=False,
             use_omni_cache=False,
-            enable_dsa=False,
-            mtp_remove_redundant_kv=False,
-        )
-        with patch.object(npu_dsa_mod.model_extra_config, "operator_opt_config", fake_opt_cfg, create=True):
-            m = npu_dsa_mod.NPUDeepseekSparseAttention(
-                vllm_config=self._fake_vllm_config(),
-                config=self._fake_config(),
-                hidden_size=16,
-                num_heads=4,
-                qk_nope_head_dim=4,
-                qk_rope_head_dim=4,
-                v_head_dim=4,
-                q_lora_rank=12,
-                kv_lora_rank=3,
-                cache_config=None,
+        ) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_dsa import Indexer, get_forward_context
+
+            idx = Indexer(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                q_lora_rank=env.q_lora_rank,
                 quant_config=None,
-                prefix="layers.0",
+                cache_config=None,
+            )
+            D, R = env.hidden_size, env.qk_rope_head_dim
+            QR, KI = env.q_lora_rank, cfg.index_head_dim
+
+            attn_metadata = get_forward_context().attn_metadata
+            meta = attn_metadata.prefill or attn_metadata.decode
+            T = meta.query_cumlens.flatten()[-1].item()
+            K = cfg.index_topk
+            tok_idx, ki = idx.forward(
+                x=torch.zeros(T, D, **env.cfg_bf16),
+                qr=torch.zeros(T, QR, **env.cfg_bf16),
+                cos=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
+                sin=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
+                attn_metadata=attn_metadata,
+                ki_cache=torch.zeros(16, env.pg, 1, KI, **env.cfg_bf16),
+            )
+            assert tok_idx.shape == (T, 1, K)
+            assert ki.shape == (T, 1, KI)
+
+
+# =========================
+# NPUDeepseekSparseAttention 用例
+# =========================
+
+class TestNPUDeepseekSparseAttention:
+    def _test_with_cfg(self,
+        prefill: bool = True,
+        ena_seq_parallel: bool = False,
+        use_omni_cache: bool = False,
+        enable_mlaprolog: bool = False,
+    ):
+        with _patch_and_gen_configs(
+            prefill=prefill,
+            ena_seq_parallel=ena_seq_parallel,
+            use_omni_cache=use_omni_cache,
+            enable_mlaprolog=enable_mlaprolog,
+        ) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_dsa import (
+                NPUDeepseekSparseAttention,
+                get_forward_context,
             )
 
-        self.assertTrue(hasattr(m, "q_a_proj"))
-        self.assertTrue(hasattr(m, "q_b_proj"))
-        self.assertTrue(hasattr(m, "kv_a_proj_with_mqa"))
-        self.assertTrue(hasattr(m, "rotary_emb"))
-        self.assertTrue(hasattr(m, "indexer"))
-        self.assertTrue(hasattr(m, "attn"))
-
-    @patch.object(npu_dsa_mod, "get_tensor_model_parallel_world_size", return_value=1)
-    @patch("omni_npu.v1.layers.attention.npu_dsa.yarn_get_mscale", return_value=2.0)
-    @patch("omni_npu.v1.layers.attention.npu_dsa.MLAAttention")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.get_rope")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.Indexer")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.RowParallelFlashCommLinear")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.ColumnParallelFlashCommLinear")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.ReplicatedFlashCommLinear")
-    @patch("omni_npu.v1.layers.attention.npu_dsa.RMSNorm")
-    def test_attention_init_q_lora_none_and_yarn_scaling(
-        self,
-        mock_rms,
-        mock_rep,
-        mock_col,
-        mock_row,
-        mock_indexer,
-        mock_rope,
-        mock_attn,
-        mock_mscale,
-        mock_tp,
-    ):
-        mock_rep.return_value = MagicMock()
-        mock_col.return_value = MagicMock()
-        mock_row.return_value = MagicMock()
-        mock_rms.return_value = MagicMock()
-        mock_indexer.return_value = MagicMock()
-        mock_attn.return_value = MagicMock()
-        mock_rope.return_value = MagicMock()
-
-        fake_opt_cfg = SimpleNamespace(
-            enable_mlaprolog=False,
-            use_omni_cache=False,
-            enable_dsa=False,
-            mtp_remove_redundant_kv=False,
-        )
-        with patch.object(npu_dsa_mod.model_extra_config, "operator_opt_config", fake_opt_cfg, create=True):
-            m = npu_dsa_mod.NPUDeepseekSparseAttention(
-                vllm_config=self._fake_vllm_config(),
-                config=self._fake_config(rope_type="deepseek_yarn"),
-                hidden_size=16,
-                num_heads=4,
-                qk_nope_head_dim=4,
-                qk_rope_head_dim=4,
-                v_head_dim=4,
-                q_lora_rank=None,
-                kv_lora_rank=3,
+            m = NPUDeepseekSparseAttention(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                num_heads=env.num_heads,
+                qk_nope_head_dim=env.qk_nope_head_dim,
+                qk_rope_head_dim=env.qk_rope_head_dim,
+                v_head_dim=env.v_head_dim,
+                q_lora_rank=env.q_lora_rank,
+                kv_lora_rank=env.kv_lora_rank,
                 cache_config=None,
                 quant_config=None,
-                prefix="layers.1",
             )
+            D, R = env.hidden_size, env.qk_rope_head_dim
+            attn_metadata = get_forward_context().attn_metadata
+            meta = attn_metadata.prefill or attn_metadata.decode
+            T = meta.query_cumlens.flatten()[-1].item()
+            T0 = T # for cos, sin
+            if ena_seq_parallel:
+                T = -(-T // env.tp_size) # ceil_div
+            out = m.forward(
+                x=torch.zeros(T, D, **env.cfg_bf16),
+                cos=torch.zeros(T0, 1, 1, R, **env.cfg_bf16),
+                sin=torch.zeros(T0, 1, 1, R, **env.cfg_bf16),
+            )
+            assert out.shape == (T, D)
 
-        self.assertTrue(hasattr(m, "q_proj"))
-        self.assertFalse(hasattr(m, "q_a_proj"))
-        self.assertGreater(m.scaling, 0)
+    def test_case_1(self):
+        self._test_with_cfg(
+            prefill=True,
+        )
 
+    def test_case_2(self):
+        self._test_with_cfg(
+            prefill=True,
+            use_omni_cache=True,
+        )
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_case_3(self):
+        self._test_with_cfg(
+            prefill=True,
+            ena_seq_parallel=True,
+        )
+
+    def test_case_4(self):
+        self._test_with_cfg(
+            prefill=False,
+        )
+
+    def test_case_5(self):
+        self._test_with_cfg(
+            prefill=False,
+            enable_mlaprolog=True,
+        )

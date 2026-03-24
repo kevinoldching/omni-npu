@@ -5,6 +5,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 import torch.distributed as dist
+from unittest.mock import patch
 
 from .distributed_test_common import distributed_worker_pool
 
@@ -15,14 +16,12 @@ def _logic_vocab_parallel_embedding_parallel(device, local_rank, world_size, dty
     device = torch.device(f"npu:{device}")
     vocab_size = 8
     embedding_dim = 4
-    local_batch = 2
 
     layer = NPUVocabParallelEmbedding(
         num_embeddings=vocab_size,
         embedding_dim=embedding_dim,
         org_num_embeddings=vocab_size,
         padding_size=1,
-        parallel_lmhead=True,
     ).to(device)
 
     full_weight = torch.arange(
@@ -31,82 +30,22 @@ def _logic_vocab_parallel_embedding_parallel(device, local_rank, world_size, dty
     dist.broadcast(full_weight, src=0)
     layer.weight_loader(layer.weight, full_weight)
 
-    base = local_rank * local_batch
-    input_local = torch.tensor(
-        [base % vocab_size, (base + 3) % vocab_size],
+    ids = torch.tensor(
+        [7, 1, 5],
         device=device,
         dtype=torch.long,
     )
 
-    gathered = [torch.empty_like(input_local) for _ in range(world_size)]
-    dist.all_gather(gathered, input_local)
-    full_input = torch.cat(gathered, dim=0)
+    output = layer.forward(ids)
+    expected = F.embedding(ids, full_weight)
 
-    output = layer.forward_vocab(input_local, reduce=0)
-    expected = F.embedding(full_input, full_weight)
-
-    assert output.shape == expected.shape
+    assert output.shape == expected.shape, f"{output.shape} != {expected.shape}"
+    print(output, expected)
     assert torch.allclose(output, expected, atol=1e-5, rtol=1e-5)
 
 
-def _logic_parallel_lm_head_all_to_all(device, local_rank, world_size, dtype):
-    from omni_npu.v1.layers.vocab_parallel_embedding import (
-        NPUParallelLMHead,
-        NPUVocabParallelEmbedding,
-    )
-
-    device = torch.device(f"npu:{device}")
-    vocab_size = 8
-    embedding_dim = 4
-    local_batch = 2
-
-    embed_tokens = NPUVocabParallelEmbedding(
-        num_embeddings=vocab_size,
-        embedding_dim=embedding_dim,
-        org_num_embeddings=vocab_size,
-        padding_size=1,
-        parallel_lmhead=True,
-    ).to(device)
-    lm_head = NPUParallelLMHead(
-        num_embeddings=vocab_size,
-        embedding_dim=embedding_dim,
-        org_num_embeddings=vocab_size,
-        padding_size=1,
-        parallel_lmhead=True,
-    ).to(device)
-
-    full_weight = torch.arange(
-        vocab_size * embedding_dim, device=device, dtype=dtype
-    ).reshape(vocab_size, embedding_dim)
-    dist.broadcast(full_weight, src=0)
-    embed_tokens.weight_loader(embed_tokens.weight, full_weight)
-    lm_head.tie_weights(embed_tokens)
-
-    hidden_local = torch.randn(local_batch, embedding_dim, device=device, dtype=dtype)
-
-    gathered = [torch.empty_like(hidden_local) for _ in range(world_size)]
-    dist.all_gather(gathered, hidden_local)
-    hidden_full = torch.cat(gathered, dim=0)
-    shard_size = vocab_size // world_size
-    start = local_rank * shard_size
-    end = start + shard_size
-    logits_shard = hidden_full @ full_weight[start:end].t()
-
-    gathered_logits = [torch.empty_like(logits_shard) for _ in range(world_size)]
-    dist.all_gather(gathered_logits, logits_shard)
-    chunk = logits_shard.size(0) // world_size
-    expected_chunks = [
-        g[chunk * local_rank:chunk * (local_rank + 1), :]
-        for g in gathered_logits
-    ]
-    expected = torch.cat(expected_chunks, dim=-1)
-
-    output = lm_head.forward(hidden_local, embedding_bias=None)
-
-    assert output.shape == expected.shape
-    assert torch.allclose(output, expected, atol=1e-5, rtol=1e-5)
-
-
+flash_comm_1_cfg = "omni_npu.v1.layers.vocab_parallel_embedding.model_extra_config.parall_config.ena_seq_parallel"
+@patch(flash_comm_1_cfg, True)
 def _logic_vocab_parallel_embedding_reduce_scatter_padding(
     device, local_rank, world_size, dtype
 ):
@@ -123,7 +62,7 @@ def _logic_vocab_parallel_embedding_reduce_scatter_padding(
         embedding_dim=embedding_dim,
         org_num_embeddings=org_vocab_size,
         padding_size=padding_size,
-        parallel_lmhead=False,
+        local_parallel=False,
     ).to(device)
 
     base_weight = torch.arange(
@@ -157,7 +96,7 @@ def _logic_vocab_parallel_embedding_reduce_scatter_padding(
 
     input_full = torch.tensor([0, 1, 8, 9], device=device, dtype=torch.long)
 
-    output = layer.forward_vocab(input_full, reduce=1)
+    output = layer.forward(input_full)
 
     full_vocab_weight = torch.cat([base_weight, added_weight], dim=0)
     full_out = F.embedding(input_full, full_vocab_weight)
@@ -192,16 +131,6 @@ def test_vocab_parallel_embedding_parallel(distributed_worker_pool, dtype, confi
         dtype,
         config=config,
     )
-
-
-@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_config())])
-def test_parallel_lm_head_all_to_all(distributed_worker_pool, dtype, config):
-    distributed_worker_pool(
-        _logic_parallel_lm_head_all_to_all,
-        dtype,
-        config=config,
-    )
-
 
 @pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_config())])
 def test_vocab_parallel_embedding_reduce_scatter_padding(

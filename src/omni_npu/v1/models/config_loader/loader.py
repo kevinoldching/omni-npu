@@ -12,7 +12,11 @@ import torch_npu
 # import logging
 from vllm.logger import init_logger
 
-from .features import apply_eager_mode_config, apply_omni_cache
+from .features import (
+    apply_eager_mode_config,
+    apply_omni_cache,
+    apply_seq_parallel,
+)
 
 
 logger = init_logger(__name__)
@@ -93,7 +97,6 @@ class TaskConfig:
 @dataclass
 class ModelParallelConfig:
     dense_mlp_tp_size: int = 1
-    o_proj_tp_size: int = 1
     attn_sp_size: int = 1
     redundancy_shared_expert_num: int = 0
     attn_dies: int = 0
@@ -101,8 +104,9 @@ class ModelParallelConfig:
     eh_proj_tp_size: int = 1
     layer_parallel_config: dict[str, Any] = field(default_factory=dict)
     input_split: bool = False
+    ena_seq_parallel: bool = False # 模型内，全局序列并行（tp切分token，对齐到tp_size，从vocab_embbeding到最后一个layernorm之间）
 
- 
+
 @dataclass
 class ModelOperatorOptConfig:
     enable_kv_rmsnorm_rope_cache: bool = False
@@ -377,6 +381,7 @@ def _validate_config(additional_config):
     global model_extra_config
     apply_eager_mode_config(model_extra_config)
     apply_omni_cache(additional_config)
+    apply_seq_parallel(model_extra_config)
 
 
 def _print_model_config():
