@@ -472,6 +472,26 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 logger.debug("<<< Wrapped drafter model with ACLGraphWrapper")
 
+    def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
+        if not (self.speculative_config and self.speculative_config.draft_model_config):
+            return None
+
+        hf_config = self.speculative_config.draft_model_config.hf_config
+
+        layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
+        if layer_ids and isinstance(layer_ids, (list, tuple)):
+            return tuple(layer_ids)
+
+        eagle_config = getattr(hf_config, "eagle_config", None)
+        if not isinstance(eagle_config, dict):
+            return None
+
+        layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
+        if layer_ids and isinstance(layer_ids, (list, tuple)):
+            return tuple(layer_ids)
+
+        return None
+
     def capture_model(self) -> int:
         logger.debug("<<< Capturing model in npu_model_runner")
         if self.vllm_config.npu_compilation_config.use_gegraph:

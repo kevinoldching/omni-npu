@@ -1791,6 +1791,34 @@ class TestNPUModelRunner:
             self.runner._dummy_run(num_tokens=10, skip_eplb=False)
             assert eplb_called["called"] is True
 
+    def test_get_eagle3_aux_layers_from_config(self):
+        self.runner.speculative_config = SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    eagle_aux_hidden_state_layer_ids=[2, 4, 6],
+                    eagle_config={"eagle_aux_hidden_state_layer_ids": [1, 17, 32]},
+                )
+            )
+        )
+        assert self.runner._get_eagle3_aux_layers_from_config() == (2, 4, 6)
+
+        self.runner.speculative_config = SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    eagle_config={"eagle_aux_hidden_state_layer_ids": [1, 17, 32]}
+                )
+            )
+        )
+        assert self.runner._get_eagle3_aux_layers_from_config() == (1, 17, 32)
+
+        self.runner.speculative_config = SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace())
+        )
+        assert self.runner._get_eagle3_aux_layers_from_config() is None
+
+        self.runner.speculative_config = None
+        assert self.runner._get_eagle3_aux_layers_from_config() is None
+
     def test_kv_cache_sink_attn_after_wake_up_normal_case(self, monkeypatch):
         """Test _kv_cache_sink_attn_after_wake_up with normal StaticSinkAttention module.
 

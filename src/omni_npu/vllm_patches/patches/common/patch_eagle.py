@@ -440,8 +440,9 @@ class EagleProposerPatch(VLLMPatch):
         # End Adapt
 
         if self.method == "eagle3":
-            assert isinstance(self.model, Eagle3LlamaForCausalLM)
-            target_hidden_states = self.model.combine_hidden_states(
+            draft_model = self.model.unwrap() if hasattr(self.model, "unwrap") else self.model
+            assert isinstance(draft_model, Eagle3LlamaForCausalLM)
+            target_hidden_states = draft_model.combine_hidden_states(
                 target_hidden_states
             )
             assert target_hidden_states.shape[-1] == self.hidden_size

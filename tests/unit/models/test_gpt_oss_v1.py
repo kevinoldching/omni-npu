@@ -10,11 +10,10 @@ import types
 
 import pytest
 import torch
+from vllm.model_executor.models.interfaces import supports_eagle3
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("moe_name_style", ["legacy", "new", "mixed"])
-def test_gpt_oss_model_load_weights_remap_and_permute(monkeypatch, moe_name_style):
+def import_gpt_oss_module(monkeypatch):
     repo_root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(repo_root / "src"))
     if not hasattr(torch, "npu"):
@@ -25,23 +24,35 @@ def test_gpt_oss_model_load_weights_remap_and_permute(monkeypatch, moe_name_styl
         torch.npu.config = SimpleNamespace()
     if not hasattr(torch.npu, "is_available"):
         torch.npu.is_available = lambda: False
+    if not hasattr(torch.npu, "NPUGraph"):
+        torch.npu.NPUGraph = type("NPUGraph", (), {})
+    if not hasattr(torch.npu, "Stream"):
+        torch.npu.Stream = type("Stream", (), {})
+    if not hasattr(torch.npu, "ExternalEvent"):
+        torch.npu.ExternalEvent = type("ExternalEvent", (), {})
+
     torch_npu_mod = types.ModuleType("torch_npu")
-    torch_npu_mod.__spec__ = importlib.machinery.ModuleSpec("torch_npu",
-                                                            loader=None)
-    npu_fusion_attention_mod = types.ModuleType(
-        "torch_npu.npu_fusion_attention")
+    torch_npu_mod.__spec__ = importlib.machinery.ModuleSpec("torch_npu", loader=None)
+    npu_fusion_attention_mod = types.ModuleType("torch_npu.npu_fusion_attention")
     npu_c_mod = types.ModuleType("torch_npu._C")
-    npu_task_group_handle_mod = types.ModuleType(
-        "torch_npu._C._NPUTaskGroupHandle")
+    npu_task_group_handle_mod = types.ModuleType("torch_npu._C._NPUTaskGroupHandle")
     torch_npu_mod.npu_fusion_attention = npu_fusion_attention_mod
     npu_c_mod._NPUTaskGroupHandle = npu_task_group_handle_mod
     torch_npu_mod._C = npu_c_mod
+    monkeypatch.setitem(
+        sys.modules,
+        "omni_training_custom_ops",
+        types.ModuleType("omni_training_custom_ops"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "omni_custom_ops",
+        types.ModuleType("omni_custom_ops"),
+    )
     monkeypatch.setitem(sys.modules, "torch_npu", torch_npu_mod)
-    monkeypatch.setitem(sys.modules, "torch_npu.npu_fusion_attention",
-                        npu_fusion_attention_mod)
+    monkeypatch.setitem(sys.modules, "torch_npu.npu_fusion_attention", npu_fusion_attention_mod)
     monkeypatch.setitem(sys.modules, "torch_npu._C", npu_c_mod)
-    monkeypatch.setitem(sys.modules, "torch_npu._C._NPUTaskGroupHandle",
-                        npu_task_group_handle_mod)
+    monkeypatch.setitem(sys.modules, "torch_npu._C._NPUTaskGroupHandle", npu_task_group_handle_mod)
 
     omni_pkg = types.ModuleType("omni_npu")
     omni_pkg.__path__ = [str(repo_root / "src" / "omni_npu")]
@@ -52,7 +63,14 @@ def test_gpt_oss_model_load_weights_remap_and_permute(monkeypatch, moe_name_styl
     omni_models_pkg = types.ModuleType("omni_npu.v1.models")
     omni_models_pkg.__path__ = [str(repo_root / "src" / "omni_npu" / "v1" / "models")]
     monkeypatch.setitem(sys.modules, "omni_npu.v1.models", omni_models_pkg)
-    gpt_oss_mod = importlib.import_module("omni_npu.v1.models.gpt_oss.gpt_oss")
+
+    return importlib.import_module("omni_npu.v1.models.gpt_oss.gpt_oss")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("moe_name_style", ["legacy", "new", "mixed"])
+def test_gpt_oss_model_load_weights_remap_and_permute(monkeypatch, moe_name_style):
+    gpt_oss_mod = import_gpt_oss_module(monkeypatch)
     GptOssModel = gpt_oss_mod.GptOssModel
 
     model = GptOssModel.__new__(GptOssModel)
@@ -193,32 +211,7 @@ def test_gpt_oss_model_load_weights_remap_and_permute(monkeypatch, moe_name_styl
 
 @pytest.mark.unit
 def test_gpt_oss_attention_flashcomm_transform_overrides(monkeypatch):
-    repo_root = Path(__file__).resolve().parents[3]
-    monkeypatch.syspath_prepend(str(repo_root / "src"))
-    if not hasattr(torch, "npu"):
-        monkeypatch.setattr(
-            torch, "npu", SimpleNamespace(config=SimpleNamespace()), raising=False
-        )
-    if not hasattr(torch.npu, "config"):
-        torch.npu.config = SimpleNamespace()
-    if not hasattr(torch.npu, "is_available"):
-        torch.npu.is_available = lambda: False
-
-    torch_npu_mod = types.ModuleType("torch_npu")
-    torch_npu_mod.__spec__ = importlib.machinery.ModuleSpec("torch_npu", loader=None)
-    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu_mod)
-
-    omni_pkg = types.ModuleType("omni_npu")
-    omni_pkg.__path__ = [str(repo_root / "src" / "omni_npu")]
-    monkeypatch.setitem(sys.modules, "omni_npu", omni_pkg)
-    omni_v1_pkg = types.ModuleType("omni_npu.v1")
-    omni_v1_pkg.__path__ = [str(repo_root / "src" / "omni_npu" / "v1")]
-    monkeypatch.setitem(sys.modules, "omni_npu.v1", omni_v1_pkg)
-    omni_models_pkg = types.ModuleType("omni_npu.v1.models")
-    omni_models_pkg.__path__ = [str(repo_root / "src" / "omni_npu" / "v1" / "models")]
-    monkeypatch.setitem(sys.modules, "omni_npu.v1.models", omni_models_pkg)
-
-    gpt_oss_mod = importlib.import_module("omni_npu.v1.models.gpt_oss.gpt_oss")
+    gpt_oss_mod = import_gpt_oss_module(monkeypatch)
 
     class DummyFlashLinear:
         def __init__(self, *args, **kwargs):
@@ -284,3 +277,111 @@ def test_gpt_oss_attention_flashcomm_transform_overrides(monkeypatch):
     assert rope_call_kwargs["rope_parameters"]["rope_type"] == "yarn"
     assert rope_call_kwargs["rope_parameters"]["attn_factor"] == 1.1
     assert rope_call_kwargs["rope_parameters"]["apply_yarn_scaling"] is True
+
+
+@pytest.mark.unit
+def test_gpt_oss_for_causal_lm_supports_eagle3(monkeypatch):
+    gpt_oss_mod = import_gpt_oss_module(monkeypatch)
+    model = gpt_oss_mod.GptOssForCausalLM.__new__(gpt_oss_mod.GptOssForCausalLM)
+    assert supports_eagle3(model)
+
+
+@pytest.mark.unit
+def test_gpt_oss_for_causal_lm_aux_layer_helpers(monkeypatch):
+    gpt_oss_mod = import_gpt_oss_module(monkeypatch)
+    model = gpt_oss_mod.GptOssForCausalLM.__new__(gpt_oss_mod.GptOssForCausalLM)
+    model.model = SimpleNamespace(aux_hidden_state_layers=(), layers=[object()] * 10)
+
+    model.set_aux_hidden_state_layers((1, 3, 5))
+
+    assert model.model.aux_hidden_state_layers == (1, 3, 5)
+    assert model.get_eagle3_aux_hidden_state_layers() == (2, 5, 7)
+
+
+@pytest.mark.unit
+def test_gpt_oss_model_forward_returns_aux_hidden_states(monkeypatch):
+    gpt_oss_mod = import_gpt_oss_module(monkeypatch)
+    model = gpt_oss_mod.GptOssModel.__new__(gpt_oss_mod.GptOssModel)
+
+    class DummyLayer:
+        def __call__(self, positions, hidden_states, residual):
+            if residual is None:
+                residual = torch.zeros_like(hidden_states)
+            return hidden_states + 1, residual
+
+    class DummyNorm:
+        def __call__(self, hidden_states, residual):
+            return hidden_states, residual
+
+    model.start_layer = 0
+    model.end_layer = 3
+    model.layers = [DummyLayer(), DummyLayer(), DummyLayer()]
+    model.aux_hidden_state_layers = (0, 2)
+    model.norm = DummyNorm()
+
+    monkeypatch.setattr(
+        gpt_oss_mod,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+
+    outputs = model.forward(
+        input_ids=torch.zeros(1, dtype=torch.long),
+        positions=torch.zeros(1, dtype=torch.long),
+        inputs_embeds=torch.tensor([[1.0]]),
+    )
+
+    hidden_states, aux_hidden_states = outputs
+    assert torch.equal(hidden_states, torch.tensor([[4.0]]))
+    assert len(aux_hidden_states) == 2
+    assert torch.equal(aux_hidden_states[0], torch.tensor([[1.0]]))
+    assert torch.equal(aux_hidden_states[1], torch.tensor([[3.0]]))
+
+    model.aux_hidden_state_layers = tuple()
+    outputs = model.forward(
+        input_ids=torch.zeros(1, dtype=torch.long),
+        positions=torch.zeros(1, dtype=torch.long),
+        inputs_embeds=torch.tensor([[1.0]]),
+    )
+    assert torch.equal(outputs, torch.tensor([[4.0]]))
+
+
+@pytest.mark.unit
+def test_gpt_oss_for_causal_lm_get_expert_mapping(monkeypatch):
+    gpt_oss_mod = import_gpt_oss_module(monkeypatch)
+    model = gpt_oss_mod.GptOssForCausalLM.__new__(gpt_oss_mod.GptOssForCausalLM)
+    model.config = SimpleNamespace(num_local_experts=8)
+    expected = [("param", "weight", 0, "shard")]
+    captured = {}
+
+    def fake_make_expert_params_mapping(
+        module,
+        ckpt_gate_proj_name,
+        ckpt_down_proj_name,
+        ckpt_up_proj_name,
+        num_experts,
+        num_redundant_experts,
+    ):
+        captured["module"] = module
+        captured["gate"] = ckpt_gate_proj_name
+        captured["down"] = ckpt_down_proj_name
+        captured["up"] = ckpt_up_proj_name
+        captured["num_experts"] = num_experts
+        captured["num_redundant_experts"] = num_redundant_experts
+        return expected
+
+    monkeypatch.setattr(
+        gpt_oss_mod,
+        "FusedMoE",
+        SimpleNamespace(make_expert_params_mapping=fake_make_expert_params_mapping),
+    )
+
+    assert model.get_expert_mapping() == expected
+    assert captured == {
+        "module": model,
+        "gate": "gate_proj",
+        "down": "down_proj",
+        "up": "up_proj",
+        "num_experts": 8,
+        "num_redundant_experts": 0,
+    }
