@@ -60,6 +60,17 @@ class MoMEPatch(VLLMPatch):
             self.cache_length = self.router_sliding_window - 1
             self.cache_states = torch.zeros((self.max_num_seqs + 1, self.cache_length, hidden_size), device=current_platform.device_type)
             self.padding = padding
+            spec_token_num = 0
+            if vllm_config.speculative_config:
+                spec_token_num = vllm_config.speculative_config.num_speculative_tokens
+            self.cache_capacity = self.cache_length + spec_token_num
+            self.spec_token_num = spec_token_num
+            self.cache_states = torch.zeros((self.max_num_seqs + 1, self.cache_capacity, hidden_size), device='npu')
+
+        def cache_lmove(self, cache_slot_id: torch.Tensor, target_indices: torch.Tensor):
+            tmp = torch.gather(self.cache_states[cache_slot_id], 1, target_indices.unsqueeze(-1).expand(-1, -1, self.hidden_size))
+            cache_slot_id_t = cache_slot_id.unsqueeze(0).permute(1, 0)
+            torch_npu.npu_scatter_nd_update_(self.cache_states, cache_slot_id_t, tmp)
 
         def forward(self, hidden_states: torch.Tensor, only_prefill=False, force_decode=False, short_prefill=False) -> torch.Tensor:
             forward_context = get_forward_context()
@@ -90,23 +101,25 @@ class MoMEPatch(VLLMPatch):
                     s = query_start_loc[i]
                     e = query_start_loc[i + 1]
                     local_input = hidden_states[s: e]
-                    conv_input = torch.cat([self.cache_states[cache_slot_id[i]], local_input], dim=0)
+                    conv_input = torch.cat([self.cache_states[cache_slot_id[i], :self.cache_length], local_input], dim=0)
                     conv_input_transpose = conv_input.transpose(1, 0)
                     conv_output = self.merge_conv(conv_input_transpose).transpose(1, 0)
                     if not self.padding and cache_slot_id[i] == 0:
                         conv_output[:self.cache_length] = 0
+                        self.cache_states[i + 1, :self.cache_length, :] = conv_input[-self.cache_length:, :]
+                    else:
+                        self.cache_states[i + 1, :self.cache_capacity, :] = conv_input[-self.cache_capacity:, :]
                     conv_output_list.append(conv_output)
-                    self.cache_states[i + 1 + cache_idx_offset] = conv_input[-self.cache_length:, :]
                 if e < hidden_states.shape[0]:
                     conv_output_list.append(hidden_states[e:])
                 conv_output =  torch.cat(conv_output_list, dim=0)
             else:
                 num_tokens = hidden_states.shape[0]
-                conv_input = torch.cat([self.cache_states[cache_slot_id[:num_tokens], ...], hidden_states.unsqueeze(1)], dim=1)
+                conv_input = torch.cat([self.cache_states[cache_slot_id[:num_tokens], :self.cache_length], hidden_states.unsqueeze(1)], dim=1)
                 conv_input_transpose = conv_input.permute(0, 2, 1)
                 conv_output = self.merge_conv(conv_input_transpose).permute(0, 2, 1).view(-1, self.hidden_size)
                 # idx 0 for new requests padding 0
-                self.cache_states[1: num_tokens + 1, :, :] = conv_input[:, -self.cache_length:, :]
+                self.cache_states[1: num_tokens + 1, :self.cache_length, :] = conv_input[:, -self.cache_length:, :]
             return conv_output
 
         def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):

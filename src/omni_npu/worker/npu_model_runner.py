@@ -44,9 +44,10 @@ from vllm.model_executor.models.interfaces import supports_mm_encoder_only
 from vllm.v1.worker.ubatch_utils import maybe_create_ubatch_slices
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 from vllm.v1.worker.ubatch_utils import UBatchSlices
-from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput, SamplerOutput, LogprobsLists, LogprobsTensors
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
+from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.compilation.cuda_graph import CUDAGraphStat
 
 from omni_npu.sample.sampler import NPUSamplerV1
@@ -142,10 +143,47 @@ class NPUModelRunner(GPUModelRunner):
             self.req_cache_map = {self.max_num_reqs + 1: 0}
             self.cache_slot_id = torch.zeros(self.max_num_reqs, 
                                     dtype=torch.long, device=self.device)
-        
+            self.cache_length = self.router_sliding_window - 1
+            spec_token_num = 0
+            if self.speculative_config:
+                spec_token_num = self.speculative_config.num_speculative_tokens
+            self.cache_capacity = self.cache_length + spec_token_num
+            self.target_indices = torch.arange(self.cache_capacity).repeat(self.max_num_reqs, 1).to(self.device)
+            self.cache_range = torch.arange(self.cache_capacity, device=self.device)
         hf_config = vllm_config.model_config.hf_config
         if getattr(hf_config, "use_mhc", False) and hasattr(hf_config, "vision_config"):
             self.inputs_embeds.gpu=self.inputs_embeds.gpu.repeat(1,hf_config.mhc_num_stream)
+
+    def _bookkeeping_sync(
+        self,
+        scheduler_output: "SchedulerOutput",
+        sampler_output: SamplerOutput,
+        logits: torch.Tensor | None,
+        hidden_states: torch.Tensor,
+        num_scheduled_tokens: int,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> tuple[
+        dict[str, int],
+        LogprobsLists | None,
+        list[list[int]],
+        dict[str, LogprobsTensors | None],
+        list[str],
+        dict[str, int],
+        list[int],
+    ]:
+        ret = super()._bookkeeping_sync(scheduler_output, sampler_output, logits, hidden_states, num_scheduled_tokens, spec_decode_metadata)
+
+        if spec_decode_metadata and self.router_sliding_window > 0:
+            num_accepted_tokens = (sampler_output.sampled_token_ids != -1).sum(dim=-1)
+            num_reqs = self.input_batch.num_reqs
+            spec_shifts = num_accepted_tokens - 1
+            indices_to_copy = ((self.cache_range.unsqueeze(0) + spec_shifts.unsqueeze(1)) % self.cache_capacity)
+            self.target_indices[:num_reqs].copy_(indices_to_copy)
+            self.model.model.layer_cache_lmove(
+                self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
+            self.drafter.model.model.layer_cache_lmove(
+                self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
+        return ret
 
     def _build_conv_context(self, dummy:bool = False):
         forward_context = get_forward_context()

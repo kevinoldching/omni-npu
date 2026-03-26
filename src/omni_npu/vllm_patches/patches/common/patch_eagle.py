@@ -214,6 +214,8 @@ class EagleProposerPatch(VLLMPatch):
                 else CUDAGraphMode.NONE,
                 batch_descriptor=batch_descriptor
             ):
+                if self.runner.router_sliding_window > 1:
+                    self.runner._build_conv_context(dummy=True)
                 forward_context = get_forward_context()
                 forward_context.capturing = False
                 if self.supports_mm_inputs:
@@ -522,6 +524,8 @@ class EagleProposerPatch(VLLMPatch):
             cudagraph_runtime_mode=self.target_model_cuda_graph_mode, # Adapt : get cudagraph mode from model runner
             batch_descriptor=self.batch_desc, # Adapt : get batch_descriptor from model runner
         ):
+            if self.runner.router_sliding_window > 1:
+                self.runner._build_conv_context(dummy=True)
             forward_context = get_forward_context()
             forward_context.capturing = False
         # End Adapt
