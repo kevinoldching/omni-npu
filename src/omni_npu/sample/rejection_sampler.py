@@ -612,7 +612,7 @@ def compute_probs_and_sample(
             logits, sampling_metadata, metadata,
         ).type(torch.float32)
     torch.npu.default_stream().wait_stream(stream)
-    res = torch_npu.npu_top_k_top_p_sample(logits, top_k, top_p, q, is_need_logits=True)
+    res = torch_npu.npu_top_k_top_p_sample(logits, top_k, top_p, q=q, is_need_logits=True)
     return res[0].to(torch.int32), res[1]
 
 def simple_verify(
