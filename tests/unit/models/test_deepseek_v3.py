@@ -140,37 +140,6 @@ class TestMoEMixins(unittest.TestCase):
 
 
 class TestDeepseekV2MoEMethods(unittest.TestCase):
-    def test_bind_prefetch_moe_to_experts(self):
-        m = deepseek_v3_mod.DeepseekV2MoE.__new__(deepseek_v3_mod.DeepseekV2MoE)
-        m.prefetch_moe = deepseek_v3_mod.DeepseekV2MoE.prefetch_moe.__get__(
-            m, deepseek_v3_mod.DeepseekV2MoE
-        )
-        m.experts = SimpleNamespace()
-
-        with patch.object(
-            deepseek_v3_mod.model_extra_config,
-            "operator_opt_config",
-            SimpleNamespace(enable_prefetch=True),
-        ):
-            m._bind_prefetch_moe_to_experts()
-
-        self.assertTrue(hasattr(m.experts, "prefetch_moe"))
-
-    def test_prefetch_moe_calls_prefetch_weight(self):
-        m = deepseek_v3_mod.DeepseekV2MoE.__new__(deepseek_v3_mod.DeepseekV2MoE)
-        m.min_prefetch_size = 1
-        m.prefetch_weight = MagicMock()
-        m.w13_weight = torch.ones(1)
-        m.w2_weight = torch.ones(1)
-        m.shared_experts = SimpleNamespace(
-            gate_up_proj=SimpleNamespace(weight=torch.ones(1)),
-            down_proj=SimpleNamespace(weight=torch.ones(1)),
-        )
-        trig = torch.ones(1)
-
-        m.prefetch_moe(trig, prefetch_experts=True, prefetch_shared_experts=True)
-        self.assertGreaterEqual(m.prefetch_weight.call_count, 4)
-
     def test_forward_with_and_without_sequence_parallel(self):
         m = deepseek_v3_mod.DeepseekV2MoE.__new__(deepseek_v3_mod.DeepseekV2MoE)
         m.is_sequence_parallel = False
@@ -443,13 +412,6 @@ class _FakeDecoderForwardLayer(nn.Module):
         return hidden_states + 1.0, residual + 1.0
 
 
-class _FakeMoEExpertsForPrefetch:
-    def __init__(self):
-        self.ep_size = 128
-        self.quant_config = True
-        self.shared_experts = object()
-
-
 class _FakePPGroup:
     def __init__(self, is_first_rank, is_last_rank):
         self.is_first_rank = is_first_rank
@@ -614,7 +576,7 @@ class TestInitHeavyPaths(unittest.TestCase):
         self.assertTrue(d1.is_moe)
         self.assertFalse(d2.is_moe)
 
-    def test_model_init_forward_and_prefetch(self):
+    def test_model_init_and_forward(self):
         fake_cfg = SimpleNamespace(
             vocab_size=32,
             hidden_size=8,
@@ -648,34 +610,6 @@ class TestInitHeavyPaths(unittest.TestCase):
         ):
             out = m.forward(ids, pos, intermediate_tensors=None, inputs_embeds=None)
         self.assertEqual(tuple(out.shape), (3, 8))
-
-        selected = _FakeMoEExpertsForPrefetch()
-        selected.prefetch_tensors_map = {}
-        layer0 = SimpleNamespace(is_moe=True, mlp=SimpleNamespace(experts=selected))
-        next_attn = SimpleNamespace(
-            q_a_proj=SimpleNamespace(weight=torch.ones(1)),
-            q_b_proj=SimpleNamespace(weight=torch.ones(1)),
-            attn=SimpleNamespace(impl=SimpleNamespace(W_UK_T=torch.ones(1))),
-            kv_a_proj_with_mqa=SimpleNamespace(weight=torch.ones(1)),
-        )
-        layer1 = SimpleNamespace(is_moe=False, self_attn=next_attn)
-        m.start_layer = 0
-        m.end_layer = 2
-        m.layers = [layer0, layer1]
-        with patch.object(
-            deepseek_v3_mod.model_extra_config,
-            "operator_opt_config",
-            SimpleNamespace(
-                enable_prefetch=True,
-                attn_prefetch=10,
-                expert_down_prefetch=11,
-                expert_gate_up_prefetch=12,
-                shared_expert_down_prefetch=13,
-                shared_expert_gate_up_prefetch=14,
-            ),
-        ):
-            m.prefetch_post_load()
-        self.assertIn("q_a_proj_weight", selected.prefetch_tensors_map)
 
     def test_model_forward_non_first_rank_returns_intermediate(self):
         m = deepseek_v3_mod.DeepseekV2Model.__new__(deepseek_v3_mod.DeepseekV2Model)

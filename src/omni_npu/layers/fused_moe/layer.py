@@ -25,6 +25,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.shared_fused_moe import SharedFusedMoE
 
 from omni_npu.layers.utils import named_stream
+from omni_npu.layers.prefetch import PrefetchManager
 from omni_npu.layers.fused_moe.fused_moe import fused_experts_tp
 from omni_npu.layers.fused_moe.prepare_permute_unpermute_finalize import PreparePermuteResult
 from omni_npu.layers.fused_moe.fused_moe_method_base import NPUFusedMoEMethodBase
@@ -34,14 +35,14 @@ torch.npu.config.allow_internal_format = True
 logger = init_logger(__name__)
 FULL_LOAD_WEIGHT_NDIM = 3
 
-
 @UnquantizedFusedMoEMethod.register_oot
 class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig):
         super().__init__(moe)
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
-        self.shared_experts_stream = named_stream("shared_experts_stream")
+        self.model_prefetch = PrefetchManager()
+        self.sub_stream = named_stream("sub_stream")
 
     def apply(
         self,
@@ -105,6 +106,13 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
                         router_logits, (0, 0, 0, num_pads), value=0
                     )
                 router_logits = router_logits[start:end]
+        
+        enable_prefetch = model_extra_config.operator_opt_config.enable_prefetch
+        cur_stream = torch_npu.npu.current_stream()
+        if enable_prefetch:
+            self.sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.sub_stream):
+                self.model_prefetch.prefetch("moe", router_logits, layer=layer)
 
         topk_weights, topk_ids = NPUFusedMoE.select_experts(
             router_logits=router_logits,
@@ -130,15 +138,19 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
 
         shared_output = None
         if layer.shared_experts is not None:
-            cur_stream = torch.npu.current_stream()
-            self.shared_experts_stream.wait_stream(cur_stream)
-            with torch.npu.stream(self.shared_experts_stream):
+            self.sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.sub_stream):
                 if layer.shared_experts.gate_up_proj.tp_size > 1:
                     # Shared experts with TP>1 require full hidden_states;
                     # output is all-reduced later.
                     shared_output = layer.shared_experts(hidden_states)
                 else:
                     shared_output = layer.shared_experts(x_slice)
+
+        if enable_prefetch:
+            self.sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.sub_stream):
+                self.model_prefetch.prefetch("next_attn", shared_output, layer=layer)
 
         routed_output = self.apply_unpermute_finalize(
             strategy_impl,
@@ -149,8 +161,10 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
             prepare_permute_result,
         )
 
+        if layer.shared_experts is not None or enable_prefetch:
+            cur_stream.wait_stream(self.sub_stream)
+
         if layer.shared_experts is not None:
-            cur_stream.wait_stream(self.shared_experts_stream)
             if layer.shared_experts.gate_up_proj.tp_size > 1:
                 shared_output = tensor_model_parallel_all_reduce(shared_output)
             if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
@@ -158,7 +172,6 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
 
         if is_need_slice:
             routed_output = tensor_model_parallel_all_gather(routed_output, dim=0)[:orig_num_tokens]
-
         if shared_output is not None:
             return shared_output, routed_output
         return routed_output
