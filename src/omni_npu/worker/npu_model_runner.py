@@ -483,9 +483,8 @@ class NPUModelRunner(GPUModelRunner):
         super().load_model(eep_scale_up)
 
         if hasattr(self.model, "model"):
-            prefetch_post_load_hook = getattr(self.model.model, "prefetch_post_load", None)
-            if callable(prefetch_post_load_hook):
-                prefetch_post_load_hook()
+            from omni_npu.layers.prefetch import setup_prefetch_for_model
+            setup_prefetch_for_model(self.model.model)
 
         if hasattr(self, "drafter") and isinstance(self.drafter, EagleProposer):
             prepare_communication_buffer_for_model(self.drafter.model)

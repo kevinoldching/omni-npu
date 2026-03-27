@@ -907,8 +907,6 @@ class TestNPUModelRunner:
                 self.model = SimpleNamespace()
             if not hasattr(self.model, "model"):
                 self.model.model = SimpleNamespace()
-            if not hasattr(self.model.model, "prefetch_post_load"):
-                self.model.model.prefetch_post_load = lambda: None
             return None
 
         monkeypatch.setattr(
@@ -972,33 +970,37 @@ class TestNPUModelRunner:
         self.runner.load_model(eep_scale_up=False)
         assert prepare_called["called"] is True
 
-    def test_load_model_calls_prefetch_post_load_hook(self, monkeypatch):
-        """Test load_model calls model.prefetch_post_load() if present."""
-        monkeypatch.setattr(GPUModelRunner,
-                            "load_model",
-                            lambda self, eep_scale_up=False: None)
+    def test_load_model_calls_setup_prefetch_for_model(self, monkeypatch):
+        """load_model 在 super 返回后应对内层模块调用 setup_prefetch_for_model。"""
+        monkeypatch.setattr(
+            GPUModelRunner,
+            "load_model",
+            lambda self, eep_scale_up=False: None,
+        )
 
-        # Ensure we don't enter ACLGraphWrapper branch.
         self.runner.compilation_config = SimpleNamespace(
             cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
             cudagraph_capture_sizes=None,
         )
 
-        prefetch_called = {"called": False}
+        seen = []
 
-        def prefetch_post_load():
-            prefetch_called["called"] = True
+        def capture(inner_model):
+            seen.append(inner_model)
 
-        # In normal runtime, vLLM may wrap torch module as `self.model.model`.
-        raw_model = SimpleNamespace(prefetch_post_load=prefetch_post_load)
-        self.runner.model = SimpleNamespace(model=raw_model)
+        monkeypatch.setattr(
+            "omni_npu.layers.prefetch.setup_prefetch_for_model",
+            capture,
+        )
 
-        # Avoid EagleProposer branch.
+        inner = SimpleNamespace()
+        self.runner.model = SimpleNamespace(model=inner)
+
         if hasattr(self.runner, "drafter"):
             delattr(self.runner, "drafter")
 
         self.runner.load_model(eep_scale_up=False)
-        assert prefetch_called["called"] is True
+        assert seen == [inner]
 
     def test_load_model_with_cudagraph(self, monkeypatch):
         """Test load_model creates ACLGraphWrapper when cudagraph is enabled.

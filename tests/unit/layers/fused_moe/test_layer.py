@@ -9,6 +9,11 @@ import pytest
 import torch
 
 
+class _DummyStream:
+    def wait_stream(self, _other):
+        return None
+
+
 @pytest.fixture
 def layer_module(monkeypatch):
     torch_npu = sys.modules["torch_npu"]
@@ -24,7 +29,10 @@ def layer_module(monkeypatch):
             torch.zeros(2, 1, dtype=torch.int32),
         )
     )
-    torch_npu.npu = SimpleNamespace(get_device_name=lambda _: "Ascend910C")
+    torch_npu.npu = SimpleNamespace(
+        get_device_name=lambda _: "Ascend910C",
+        current_stream=lambda: _DummyStream(),
+    )
 
     context_holder = SimpleNamespace(attn_metadata={})
     monkeypatch.setattr(
@@ -68,14 +76,15 @@ class _DummyStrategy:
         return hidden_states
 
 
-class _DummyStream:
-    def wait_stream(self, _other):
-        return None
-
-
 @contextmanager
 def _stream_ctx(_stream):
     yield
+
+
+def _stub_apply_prefetch_attrs(method, module, monkeypatch):
+    method.sub_stream = _DummyStream()
+    method.model_prefetch = MagicMock()
+    monkeypatch.setattr(module.torch.npu, "stream", _stream_ctx, raising=False)
 
 
 @pytest.mark.unit
@@ -180,6 +189,7 @@ def test_apply_slices_and_gathers_on_all2all(layer_module, monkeypatch):
     method = module.NPUUnquantizedFusedMoEMethod.__new__(module.NPUUnquantizedFusedMoEMethod)
     method.tp_size = 2
     method.tp_rank = 1
+    _stub_apply_prefetch_attrs(method, module, monkeypatch)
     method.select_communication_strategy = MagicMock(return_value=("all2all", _DummyStrategy()))
     method.apply_prepare_permute = MagicMock(
         return_value=module.PreparePermuteResult(
@@ -228,9 +238,9 @@ def test_apply_with_gate_and_shared_experts_adds_plugin_output(layer_module, mon
     module, _, context_holder = layer_module
     context_holder.attn_metadata = {}
     method = module.NPUUnquantizedFusedMoEMethod.__new__(module.NPUUnquantizedFusedMoEMethod)
-    method.shared_experts_stream = _DummyStream()
     method.tp_size = 1
     method.tp_rank = 0
+    _stub_apply_prefetch_attrs(method, module, monkeypatch)
     method.select_communication_strategy = MagicMock(return_value=("agrs", _DummyStrategy()))
     method.apply_prepare_permute = MagicMock(
         return_value=module.PreparePermuteResult(
@@ -286,9 +296,9 @@ def test_apply_shared_experts_reduce_branch(layer_module, monkeypatch):
     module, _, context_holder = layer_module
     context_holder.attn_metadata = {}
     method = module.NPUUnquantizedFusedMoEMethod.__new__(module.NPUUnquantizedFusedMoEMethod)
-    method.shared_experts_stream = _DummyStream()
     method.tp_size = 2
     method.tp_rank = 1
+    _stub_apply_prefetch_attrs(method, module, monkeypatch)
     method.select_communication_strategy = MagicMock(return_value=("all2all", _DummyStrategy()))
     method.apply_prepare_permute = MagicMock(
         return_value=module.PreparePermuteResult(
@@ -301,7 +311,6 @@ def test_apply_shared_experts_reduce_branch(layer_module, monkeypatch):
     method.apply_unpermute_finalize = MagicMock(return_value=torch.full((2, 4), 1.0))
     monkeypatch.setattr(module, "named_stream", lambda _name: _DummyStream())
     monkeypatch.setattr(module.torch.npu, "current_stream", lambda: _DummyStream(), raising=False)
-    monkeypatch.setattr(module.torch.npu, "stream", _stream_ctx, raising=False)
     monkeypatch.setattr(
         module,
         "tensor_model_parallel_all_gather",
@@ -423,6 +432,7 @@ def test_apply_slice_path_without_padding_slices_router_logits(layer_module, mon
     method = module.NPUUnquantizedFusedMoEMethod.__new__(module.NPUUnquantizedFusedMoEMethod)
     method.tp_size = 2
     method.tp_rank = 1
+    _stub_apply_prefetch_attrs(method, module, monkeypatch)
     method.select_communication_strategy = MagicMock(return_value=("all2all", _DummyStrategy()))
     method.apply_prepare_permute = MagicMock(
         return_value=module.PreparePermuteResult(

@@ -147,6 +147,10 @@ def mock_dependencies(monkeypatch: pytest.MonkeyPatch):
     torch_npu_module.npu_dequant_swiglu_quant = (
         lambda **kwargs: (kwargs["x"].to(torch.int8), torch.ones(kwargs["x"].shape[0]))
     )
+    torch_npu_module.npu = SimpleNamespace(
+        current_stream=lambda: DummyNPUStream(),
+        get_device_name=lambda _: "Ascend910B",
+    )
 
     _make_package(monkeypatch, "vllm")
     logger_module = _make_module(monkeypatch, "vllm.logger")
@@ -453,7 +457,12 @@ def test_apply_with_ep_returns_tuple_when_shared_experts_enabled(
     layer = MockMoELayer(use_ep=True)
     layer.quant_config = object()
     layer.shared_experts = lambda x: torch.full_like(x, 2.0)
-    layer.shared_experts.gate_up_proj = SimpleNamespace(tp_size=1)
+    layer.shared_experts.gate_up_proj = SimpleNamespace(
+        tp_size=1, weight=torch.zeros(1, dtype=torch.float32)
+    )
+    layer.shared_experts.down_proj = SimpleNamespace(
+        tp_size=1, weight=torch.zeros(1, dtype=torch.float32)
+    )
 
     method = _make_method(compressed_moe_module, layer)
     method.select_communication_strategy = lambda n: (
@@ -530,7 +539,12 @@ def test_apply_shared_experts_tp_gt_1_uses_full_hidden_states(
     )
 
     shared = MagicMock(return_value=torch.full((3, 4), 6.0))
-    shared.gate_up_proj = SimpleNamespace(tp_size=2)
+    shared.gate_up_proj = SimpleNamespace(
+        tp_size=2, weight=torch.zeros(1, dtype=torch.float32)
+    )
+    shared.down_proj = SimpleNamespace(
+        tp_size=2, weight=torch.zeros(1, dtype=torch.float32)
+    )
     layer.shared_experts = shared
 
     hidden_states = torch.randn(3, 4, dtype=torch.bfloat16)

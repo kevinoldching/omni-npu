@@ -42,6 +42,6 @@
         "enable_prefetch": false,
         "expert_gate_up_prefetch": 50,
         "expert_down_prefetch": 0,
-        "attn_prefetch": 96
+        "attn_prefetch": 32
     }
 }
