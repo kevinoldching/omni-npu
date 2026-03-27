@@ -1,6 +1,5 @@
 import importlib
 import importlib.util
-import logging
 import os
 import sys
 import unittest
@@ -405,8 +404,8 @@ class TestOpenPanguEmbeddedAttention(unittest.TestCase):
                 num_hidden_layers=4,
                 num_nextn_predict_layers=0,
                 model_type="PanguEmbedded",
+                rope_scaling={"mrope_section": [1, 2, 3]},  # Fix: add rope_scaling to config
             )
-            rope_scaling = {"mrope_section": [1, 2, 3]}
             attn = openpangu_mod.OpenPanguEmbeddedAttention.__new__(
                 openpangu_mod.OpenPanguEmbeddedAttention
             )
@@ -416,9 +415,8 @@ class TestOpenPanguEmbeddedAttention(unittest.TestCase):
             # Inject the mocked function
             import vllm.model_executor.layers.rotary_embedding as re_mod
             re_mod.get_rope_wrapper = mock_rope_wrapper
-            attn._init_rotary_emb(
-                cfg, rope_scaling=rope_scaling, is_mrope=True, cache_layer=4, quant_config=None
-            )
+            # Fix: call _init_rotary_emb with correct signature (config, quant_config only)
+            attn._init_rotary_emb(cfg, quant_config=None)
             self.assertIsNotNone(attn.rotary_emb)
 
 
@@ -805,6 +803,7 @@ class TestOpenPanguDecoderLayer(unittest.TestCase):
         self.assertTrue(d.forward_normal.called)
         d2 = openpangu_mod.OpenPanguDecoderLayer.__new__(openpangu_mod.OpenPanguDecoderLayer)
         d2.use_mhc = True
+        d2.is_mtp_layer = False  # Fix: add missing is_mtp_layer attribute
         d2.forward_normal = MagicMock()
         d2.forward_mhc = MagicMock(return_value=(torch.ones(2, 8), None))
         d2.forward(torch.zeros(2, dtype=torch.long), torch.ones(2, 8), None)
