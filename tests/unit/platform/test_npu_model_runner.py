@@ -324,6 +324,25 @@ class TestNPUModelRunner:
         # Verify target indices was updated based on accepted tokens
         assert not torch.equal(runner.target_indices[:3], initial_target_indices[:3])
 
+        mock_model_mm = MagicMock()
+        mock_model_mm.language_model = MagicMock()
+        mock_model_mm.language_model.model = MagicMock()
+        mock_model_mm.language_model.model.layer_cache_lmove = MagicMock()
+        runner.model = mock_model_mm
+
+        runner.drafter.model.model.layer_cache_lmove = MagicMock()
+
+        result = runner._bookkeeping_sync(
+            scheduler_output=mock_scheduler_output,
+            sampler_output=mock_sampler_output,
+            logits=None,
+            hidden_states=torch.randn(10, 64, device=self.npu_device),
+            num_scheduled_tokens=10,
+            spec_decode_metadata=mock_spec_metadata
+        )
+
+        mock_model_mm.language_model.model.layer_cache_lmove.assert_called_once()
+
     def test_build_conv_context(self, monkeypatch):
         """Test _build_conv_context method."""
         # Mock the necessary components
