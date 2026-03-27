@@ -996,3 +996,15 @@ class NPUModelRunner(GPUModelRunner):
                 for attn_builder in attn_group.metadata_builders:
                     if hasattr(attn_builder, "reinit_block_table_with_sink"):
                         attn_builder.reinit_block_table_with_sink()
+
+    def unregister_kv_caches(self):
+        if self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.kv_connector == "LLMDataDistConnector":
+            if has_kv_transfer_group():
+                logger.info(f"unregister_kv_caches")
+                get_kv_transfer_group().unregister_kv_caches()
+
+    def reregister_kv_caches(self):
+        if self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.kv_connector == "LLMDataDistConnector":
+            if has_kv_transfer_group():
+                logger.info(f"reregister_kv_caches")
+                get_kv_transfer_group().register_kv_caches(self.kv_caches)

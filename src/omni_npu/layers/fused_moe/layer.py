@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 import os
+import multiprocessing
 from typing import Optional, Callable, Union
 
 import torch, torch_npu
@@ -180,8 +181,11 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
         super().process_weights_after_loading(layer)
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2).contiguous()
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2).contiguous()
+        current_method = multiprocessing.get_start_method()
+        multiprocessing.set_start_method('spawn', force=True)
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 29)
         layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, 29)
+        multiprocessing.set_start_method(current_method, force=True)
         set_weight_attrs(layer.w13_weight, {"is_weight_transposed": True})
         set_weight_attrs(layer.w2_weight, {"is_weight_transposed": True})
 
