@@ -2,6 +2,7 @@ from collections.abc import Iterable
 from typing import Any
 
 import torch
+import torch_npu
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -43,7 +44,105 @@ from vllm.model_executor.models.openpangu import (
     OpenPanguMLP,
     check_ffn_act_fn,
 ) 
+from vllm.model_executor.layers.attention.static_sink_attention import (
+    StaticSinkAttention,
+    create_static_sink_attention_backend
+)
+from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+)
+from vllm.attention.layer import Attention
+from vllm.model_executor.custom_op import CustomOp
+from vllm.forward_context import ForwardContext, get_forward_context
+class StaticSinkAttentionNPU(StaticSinkAttention):
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        scale: float,
+        sink_len: int,
+        attn_backend: type[AttentionBackend] | None = None,
+        cache_config: CacheConfig | None = None,
+        **kwargs,
+    ):
+        dtype = torch.get_default_dtype()
+        CustomOp.__init__(self)
+        if cache_config is not None:
+            kv_cache_dtype = cache_config.cache_dtype
+            block_size = cache_config.block_size
+        else:
+            kv_cache_dtype = "auto"
+            block_size = 16
 
+        if attn_backend is not None:
+            underlying_attn_backend = attn_backend
+        else:
+            underlying_attn_backend = get_attn_backend(
+                head_size, dtype, kv_cache_dtype, block_size
+            )
+        attn_backend = create_static_sink_attention_backend(
+            underlying_attn_backend,  # type: ignore[arg-type]
+            sink_len=sink_len,
+        )
+        Attention.__init__(
+            self=self,
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=scale,
+            cache_config=cache_config,
+            attn_backend=attn_backend,
+            **kwargs,
+        )
+
+        self.sink_len = sink_len
+        self.block_size = block_size
+        self.sink_populated = False
+        self.sink_key = None
+        self.sink_value = None
+
+    def populate_sink_kv(self, self_k_cache, self_v_cache):
+        sink_kv_slot_mapping = torch.arange(
+            self.block_size,
+            self.sink_len + self.block_size,
+            device=current_platform.current_device(),
+            dtype=torch.long,
+        ).unsqueeze(dim=1)
+
+        torch_npu.npu_scatter_nd_update_(self_k_cache.view(-1, self_k_cache.shape[-1]), sink_kv_slot_mapping, self.sink_key.squeeze(dim=1))
+        torch_npu.npu_scatter_nd_update_(self_v_cache.view(-1, self_v_cache.shape[-1]), sink_kv_slot_mapping, self.sink_value.squeeze(dim=1))
+
+        # We only populate the sink_key and sink_value once
+        self.sink_populated = True
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output_shape: torch.Size | None = None,
+    ) -> torch.Tensor:
+        assert self.sink_key is not None and self.sink_value is not None, (
+            "sink_key and sink_value have not been prepared"
+        )
+        def maybe_populate_sink_npu(
+            self_k_cache: torch.Tensor,
+            self_v_cache: torch.Tensor,
+            layer_name: str,
+        ) -> None:
+            forward_context: ForwardContext = get_forward_context()
+            self = forward_context.no_compile_layers[layer_name]
+            if self.sink_populated or self_k_cache.numel() == 0:
+                return
+            self.populate_sink_kv(self_k_cache, self_v_cache)
+        if not self.sink_populated:
+            forward_context: ForwardContext = get_forward_context()
+            self_kv_cache = self.kv_cache[forward_context.virtual_engine]
+            if self_kv_cache is not None and len(self_kv_cache) > 0:
+                maybe_populate_sink_npu(self_kv_cache[0], self_kv_cache[1], self.layer_name)
+
+        return super().forward(query, key, value, output_shape)
+        
 
 @register_patch("OpenPanguMoEPatch", OpenPanguMoE)
 class OpenPanguMoEPatch(VLLMPatch):
@@ -260,7 +359,7 @@ class openpanguPatch(VLLMPatch):
             # Resolve StaticSinkAttention at runtime so we pick patched symbol.
             from vllm.attention import layer as attn_layer
 
-            self.attn = attn_layer.StaticSinkAttention(
+            self.attn = StaticSinkAttentionNPU(
                 self.num_heads,
                 self.head_dim,
                 self.scaling,
