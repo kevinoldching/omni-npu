@@ -24,7 +24,7 @@ def mock_inputs():
 
 class TestNpuGraphExAdaptor:
     def test_compile_with_tuple_output(self, default_npugraph_ex_adaptor, mock_inputs):
-        """Test graph_returns_tuple output is tplue"""
+        """Test graph_returns_tuple output is tuple"""
         with patch("torch._inductor.compile_fx.graph_returns_tuple") as mock_graph_returns_tuple:
             with patch("torchair.get_npu_backend") as mock_get_npu_backend:
                 with patch("omni_npu.compilation.npugraph_ex_config.get_aclgraph_config") as mock_get_aclgraph_config:
@@ -33,7 +33,7 @@ class TestNpuGraphExAdaptor:
                     graph, example_inputs, compiler_config = mock_inputs
 
                     mock_config = MagicMock()
-                    mock_config.npugraph_ex_config = {"enable": True, "enable_static_kernel": False}
+                    mock_config.npugraph_ex_config = {"enable": True, "static_kernel_compile": False}
                     mock_get_aclgraph_config.return_value = mock_config
 
                     mock_npugraph_ex = MagicMock()
@@ -53,7 +53,7 @@ class TestNpuGraphExAdaptor:
 
 
     def test_compile_with_non_tuple_output(self, default_npugraph_ex_adaptor, mock_inputs):
-        """Test graph_returns_tuple output is not tplue"""
+        """Test graph_returns_tuple output is not tuple"""
         with patch("torch._inductor.compile_fx.graph_returns_tuple") as mock_graph_returns_tuple:
             with patch("torchair.get_npu_backend") as mock_get_npu_backend:
                 with patch("omni_npu.compilation.npugraph_ex_config.get_aclgraph_config") as mock_get_aclgraph_config:
@@ -73,7 +73,7 @@ class TestNpuGraphExAdaptor:
                     graph.graph = mock_fx_graph
 
                     mock_config = MagicMock()
-                    mock_config.npugraph_ex_config = {"enable": True, "enable_static_kernel": False}
+                    mock_config.npugraph_ex_config = {"enable": True, "static_kernel_compile": False}
                     mock_get_aclgraph_config.return_value = mock_config
 
                     mock_npugraph_ex = MagicMock()
@@ -115,5 +115,53 @@ class TestNpuGraphExAdaptor:
 
             mock_get_aclgraph_config.assert_called_once()
 
+    def test_compile_with_multiple_config_options(self, default_npugraph_ex_adaptor, mock_inputs):
+        """Test with multiple configuration options set"""
+        with patch("torch._inductor.compile_fx.graph_returns_tuple") as mock_graph_returns_tuple:
+            with patch("torchair.get_npu_backend") as mock_get_npu_backend:
+                with patch("omni_npu.compilation.npugraph_ex_config.get_aclgraph_config") as mock_get_aclgraph_config:
+                    with patch("torchair.CompilerConfig") as mock_compiler_config_class:
+                        mock_graph_returns_tuple.return_value = True
+
+                        graph, example_inputs, compiler_config = mock_inputs
+
+                        custom_post_pass = MagicMock()
+                        custom_pre_pass = MagicMock()
+                        compiler_config["post_grad_custom_post_pass"] = custom_post_pass
+                        compiler_config["post_grad_custom_pre_pass"] = custom_pre_pass
+
+                        mock_config = MagicMock()
+                        mock_config.npugraph_ex_config = {
+                            "enable": True,
+                            "capture_limit": 100,
+                            "clone_input": False,
+                            "clone_output": True,
+                            "remove_noop_ops": False,
+                            "inplace_pass": False,
+                            "input_inplace_pass": False,
+                            "pattern_fusion_pass": False,
+                         }
+                        mock_get_aclgraph_config.return_value = mock_config
+ 
+                        mock_config_obj = MagicMock()
+                        mock_compiler_config_class.return_value = mock_config_obj
+ 
+                        mock_npugraph_ex = MagicMock()
+                        mock_npugraph_ex.return_value = MagicMock(spec=Callable)
+                        mock_get_npu_backend.return_value = mock_npugraph_ex
+
+                        result = default_npugraph_ex_adaptor.compile(graph, example_inputs, compiler_config)
+
+                        # Verify all configurations were applied
+                        assert mock_config_obj.debug.aclgraph.static_capture_size_limit == 100
+                        assert mock_config_obj.debug.aclgraph.clone_input is False
+                        assert mock_config_obj.debug.aclgraph.enable_output_clone is True
+                        assert mock_config_obj.experimental_config.remove_noop_ops is False
+                        assert mock_config_obj.debug.aclgraph.disable_reinplace_inplaceable_ops_pass is False
+                        assert mock_config_obj.debug.aclgraph.disable_reinplace_input_mutated_ops_pass is False
+                        assert mock_config_obj.experimental_config.pattern_fusion_pass is False
+                        assert mock_config_obj.post_grad_custom_post_pass == custom_post_pass
+                        assert mock_config_obj.post_grad_custom_pre_pass == custom_pre_pass
+                        assert result[0] is not None
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
