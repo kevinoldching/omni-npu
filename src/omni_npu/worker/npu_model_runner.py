@@ -179,8 +179,12 @@ class NPUModelRunner(GPUModelRunner):
             spec_shifts = num_accepted_tokens - 1
             indices_to_copy = ((self.cache_range.unsqueeze(0) + spec_shifts.unsqueeze(1)) % self.cache_capacity)
             self.target_indices[:num_reqs].copy_(indices_to_copy)
-            self.model.model.layer_cache_lmove(
-                self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
+            if hasattr(self.model, 'language_model'):
+                self.model.language_model.model.layer_cache_lmove(
+                    self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
+            else:
+                self.model.model.layer_cache_lmove(
+                    self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
             self.drafter.model.model.layer_cache_lmove(
                 self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
         return ret

@@ -22,7 +22,7 @@ _original_is_deepseek_mla = ModelArchConfigConvertorBase.is_deepseek_mla
 
 def _patched_is_deepseek_mla(self) -> bool:
     if hasattr(self.hf_text_config, "model_type"):
-        if self.hf_text_config.model_type in ("openpangu_v2", "openpangu_mtp", "openpangu_v2_vl"):
+        if self.hf_text_config.model_type in ("openpangu_v2", "openpangu_mtp", "openpangu_v2_vl", "openpangu_vl_mtp"):
             return getattr(self.hf_text_config, "kv_lora_rank", None) is not None
     return _original_is_deepseek_mla(self)
 
