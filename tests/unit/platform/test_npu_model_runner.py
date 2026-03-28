@@ -325,6 +325,54 @@ class TestNPUModelRunner:
         # Verify target indices was updated based on accepted tokens
         assert not torch.equal(runner.target_indices[:3], initial_target_indices[:3])
 
+    def test_build_conv_context(self, monkeypatch):
+        """Test _build_conv_context method."""
+        # Mock the necessary components
+        mock_forward_context = MagicMock()
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.get_forward_context",
+            lambda: mock_forward_context)
+
+        # Create runner and set up necessary attributes
+        runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
+        runner.router_sliding_window = 10
+        runner.req_cache_map = {
+            1: 1,
+            2: 2,
+            3: 3,
+            runner.max_num_reqs + 1: 0
+        }  # Add some existing entries
+        runner.cache_slot_id = torch.zeros(runner.max_num_reqs,
+                                           dtype=torch.long,
+                                           device=self.npu_device)
+
+        # Mock input_batch
+        runner.input_batch = SimpleNamespace(req_ids=[2, 4, 5], num_reqs=3)
+
+        # Call _build_conv_context
+        runner._build_conv_context()
+
+        # Verify req_cache_map is updated correctly
+        assert 1 not in runner.req_cache_map  # Removed since not in req_ids
+        assert 3 not in runner.req_cache_map  # Removed since not in req_ids
+        assert 2 in runner.req_cache_map  # Kept since in req_ids
+        assert 4 in runner.req_cache_map  # Added since in req_ids
+        assert 5 in runner.req_cache_map  # Added since in req_ids
+        assert runner.max_num_reqs + 1 not in runner.req_cache_map  # Should remain
+        assert runner.req_cache_map[2] == 1
+        assert runner.req_cache_map[4] == 2
+        assert runner.req_cache_map[5] == 3
+
+        # Verify cache_slot_id is updated correctly
+        assert runner.cache_slot_id[0] == 2  # req_id 2 was in map with value 2.
+        assert runner.cache_slot_id[1] == 0  # req_id 4 is new, set to 0
+        assert runner.cache_slot_id[2] == 0  # req_id 5 is new, set to 0
+        assert torch.all(
+            runner.cache_slot_id[3:] == 0)  # Remaining should be 0
+
+        # Verify forward_context.cache_slot_id is set
+        assert mock_forward_context.cache_slot_id is runner.cache_slot_id
+
     def test_model_forward_with_router_sliding_window(self, monkeypatch):
         """Test _model_forward method with router_sliding_window."""
         # Mock the necessary components
