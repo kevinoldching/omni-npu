@@ -220,13 +220,13 @@ class TestNPUModelRunner:
         assert runner.cache_range.device == self.npu_device
         assert runner.cache_range.shape == (runner.cache_capacity,)
 
-    def test_bookkeeping_sync_with_speculative_decoding(self, monkeypatch):
+    @pytest.mark.parametrize("supports_mm_inputs", [False, True])
+    def test_bookkeeping_sync_with_speculative_decoding(self, monkeypatch, supports_mm_inputs):
         """Test _bookkeeping_sync with speculative decoding metadata
 
         Verifies that cache data is correctly moved when speculative tokens are accepted.
         """
-        self.vllm_cfg.speculative_config = None
-
+        
         # Setup configs
         monkeypatch.setattr(
             "omni_npu.worker.npu_model_runner.get_forward_context",
@@ -271,9 +271,15 @@ class TestNPUModelRunner:
         runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
 
         # mock model with layer_cache_lmove method
-        mock_model = MagicMock()
-        mock_model.model = MagicMock()
-        mock_model.model.layer_cache_lmove = MagicMock()
+        if supports_mm_inputs:
+            mock_model = MagicMock()
+            mock_model.language_model = MagicMock()
+            mock_model.language_model.model = MagicMock()
+            mock_model.language_model.model.layer_cache_lmove = MagicMock()
+        else:
+            mock_model = MagicMock()
+            mock_model.model = MagicMock()
+            mock_model.model.layer_cache_lmove = MagicMock()
         runner.model = mock_model
 
         mock_model_mtp = MagicMock()
@@ -308,7 +314,7 @@ class TestNPUModelRunner:
 
         # Store initial cache_slot_id and target_indices
         initial_target_indices = runner.target_indices.clone()
-        runner.supports_mm_inputs = False
+        runner.supports_mm_inputs = supports_mm_inputs
 
         # Call _bookkeeping_sync
         result = runner._bookkeeping_sync(
@@ -321,114 +327,12 @@ class TestNPUModelRunner:
         )
 
         # Verify layer_cache_lmove was called
-        mock_model.model.layer_cache_lmove.assert_called_once()
-        mock_model_mtp.model.layer_cache_lmove.assert_called_once()
-
-        # Verify target indices was updated based on accepted tokens
-        assert not torch.equal(runner.target_indices[:3], initial_target_indices[:3])
-
-    def test_bookkeeping_sync_with_speculative_decoding_mm(self, monkeypatch):
-        """Test _bookkeeping_sync with speculative decoding metadata
-
-        Verifies that cache data is correctly moved when speculative tokens are accepted.
-        """
-        # Setup configs
-        monkeypatch.setattr(
-            "omni_npu.worker.npu_model_runner.get_forward_context",
-            MagicMock()
-        )
-
-        # Set up speculative_config and is_last_rank
-        # Mock _PP variable in parallel_state module to avoid assertion error
-        mock_pp_group = SimpleNamespace(is_last_rank=True)
-
-        # Set the _PP variable directly in parallel_state module so get_pp_group() doesn't assert
-        # This needs to be done before NPUModelRunner is instantiated
-        monkeypatch.setattr("vllm.distributed.parallel_state._PP",
-                            mock_pp_group)
-
-        # Mock get_pp_group function directly in the source module
-        # This ensures that all imports (including those already done) get the mock
-        monkeypatch.setattr("vllm.distributed.parallel_state.get_pp_group",
-                            lambda: mock_pp_group)
-
-        # Also mock it in gpu_model_runner module since it imports get_pp_group
-        # at module level and has its own reference
-        monkeypatch.setattr("vllm.v1.worker.gpu_model_runner.get_pp_group",
-                            lambda: mock_pp_group)
-        
-        setattr(self.vllm_cfg.model_config.hf_text_config, "router_sliding_window", 10)
-        # Create complete speculative config with all required attributes
-        self.vllm_cfg.speculative_config = SimpleNamespace(
-            method="eagle",
-            num_speculative_tokens=4,
-            use_eagle=lambda: True,
-            enforce_eager=False,
-            draft_model_config=SimpleNamespace(
-                get_hidden_size=lambda: 1024,
-                get_inputs_embeds_size=lambda: 1024,
-                max_model_len=4096,
-            ),
-            speculative_token_tree="[(0,), (1,), (2,), (3,)]",
-        )
-
-        # initialize runner with new config
-        runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
-
-        # mock model with layer_cache_lmove method
-        mock_model_mm = MagicMock()
-        mock_model_mm.language_model = MagicMock()
-        mock_model_mm.language_model.model = MagicMock()
-        mock_model_mm.language_model.model.layer_cache_lmove = MagicMock()
-        runner.model = mock_model_mm
-
-        mock_model_mtp = MagicMock()
-        mock_model_mtp.model = MagicMock()
-        mock_model_mtp.model.layer_cache_lmove = MagicMock()
-        runner.drafter.model = mock_model_mtp
-
-        # Mock input_batch
-        runner.input_batch = SimpleNamespace(num_reqs=3)
-
-        # Create mock scheduler_output and sampler_output
-        mock_scheduler_output = MagicMock()
-        mock_sampler_output = MagicMock()
-        # Set sampled_token_ids to simulate token acceptance (2 out of 4 spec tokens accepted)
-        mock_sampler_output.sampled_token_ids = torch.tensor(
-            [[1, 2, -1, -1], [1, 2, 3, -1], [1, -1, -1, -1]],
-            dtype=torch.long, device=self.npu_device
-        )
-
-        # Create spec_decode_metadata to trigger the speculative path
-        from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
-        mock_spec_metadata = MagicMock(spec=SpecDecodeMetadata)
-
-        # Mock the super()._bookkeeping_sync to return minimal required structure
-        def mock_super_bookkeeping(*args, **kwargs):
-            return ({}, None, [[1,2], [1,2,3], [1]], {}, [], {}, [])
-        
-        monkeypatch.setattr(
-            "vllm.v1.worker.gpu_model_runner.GPUModelRunner._bookkeeping_sync",
-            mock_super_bookkeeping
-        )
-
-        # Store initial cache_slot_id and target_indices
-        initial_target_indices = runner.target_indices.clone()
-        runner.supports_mm_inputs = True
-
-        # Call _bookkeeping_sync
-        result = runner._bookkeeping_sync(
-            scheduler_output=mock_scheduler_output,
-            sampler_output=mock_sampler_output,
-            logits=None,
-            hidden_states=torch.randn(10, 64, device=self.npu_device),
-            num_scheduled_tokens=10,
-            spec_decode_metadata=mock_spec_metadata
-        )
-
-        # Verify layer_cache_lmove was called
-        mock_model_mm.language_model.model.layer_cache_lmove.assert_called_once()
-        mock_model_mtp.model.layer_cache_lmove.assert_called_once()
+        if supports_mm_inputs:
+            mock_model.language_model.model.layer_cache_lmove.assert_called_once()
+            mock_model_mtp.model.layer_cache_lmove.assert_called_once()
+        else:
+            mock_model.model.layer_cache_lmove.assert_called_once()
+            mock_model_mtp.model.layer_cache_lmove.assert_called_once()
 
         # Verify target indices was updated based on accepted tokens
         assert not torch.equal(runner.target_indices[:3], initial_target_indices[:3])
