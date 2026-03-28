@@ -139,6 +139,13 @@ class NPUPlatform(Platform):
         vllm_config.compilation_config.pass_config.fuse_norm_quant = False
         vllm_config.compilation_config.pass_config.fuse_act_quant = False
         vllm_config.compilation_config.pass_config.fuse_attn_quant = False
+        
+        from vllm.config.compilation import CUDAGraphMode
+        
+        if (vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY or 
+           vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL):
+            logger.info("using only ACL Graph Mode")
+            vllm_config.compilation_config.splitting_ops = []
 
     @classmethod
     def get_punica_wrapper(cls) -> str:
