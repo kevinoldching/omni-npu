@@ -20,6 +20,7 @@ from vllm.v1.attention.backend import (AttentionLayer, AttentionType,
                                        CommonAttentionMetadata)
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla.common import (
@@ -33,7 +34,8 @@ from vllm.v1.attention.backends.mla.common import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from omni_npu.attention.backends.utils import register_attention_backend
+from omni_npu.attention.backends.utils import register_attention_backend, SPManager
+from omni_npu.v1.models.config_loader.loader import model_extra_config
 
 ENABLE_OMNI_CACHE = int(os.getenv("ENABLE_OMNI_CACHE", "0")) == 1
 
@@ -164,6 +166,15 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
         if metadata.prefill is not None:
             metadata.prefill.query_cumlens = torch.cumsum(metadata.prefill.query_start_loc[1:] - metadata.prefill.query_start_loc[:-1], dim=0)
             metadata.prefill.seq_lens = common_attn_metadata.seq_lens[-metadata.prefill.query_cumlens.shape[0]:]
+
+            if model_extra_config.parall_config.ena_seq_parallel:
+                prefill = metadata.prefill
+                prefill.sp_manager = SPManager(
+                    get_tp_group(),
+                    prefill.block_table,
+                    prefill.query_start_loc, # [B + 1]
+                    init_zigzag=model_extra_config.parall_config.ena_context_parallel,
+                )
 
         if ENABLE_OMNI_CACHE:
             from omni_cache.cache import omni_cache

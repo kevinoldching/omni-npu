@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.layer import FusedMoeWeightScaleSuppor
 from vllm.distributed import get_world_group
 from vllm.config import get_current_vllm_config
 
+from omni_npu.layers.prefetch import PrefetchManager
 from omni_npu.layers.fused_moe.layer import NPUFusedMoE
 from omni_npu.layers.fused_moe.fused_moe import fused_experts_tp
 from omni_npu.layers.fused_moe.config import int4_w4a8_moe_quant_config
@@ -29,7 +30,6 @@ from omni_npu.layers.fused_moe.fused_moe_method_base import NPUFusedMoEMethodBas
 from omni_npu.layers.fused_moe.prepare_permute_unpermute_finalize import PreparePermuteResult
 from omni_npu.layers.utils import named_stream
 from omni_npu.v1.models.config_loader.loader import model_extra_config
-
 
 torch.npu.config.allow_internal_format = True
 logger = init_logger(__name__)
@@ -45,9 +45,11 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
         super().__init__(weight_quant, parent, layer.moe_config)
         NPUFusedMoEMethodBase.__init__(self)
         self.init_eplb(layer)
+        self.model_prefetch = PrefetchManager()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
-        self.shared_experts_stream = named_stream("shared_experts_stream")
+        self.sub_stream = named_stream("sub_stream")
+        self.enable_best_ep = os.getenv("BEST_EP", 'False').lower() == 'true'
 
     def init_eplb(self, layer):
         self.enable_eplb = layer.enable_eplb
@@ -243,6 +245,13 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
                     )
                 router_logits = router_logits[start:end]
 
+        enable_prefetch = model_extra_config.operator_opt_config.enable_prefetch
+        cur_stream = torch_npu.npu.current_stream()
+        if enable_prefetch:
+            self.sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.sub_stream):
+                self.model_prefetch.prefetch("moe", router_logits, layer=layer)
+
         topk_weights, topk_ids = NPUFusedMoE.select_experts(
             router_logits=router_logits,
             top_k=top_k,
@@ -256,16 +265,23 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             e_score_correction_bias=e_score_correction_bias,
         )
         if enable_eplb:
-            _, topk_ids, _ = self.planner.plan(
-                layer_idx_moe=self.moe_layer_idx,
-                tokens=x_slice,
-                token_expert_ids=topk_ids,
-                token_expert_scores=topk_weights,
-                top_k=top_k,
-                expert_mapping=self.expert_mapping,
-            )
-            layer.planner = self.planner
-            layer.moe_layer_idx = self.moe_layer_idx
+            if self.enable_best_ep:
+                topk_ids = self.planner.apply_best_load_balance(
+                    topk_ids=topk_ids,
+                    global_num_experts=global_num_experts,
+                    moe_multi_stream_tune=model_extra_config.operator_opt_config.moe_multi_stream_tune
+                )
+            else:
+                _, topk_ids, _ = self.planner.plan(
+                    layer_idx_moe=self.moe_layer_idx,
+                    tokens=x_slice,
+                    token_expert_ids=topk_ids,
+                    token_expert_scores=topk_weights,
+                    top_k=top_k,
+                    expert_mapping=self.expert_mapping,
+                )
+                layer.planner = self.planner
+                layer.moe_layer_idx = self.moe_layer_idx
 
         prepare_permute_result = self.apply_prepare_permute(
             strategy_impl, layer, x_slice, topk_ids
@@ -284,15 +300,19 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
 
         shared_output = None
         if layer.shared_experts is not None:
-            cur_stream = torch.npu.current_stream()
-            self.shared_experts_stream.wait_stream(cur_stream)
-            with torch.npu.stream(self.shared_experts_stream):
+            self.sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.sub_stream):
                 if layer.shared_experts.gate_up_proj.tp_size > 1:
                     # Shared experts with TP>1 require full hidden_states;
                     # output is all-reduced later.
                     shared_output = layer.shared_experts(hidden_states)
                 else:
                     shared_output = layer.shared_experts(x_slice)
+        
+        if enable_prefetch:
+            self.sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.sub_stream):
+                self.model_prefetch.prefetch("next_attn", shared_output, layer=layer)
 
         routed_output = self.apply_unpermute_finalize(
             strategy_impl,
@@ -303,15 +323,25 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             prepare_permute_result,
         )
 
+        if layer.shared_experts is not None or enable_prefetch:
+            cur_stream.wait_stream(self.sub_stream)
+            
+        use_custom_model_add = "omni_custom_models" in os.environ.get("VLLM_PLUGINS", "")
+        share_expert_tp = (
+            layer.shared_experts.gate_up_proj.tp_size
+            if layer.shared_experts is not None else 1
+        )
         if layer.shared_experts is not None:
-            cur_stream.wait_stream(self.shared_experts_stream)
-            if layer.shared_experts.gate_up_proj.tp_size > 1:
+            if share_expert_tp > 1:
                 shared_output = tensor_model_parallel_all_reduce(shared_output)
-            if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
+            elif use_custom_model_add:
                 routed_output = routed_output + shared_output
 
         if is_need_slice:
             routed_output = tensor_model_parallel_all_gather(routed_output, dim=0)[:orig_num_tokens]
+
+        if layer.shared_experts is not None and share_expert_tp > 1 and use_custom_model_add:
+            routed_output = routed_output + shared_output
 
         if shared_output is not None:
             return shared_output, routed_output
@@ -577,7 +607,10 @@ class NPUCompressedTensorsW4A8Int4MoEMethod(NPUCompressedTensorsW8A8Int8MoEMetho
             activate_left=True,
             quant_mode=1)
 
-        hidden_states_experts = torch_npu.npu_grouped_matmul(
+        if use_grouped_matmul_finalize_routing:
+            return gate_up_proj, pertoken_scale
+
+        return torch_npu.npu_grouped_matmul(
             [gate_up_proj],
             [layer.w2_weight],
             scale=[layer.w2_weight_int4_scale],
@@ -589,5 +622,3 @@ class NPUCompressedTensorsW4A8Int4MoEMethod(NPUCompressedTensorsW8A8Int8MoEMetho
             group_type=0,
             group_list_type=1,
             tuning_config=tuning_config)[0]
-
-        return hidden_states_experts

@@ -8,9 +8,12 @@ import torch
 
 DSA_MODULE = "omni_npu.v1.layers.attention.npu_dsa"
 
+cfg_i32 = {"device": "cpu", "dtype": torch.int32}
+cfg_i64 = {"device": "cpu", "dtype": torch.int64}
+cfg_bf16 = {"device": "cpu", "dtype": torch.bfloat16}
 
 # =========================
-# 1. 无效果或简单 mock
+# 1. 无效果或简单mock
 # =========================
 
 @contextmanager
@@ -48,8 +51,8 @@ def _mock_torch_npu():
         T, N, D = query.shape
         assert sparse_count > 0
         K = sparse_count
-        indices = torch.zeros(T, 1, K, dtype=torch.int32, device="cpu")
-        attn_out = torch.zeros(T, N, K, dtype=torch.bfloat16, device="cpu")
+        indices = torch.zeros(T, 1, K, **cfg_i32)
+        attn_out = torch.zeros(T, N, K, **cfg_bf16)
         return (indices, attn_out)
 
     def mla_prolog_v3(token_x, weight_uk, kv_cache, rope_sin, rope_cos, rmsnorm_gamma_cq, **kw):
@@ -63,9 +66,9 @@ def _mock_torch_npu():
         q_lora_rank = rmsnorm_gamma_cq.shape[0]
         n_head = weight_uk.shape[0]  # W_UK_T: (num_heads, qk_nope_head_dim, kv_lora_rank)
         assert n_head > 0
-        q_nope = torch.zeros(bs, n_head, kv_lora_rank, dtype=torch.bfloat16, device="cpu")
-        q_pe = torch.zeros(bs, n_head, rope_dim, dtype=torch.bfloat16, device="cpu")
-        q_norm = torch.zeros(bs, q_lora_rank, dtype=torch.bfloat16, device="cpu")
+        q_nope = torch.zeros(bs, n_head, kv_lora_rank, **cfg_bf16)
+        q_pe = torch.zeros(bs, n_head, rope_dim, **cfg_bf16)
+        q_norm = torch.zeros(bs, q_lora_rank, **cfg_bf16)
         return (q_nope, q_pe, None, q_norm, None)
 
     def scatter_nd_update_(x, indices, updates):
@@ -104,7 +107,7 @@ def _mock_torch_npu():
         return attn_out, None
 
     def kv_rmsnorm_rope_cache(
-        latent_kv, weight, cos, sin, slot_mapping, rope_cache, nope_cache, **kw
+        latent_kv, weight, cos, sin, slot_mapping, rope_cache, nope_cache, is_output_kv, **kw
     ):
         assert latent_kv.dim() == 4
         assert weight.dim() == 1
@@ -113,7 +116,13 @@ def _mock_torch_npu():
         assert nope_cache.dim() == 4
         assert latent_kv.shape[-1] == rope_cache.shape[-1] + nope_cache.shape[-1]
         assert slot_mapping.dim() == 1
-        return rope_cache, nope_cache, None, None
+        k_pe, k_nope = None, None
+        if is_output_kv:
+            T = latent_kv.size(0)
+            D, R = latent_kv.size(-1), cos.size(-1)
+            k_pe = latent_kv.new_zeros(T, 1, 1, R)
+            k_nope = latent_kv.new_zeros(T, 1, 1, D - R)
+        return rope_cache, nope_cache, k_pe, k_nope
 
     with patch.multiple(
         "torch_npu",
@@ -135,6 +144,7 @@ def _mock_vllm_distributed(cards: int = 4, rank: int = 0):
         def __init__(self, world_size: int, rank_in_group: int):
             self.world_size = world_size
             self.rank_in_group = rank_in_group
+            self.device_group = None
 
         def all_reduce(self, x):
             return x
@@ -145,6 +155,10 @@ def _mock_vllm_distributed(cards: int = 4, rank: int = 0):
         def reduce_scatter(self, x, dim=-1):
             return torch.chunk(x, self.world_size, dim=dim)[self.rank_in_group]
 
+    def a2a_v(output, input, output_split_sizes, input_split_sizes, **kw):
+        assert output.size(0) == sum(output_split_sizes)
+        assert input.size(0) == sum(input_split_sizes)
+
     coord = MockGroupCoordinator(world_size=cards, rank_in_group=rank)
     with (
         patch.multiple(
@@ -153,7 +167,7 @@ def _mock_vllm_distributed(cards: int = 4, rank: int = 0):
             _DP=MockGroupCoordinator(world_size=1, rank_in_group=0),
             _TP=coord,
         ),
-        patch(f"{DSA_MODULE}.get_tp_group", return_value=coord),
+        patch("torch.distributed.all_to_all_single", side_effect=a2a_v),
     ):
         yield
 
@@ -167,9 +181,9 @@ def _mock_omni_cache(
     pg: int = 128,
 ):
     fake_omni = MagicMock()
-    kv0 = torch.zeros(num_slots, pg, 1, kv_lora_rank, dtype=torch.bfloat16, device="cpu")
-    kv1 = torch.zeros(num_slots, pg, 1, qk_rope_head_dim, dtype=torch.bfloat16, device="cpu")
-    kv2 = torch.zeros(num_slots, pg, 1, index_head_dim, dtype=torch.bfloat16, device="cpu")
+    kv0 = torch.zeros(num_slots, pg, 1, kv_lora_rank, **cfg_bf16)
+    kv1 = torch.zeros(num_slots, pg, 1, qk_rope_head_dim, **cfg_bf16)
+    kv2 = torch.zeros(num_slots, pg, 1, index_head_dim, **cfg_bf16)
     fake_omni.device_cache = (kv0, kv1, kv2)
     fake_omni.synchronize_d2h = MagicMock()
     fake_omni.synchronize_h2d = MagicMock()
@@ -225,9 +239,9 @@ def _mock_mla_attention(
                 self.kv_cache = [None]
             else:
                 idx_dim = getattr(indexer, "head_dim", 128) if indexer else 128
-                kv0 = torch.zeros(num_slots, pg, 1, kv_lora_rank, dtype=torch.bfloat16, device="cpu")
-                kv1 = torch.zeros(num_slots, pg, 1, qk_rope_head_dim, dtype=torch.bfloat16, device="cpu")
-                kv2 = torch.zeros(num_slots, pg, 1, idx_dim, dtype=torch.bfloat16, device="cpu")
+                kv0 = torch.zeros(num_slots, pg, 1, kv_lora_rank, **cfg_bf16)
+                kv1 = torch.zeros(num_slots, pg, 1, qk_rope_head_dim, **cfg_bf16)
+                kv2 = torch.zeros(num_slots, pg, 1, idx_dim, **cfg_bf16)
                 self.kv_cache = [(kv0, kv1, kv2)]
 
     with patch(f"{DSA_MODULE}.MLAAttention", MockMLAAttention):
@@ -235,11 +249,18 @@ def _mock_mla_attention(
 
 
 @contextmanager
-def _mock_flash_comm_linear(
-    tp_size: int,
-    ena_seq_parallel: bool,
-):
+def _mock_flash_comm_linear(init_comm=None): # callback
+
+    def init_comm_0(linear):
+        from vllm.distributed import get_tp_group
+        linear.x_transform = lambda x: x
+        linear.y_transform = lambda x: x
+        linear.tp_size = get_tp_group().world_size
+        if init_comm is not None:
+            init_comm(linear)
+
     class MockReplicatedFlashCommLinear(torch.nn.Module):
+
         def __init__(self,
             in_features: int,
             out_features: int,
@@ -248,16 +269,21 @@ def _mock_flash_comm_linear(
             prefix: str = "",
         ):
             super().__init__()
+            self.prefix = prefix
             self.in_features = in_features
             self.out_features = out_features
-            self.weight = torch.zeros(out_features, in_features, dtype=torch.bfloat16, device="cpu")
+            init_comm_0(self)
+            self.weight = torch.zeros(out_features, in_features, **cfg_bf16)
 
         def forward(self, x: torch.Tensor):
-            assert x.dim() == 2
-            assert x.size(1) == self.in_features
-            return x.new_zeros(x.shape[0], self.out_features), None
+            assert x.dim() >= 2
+            x = self.x_transform(x)
+            assert x.size(-1) == self.in_features
+            y = x.new_zeros(*x.shape[:-1], self.out_features)
+            return self.y_transform(y), None
 
     class MockColumnParallelFlashCommLinear(torch.nn.Module):
+
         def __init__(self,
             in_features: int,
             out_features: int,
@@ -266,18 +292,22 @@ def _mock_flash_comm_linear(
             prefix: str = "",
         ):
             super().__init__()
+            self.prefix = prefix
             self.in_features = in_features
             self.out_features = out_features
-            out_per_part = max(1, out_features // tp_size)
-            self.weight = torch.zeros(out_per_part, in_features, dtype=torch.bfloat16, device="cpu")
+            init_comm_0(self)
+            self.out_per_part = max(1, out_features // self.tp_size)
+            self.weight = torch.zeros(self.out_per_part, in_features, **cfg_bf16)
 
         def forward(self, x: torch.Tensor):
-            assert x.dim() == 2
-            assert x.size(1) == self.in_features
-            out_per_part = max(1, self.out_features // tp_size)
-            return x.new_zeros(x.shape[0], out_per_part), None
+            assert x.dim() >= 2
+            x = self.x_transform(x)
+            assert x.size(-1) == self.in_features
+            y = x.new_zeros(*x.shape[:-1], self.out_per_part)
+            return self.y_transform(y), None
 
     class MockRowParallelFlashCommLinear(torch.nn.Module):
+
         def __init__(self,
             in_features: int,
             out_features: int,
@@ -286,26 +316,19 @@ def _mock_flash_comm_linear(
             prefix: str = "",
         ):
             super().__init__()
+            self.prefix = prefix
             self.in_features = in_features
             self.out_features = out_features
-            in_per_part = max(1, in_features // tp_size)
-            self.weight = torch.zeros(
-                out_features, in_per_part, dtype=torch.bfloat16, device="cpu",
-            )
-            self.y_transform = ("ReduceScatter"
-                if ena_seq_parallel and "o_proj" in prefix
-                else "NoOp")
+            init_comm_0(self)
+            self.in_per_part = max(1, in_features // self.tp_size)
+            self.weight = torch.zeros(out_features, self.in_per_part, **cfg_bf16)
 
         def forward(self, x: torch.Tensor):
-            assert x.dim() == 2
-            in_per_part = max(1, self.in_features // tp_size)
-            assert x.size(1) == in_per_part
-            out = x.new_zeros(x.shape[0], self.out_features)
-            if self.y_transform == "ReduceScatter":
-                B = out.shape[0]
-                assert B % tp_size == 0
-                out = out.new_zeros(B // tp_size, self.out_features)
-            return out, None
+            assert x.dim() >= 2
+            x = self.x_transform(x)
+            assert x.size(-1) == self.in_per_part
+            y = x.new_zeros(*x.shape[:-1], self.out_features)
+            return self.y_transform(y), None
 
     with (
         patch(f"{DSA_MODULE}.ReplicatedFlashCommLinear", MockReplicatedFlashCommLinear),
@@ -321,7 +344,7 @@ def _mock_layernorm_rmsnorm():
         def __init__(self, dim: int, eps: float = 1e-6):
             super().__init__()
             self.weight = torch.nn.Parameter(
-                torch.ones(dim, dtype=torch.bfloat16, device="cpu"),
+                torch.ones(dim, **cfg_bf16),
             )
             self.eps = eps
 
@@ -333,7 +356,7 @@ def _mock_layernorm_rmsnorm():
         def __init__(self, dim: int, eps: float = 1e-6):
             super().__init__()
             self.weight = torch.nn.Parameter(
-                torch.ones(dim, dtype=torch.bfloat16, device="cpu"),
+                torch.ones(dim, **cfg_bf16),
             )
             self.variance_epsilon = eps
 
@@ -393,6 +416,7 @@ def _make_vllm_config(
 @contextmanager
 def _mock_model_extra_config(
     seq_parallel=False,
+    dsa_seq_parallel=False,
     omni_cache=False,
     mlaprolog_op=False,
     mtp_remove_redundant_kv=False,
@@ -401,7 +425,10 @@ def _mock_model_extra_config(
     with patch(
         f"{DSA_MODULE}.model_extra_config",
         MagicMock(
-            parall_config=MagicMock(ena_seq_parallel=seq_parallel),
+            parall_config=MagicMock(
+                ena_seq_parallel=seq_parallel,
+                ena_context_parallel=dsa_seq_parallel,
+            ),
             operator_opt_config=MagicMock(
                 use_omni_cache=omni_cache,
                 enable_mlaprolog=mlaprolog_op,
@@ -422,20 +449,31 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True):
 
     class _StageMetadata:
         def __init__(self, q_lens: list, kv_lens: list, pg: int = 128):
-            cu_q_lens = torch.cumsum(torch.tensor(q_lens, dtype=torch.int32, device="cpu"), dim=0)
-            self.query_cumlens = torch.tensor([0] + cu_q_lens.tolist(), dtype=torch.int32, device="cpu").unsqueeze(0)
-            self.seq_lens = torch.tensor(kv_lens, dtype=torch.int32, device="cpu")
-            self.block_table = torch.zeros(sum(q_lens), pg, dtype=torch.int32, device="cpu")
+            cu_q_lens = torch.cumsum(torch.tensor(q_lens, **cfg_i32), dim=0)
+            self.query_cumlens = torch.tensor([0] + cu_q_lens.tolist(), **cfg_i32)
+            self.seq_lens = torch.tensor(kv_lens, **cfg_i32)
+            self.block_table = torch.zeros(sum(q_lens), pg, **cfg_i32)
             self.prefix_meta = None
 
     if prefill:
         ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
         ctx.attn_metadata.decode = None
-        ctx.attn_metadata.slot_mapping = torch.arange(sum(seq_lens), dtype=torch.int64, device="cpu")
+        ctx.attn_metadata.slot_mapping = torch.arange(sum(seq_lens), **cfg_i64)
+
+        from omni_npu.v1.layers.attention.npu_dsa import (
+            get_tp_group, model_extra_config, SPManager)
+        if model_extra_config.parall_config.ena_seq_parallel:
+            metadata = ctx.attn_metadata.prefill
+            metadata.sp_manager = SPManager(
+                get_tp_group(),
+                metadata.block_table,
+                metadata.query_cumlens,
+                init_zigzag=model_extra_config.parall_config.ena_context_parallel,
+            )
     else:
         ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)
         ctx.attn_metadata.prefill = None
-        ctx.attn_metadata.slot_mapping = torch.arange(len(seq_lens), dtype=torch.int64, device="cpu")
+        ctx.attn_metadata.slot_mapping = torch.arange(len(seq_lens), **cfg_i64)
 
     with patch(f"{DSA_MODULE}.get_forward_context", return_value=ctx):
         yield
@@ -449,8 +487,10 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True):
 def _patch_and_gen_configs(
     prefill: bool = True,
     ena_seq_parallel: bool = False,
+    ena_context_parallel: bool = False,
     use_omni_cache: bool = False,
     enable_mlaprolog: bool = False,
+    init_flash_comm = None,
     seq_lens: list = [32, 47],
     hidden_size: int = 2048,
     q_lora_rank: int = 1536,
@@ -474,7 +514,7 @@ def _patch_and_gen_configs(
     env = SimpleNamespace(
         seq_lens=seq_lens,
         tp_size=tp_size,
-        cfg_bf16=dict(dtype=torch.bfloat16, device="cpu"),
+        cfg_bf16=dict(**cfg_bf16),
         hidden_size=hidden_size,
         num_heads=num_heads,
         qk_nope_head_dim=qk_nope_head_dim,
@@ -506,22 +546,28 @@ def _patch_and_gen_configs(
         num_slots=16, pg=pg,
     ) if use_omni_cache else nullcontext()
 
+    # patch讲究顺序
     with (
+        # 基础模块
         _mock_torch_npu_stream(),
         _mock_torch_npu(),
+        _mock_misc(),
+        # 配置项
         _mock_vllm_distributed(cards=tp_size, rank=tp_rank),
-        _mock_forward_context(seq_lens=seq_lens, prefill=prefill),
         _mock_model_extra_config(
             seq_parallel=ena_seq_parallel,
+            dsa_seq_parallel=ena_context_parallel,
             omni_cache=use_omni_cache,
             mlaprolog_op=enable_mlaprolog,
             enable_dsa=True,
         ),
-        _mock_mla_attention(num_slots=64, pg=pg, use_omni_cache=use_omni_cache),
-        _mock_flash_comm_linear(tp_size=tp_size, ena_seq_parallel=ena_seq_parallel),
+        # 功能模块
+        _mock_flash_comm_linear(init_comm=init_flash_comm),
         _mock_layernorm_rmsnorm(),
+        _mock_mla_attention(num_slots=64, pg=pg, use_omni_cache=use_omni_cache),
         mock_omni,
-        _mock_misc(),
+        # 运行时
+        _mock_forward_context(seq_lens=seq_lens, prefill=prefill),
     ):
         yield cfg, vllm_cfg, env
 
@@ -531,6 +577,7 @@ def _patch_and_gen_configs(
 # =========================
 
 class TestIndexer:
+
     def test_case_1(self):
         with _patch_and_gen_configs(
             prefill=True,
@@ -571,17 +618,36 @@ class TestIndexer:
 # =========================
 
 class TestNPUDeepseekSparseAttention:
+
     def _test_with_cfg(self,
         prefill: bool = True,
         ena_seq_parallel: bool = False,
+        ena_context_parallel: bool = False,
         use_omni_cache: bool = False,
         enable_mlaprolog: bool = False,
     ):
+        def init_flash_comm(linear):
+            def reduce_scatter(x):
+                T, tp = x.size(0), linear.tp_size
+                assert T % tp == 0
+                return x.new_zeros(T // tp, *x.shape[1:])
+
+            if ena_seq_parallel:
+                if ena_context_parallel:
+                    if "q_b_proj" in linear.prefix:
+                        linear.tp_size = 1
+                    if "kv_b_proj" in linear.prefix:
+                        linear.tp_size = 1
+                if "o_proj" in linear.prefix:
+                    linear.y_transform = reduce_scatter
+
         with _patch_and_gen_configs(
             prefill=prefill,
             ena_seq_parallel=ena_seq_parallel,
+            ena_context_parallel=ena_context_parallel,
             use_omni_cache=use_omni_cache,
             enable_mlaprolog=enable_mlaprolog,
+            init_flash_comm=init_flash_comm,
         ) as (cfg, vllm_cfg, env):
             from omni_npu.v1.layers.attention.npu_dsa import (
                 NPUDeepseekSparseAttention,
@@ -615,29 +681,35 @@ class TestNPUDeepseekSparseAttention:
             )
             assert out.shape == (T, D)
 
-    def test_case_1(self):
+    def test_prefill(self):
         self._test_with_cfg(
             prefill=True,
         )
 
-    def test_case_2(self):
+    def test_prefill_omni_cache(self):
         self._test_with_cfg(
             prefill=True,
             use_omni_cache=True,
         )
 
-    def test_case_3(self):
+    def test_prefill_sp(self):
         self._test_with_cfg(
             prefill=True,
             ena_seq_parallel=True,
         )
 
-    def test_case_4(self):
+    def test_prefill_cp(self):
+        self._test_with_cfg(
+            ena_seq_parallel=True,
+            ena_context_parallel=True,
+        )
+
+    def test_decode(self):
         self._test_with_cfg(
             prefill=False,
         )
 
-    def test_case_5(self):
+    def test_decode_op_mlaprolog(self):
         self._test_with_cfg(
             prefill=False,
             enable_mlaprolog=True,

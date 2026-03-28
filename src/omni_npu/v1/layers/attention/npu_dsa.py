@@ -21,7 +21,12 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.attention.layer import MLAAttention
 
 from omni_npu.attention.backends.dsa import NPUDSAMetadata
-from omni_npu.layers.utils import named_stream, SPManager
+from omni_npu.layers.utils import named_stream
+from omni_npu.attention.backends.utils import (
+    SPManager,
+    DummySPManager,
+    lazy_init_cos_sin,
+)
 from omni_npu.v1.layers.utils import yarn_get_mscale
 from omni_npu.v1.layers.linear import (
     RowParallelFlashCommLinear,
@@ -140,10 +145,12 @@ class Indexer(torch.nn.Module):
         wi: torch.Tensor,       # [T, N]
         qi: torch.Tensor,       # [T, N, D]
         ki_cache: torch.Tensor, # [*, pg, 1, D]
-        q_cumlens: torch.Tensor = None, # int32 [B]
-        kv_lens: torch.Tensor = None,   # int32 [B]
+        q_cumlens: torch.Tensor = None,   # int32 [B]
+        kv_lens: torch.Tensor = None,     # int32 [B]
         block_table: torch.Tensor = None, # int32 [T, *]
     ) -> torch.Tensor: # int32 [T, 1, K]
+        if any(it is None for it in [q_cumlens, kv_lens, block_table]):
+            return None
         return torch_npu.npu_lightning_indexer(
             weights=wi,
             query=qi,
@@ -305,8 +312,9 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             f"{prefix}.indexer",
         )
 
+        assert self.q_b_proj.tp_size == self.kv_b_proj.tp_size
         self.attn = MLAAttention(
-            num_heads=self.num_local_heads,
+            num_heads=self.num_heads // self.q_b_proj.tp_size,
             scale=self.scaling,
             qk_nope_head_dim=self.qk_nope_head_dim,
             qk_rope_head_dim=self.qk_rope_head_dim,
@@ -355,7 +363,10 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             attn_metadata = attn_metadata[f"{self.prefix}.attn"]
 
         if attn_metadata is None or attn_metadata.prefill is not None:
-            return self._forward_prefill(x, cos, sin, attn_metadata, kv_cache)
+            if model_extra_config.parall_config.ena_context_parallel:
+                return self._forward_prefill_cp(x, cos, sin, attn_metadata, kv_cache)
+            else:
+                return self._forward_prefill(x, cos, sin, attn_metadata, kv_cache)
         else:
             return self._forward_decode(x, cos, sin, attn_metadata, kv_cache)
 
@@ -412,7 +423,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             cache_kv(k_pe, kv_cache[1])
             return kv_cache[0], kv_cache[1], k_nope, k_pe
         else:
-            rope_cache, nope_cache, _, _ = torch_npu.npu_kv_rmsnorm_rope_cache(
+            rope_cache, nope_cache, k_pe, k_nope = torch_npu.npu_kv_rmsnorm_rope_cache(
                 latent_kv.view(-1, 1, 1, L + R), # BNSD
                 self.kv_a_layernorm.weight,
                 cos, sin, # BNSD
@@ -421,8 +432,11 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 kv_cache[0].view(-1, 128, 1, L),
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 cache_mode="PA",
+                is_output_kv=True,
             ) # -> [*, pg, 1, L], [*, pg, 1, R], BNSD, BNSD
-            return nope_cache, rope_cache, None, None
+            k_nope = k_nope.view(-1, 1, L)
+            k_pe = k_pe.view(-1, 1, R)
+            return nope_cache, rope_cache, k_nope, k_pe
 
     def _apply_attention( # absorb
         self,
@@ -455,13 +469,30 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             sparse_mode=3,
         )[0] # -> [T, N, L]
 
-    def _mla_epilog(self, out: torch.Tensor):
+    def _mla_epilog(self, out: torch.Tensor, reorg: bool=False):
         assert out.dim() == 3
+
         out = torch_npu.npu_transpose_batchmatmul(
             out.transpose(0, 1),        # TND -> NTD
             weight=self.attn.impl.W_UV, # [N, L, V]
             perm_y=(1, 0, 2),           # NTD -> TND
         ).reshape(out.size(0), -1)      # [T, NV]
+
+        if reorg:
+            tp_size = get_tp_group().world_size
+            assert self.o_proj.tp_size == tp_size
+            D = self.num_local_heads * self.v_head_dim
+            sp_out = out.view(-1, tp_size, D)                 # [T, n, NV]
+            sp_out = sp_out.transpose(0, 1).contiguous() # [n, T, NV]
+            tp_out = torch.empty_like(sp_out)
+            torch.distributed.all_to_all_single(
+                tp_out.view(tp_size, -1),
+                sp_out.view(tp_size, -1),
+                [1] * tp_size, [1] * tp_size,
+                group=get_tp_group().device_group,
+            )
+            out = tp_out.view(-1, D) # [nT, NV]
+
         return self.o_proj(out)[0]
 
     def _forward_prefill(
@@ -485,12 +516,16 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             kv_cache = omni_cache.device_cache
 
         seq_parallel = model_extra_config.parall_config.ena_seq_parallel
-        seq_parallel = SPManager(
-            tok=cos.size(0),
-            sp_group=get_tp_group(),
+        sp_manager: SPManager = (
+            attn_metadata.prefill.sp_manager
+            if attn_metadata is not None
+            else DummySPManager(get_tp_group())
         ) if seq_parallel else None
 
-        if seq_parallel:
+        if sp_manager:
+            lazy_init_cos_sin(sp_manager, cos, sin)
+
+        if sp_manager:
             cur_stream = torch.npu.current_stream()
             com_stream = named_stream("comm_stream")
             com_stream.wait_stream(cur_stream)
@@ -498,49 +533,50 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
 
         latent_kv = self.kv_a_proj_with_mqa(x)[0] # TD
 
-        if seq_parallel:
+        if sp_manager:
             com_stream.wait_stream(cur_stream)
             with torch.npu.stream(com_stream):
-                latent_kv = seq_parallel.ag_tokens(latent_kv)
+                latent_kv = sp_manager.ag_tokens(latent_kv)
 
         q_lora = self.q_a_proj(x)[0]        # TD
         q_lora = self.q_a_layernorm(q_lora) # TD
 
-        if seq_parallel:
+        if sp_manager:
             cur_stream.wait_stream(com_stream)
         k_nope, k_pe, tnd_k_nope, tnd_k_pe = self._kv_norm_rope_cache(
             latent_kv, cos, sin,
             attn_metadata, kv_cache,
-            fused_op=False)
+            fused_op=True)
 
+        wi, qi, ki = self.indexer._li_prolog(
+            x, q_lora,
+            cos=sp_manager.sp_cos if sp_manager else cos,
+            sin=sp_manager.sp_sin if sp_manager else sin,
+        )
+        if sp_manager:
+            com_stream.wait_stream(cur_stream)
+            with torch.npu.stream(com_stream):
+                ki = sp_manager.ag_tokens(ki)
+            cur_stream.wait_stream(com_stream)
         if attn_metadata:
-            cos_sin = (cos, sin)
-            if seq_parallel:
-                cos_sin = (seq_parallel.slice_tokens(it) for it in cos_sin)
-            wi, qi, ki = self.indexer._li_prolog(x, q_lora, *cos_sin)
-            if seq_parallel:
-                com_stream.wait_stream(cur_stream)
-                with torch.npu.stream(com_stream):
-                    ki = seq_parallel.ag_tokens(ki)
-                cur_stream.wait_stream(com_stream)
             self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
 
-        if seq_parallel:
+        if sp_manager:
             with torch.npu.stream(com_stream):
-                q_lora = seq_parallel.ag_tokens(q_lora)
+                q_lora = sp_manager.ag_tokens(q_lora)
             cur_stream.wait_stream(com_stream)
         q_nope, q_pe = self._q_absorb(q_lora, cos, sin)
 
+        if sp_manager:
+            with torch.npu.stream(com_stream):
+                wi = sp_manager.ag_tokens(wi)
+                qi = sp_manager.ag_tokens(qi)
+            cur_stream.wait_stream(com_stream)
         if attn_metadata:
-            if seq_parallel:
-                with torch.npu.stream(com_stream):
-                    wi = seq_parallel.ag_tokens(wi)
-                    qi = seq_parallel.ag_tokens(qi)
-                cur_stream.wait_stream(com_stream)
             topk_idx = self.indexer._apply_lightning_indexer(
                 wi, qi, kv_cache[2], q_cumlens, kv_lens, block_table)
 
-        if seq_parallel:
+        if sp_manager:
             com_stream.wait_stream(cur_stream)
 
         attn_out = self._apply_attention(
@@ -568,9 +604,76 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 layer_idx=self.layer_idx + 1,
             )
 
-        if seq_parallel:
-            attn_out = seq_parallel.align_tokens(attn_out)
+        if sp_manager:
+            attn_out = sp_manager.align_tokens(attn_out)
         return self._mla_epilog(attn_out)
+
+    def _forward_prefill_cp(
+        self,
+        x: torch.Tensor,   # TD
+        cos: torch.Tensor, # BNSD
+        sin: torch.Tensor, # BNSD
+        attn_metadata: NPUDSAMetadata = None,
+        kv_cache: tuple[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        assert self.q_b_proj.tp_size == 1  # full head required
+        assert self.kv_b_proj.tp_size == 1 # full head required
+        assert model_extra_config.parall_config.ena_seq_parallel # dependency
+        assert not self.use_omni_cache and kv_cache is not None
+        """
+        SP here refers to standard SP splitting, i.e., splitting tokens with ceil division
+        based on sp_size.
+
+        CP refers to zigzag-form SP splitting, aimed at adjusting query distribution to
+        balance attention computation across ranks.
+        """
+        sp_manager: SPManager = (
+            attn_metadata.prefill.sp_manager
+            if attn_metadata is not None
+            else DummySPManager(get_tp_group()))
+
+        lazy_init_cos_sin(sp_manager, cos, sin, init_zigzag=True)
+
+        sp_cos_sin = (sp_manager.sp_cos, sp_manager.sp_sin)
+        cp_cos_sin = (sp_manager.cp_cos, sp_manager.cp_sin)
+        sp_x, cp_x = x, sp_manager.sp_to_cp(x) # TD
+
+        q_lora = self.q_a_proj(cp_x)[0]     # TD, cp
+        q_lora = self.q_a_layernorm(q_lora) # TD, cp
+        q_nope, q_pe = self._q_absorb(q_lora, *cp_cos_sin) # TND, full head, cp
+
+        kv = self.kv_a_proj_with_mqa(sp_x)[0] # TD, sp
+        kv = sp_manager.ag_tokens(kv)         # TD
+        _, _, k_nope, k_pe = self._kv_norm_rope_cache(
+            kv, cos, sin, attn_metadata, kv_cache, fused_op=True)
+        k_nope = sp_manager.page_align(k_nope) # [*, pg, 1, D]
+        k_pe = sp_manager.page_align(k_pe)     # [*, pg, 1, D]
+
+        wi, qi, ki = self.indexer._li_prolog_ext(
+            cp_x, q_lora, sp_x, cp_cos_sin, sp_cos_sin)
+        ki = sp_manager.ag_tokens(ki)
+        if attn_metadata:
+            self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
+        ki = sp_manager.page_align(ki) # [*, pg, 1, D]
+
+        q_cumlens, kv_lens, blk_table = sp_manager.cp_attn_meta()
+        topk_idx = self.indexer._apply_lightning_indexer(
+            wi, qi,             # TND, cp
+            ki,                 # [*, pg, 1, D]
+            q_cumlens, kv_lens, # int32 [2B]
+            blk_table,          # int32 [T, *]
+        ) # int32 [T, 1, K] or None for dummy_run
+
+        attn_out = self._apply_attention(
+            q_nope, q_pe,       # TND, full head, cp
+            k_nope, k_pe,       # [*, pg, 1, D]
+            q_cumlens, kv_lens, # int32 [2B]
+            topk_idx,           # int32 [T, 1, K]
+            blk_table,          # int32 [T, *]
+        )
+
+        cp_out = self._mla_epilog(attn_out, reorg=self.o_proj.tp_size > 1)
+        return sp_manager.cp_to_sp(cp_out) if attn_metadata else cp_out
 
     def _forward_mlaprolog(
         self,

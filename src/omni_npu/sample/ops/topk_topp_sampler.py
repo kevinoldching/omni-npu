@@ -35,7 +35,7 @@ def apply_top_k_top_p_npu(
         k = k.type(torch.int32)
     else:
         k = torch.ones((logits.shape[0],), dtype=torch.int32, device=logits.device) * logits.shape[1]
-    _, logits = torch_npu.npu_top_k_top_p_sample(logits, k, p, None, is_need_logits=True)
+    _, logits = torch_npu.npu_top_k_top_p_sample(logits, k, p, q=None, is_need_logits=True)
     return logits
 
 # edit from vllm.v1.sample.ops.topk_topp_sampler.random_sample
@@ -91,7 +91,7 @@ class NPUTopKTopPSampler(V1TopKTopPSampler):
         else:
             k = torch.ones((logits.shape[0],), dtype=torch.int32, device=logits.device) * logits.shape[1]
         q = generate_coins(logits, generators, self.dsa_stream)
-        token_ids, logits = torch_npu.npu_top_k_top_p_sample(logits, k, p, q, is_need_logits=True)
+        token_ids, logits = torch_npu.npu_top_k_top_p_sample(logits, k, p, q=q, is_need_logits=True)
 
         logits_to_return = None
         if self.logprobs_mode == "processed_logits":

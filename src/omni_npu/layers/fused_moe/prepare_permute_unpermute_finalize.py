@@ -62,7 +62,7 @@ class FusedMoEPreparePermuteAndUnpermuteFinalize(ABC):
     def __init__(self, layer):
         self.num_experts = layer.global_num_experts
         self.ep_size = get_ep_group().world_size
-        self.ep_rank = get_ep_group().rank
+        self.ep_rank = get_ep_group().rank_in_group
 
     @abstractmethod
     def prepare_permute(
@@ -108,7 +108,7 @@ class All2AllPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         )
 
         tokens_per_expert_group = tokens_per_expert.new_empty(tokens_per_expert.shape[0])
-        dist.all_to_all_single(tokens_per_expert_group, tokens_per_expert)
+        dist.all_to_all_single(tokens_per_expert_group, tokens_per_expert, group=get_ep_group().device_group)
         combine_tokens = torch.stack([tokens_per_expert_group, tokens_per_expert], dim=0)
         combine_tokens = combine_tokens.view(2, self.ep_size, -1).sum(2)
         all_tokens = combine_tokens[0].sum()
@@ -116,14 +116,14 @@ class All2AllPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         input_splits = combine_tokens_cpu[1]
         output_splits = combine_tokens_cpu[0]
         gathered_tokens = expanded_x.new_empty(all_tokens.item(), expanded_x.shape[1])
-        dist.all_to_all_single(gathered_tokens, expanded_x, output_splits, input_splits)
+        dist.all_to_all_single(gathered_tokens, expanded_x, output_splits, input_splits, group=get_ep_group().device_group)
 
         if layer.quant_config is None:
             gathered_pertoken_scale = None
         else:
             gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0])
             dist.all_to_all_single(
-                gathered_pertoken_scale, pertoken_scale, output_splits, input_splits
+                gathered_pertoken_scale, pertoken_scale, output_splits, input_splits, group=get_ep_group().device_group
             )
 
         hidden_states_sorted_by_experts, gathered_pertoken_scale, gathered_idxs_unsort, tokens_per_local_expert = (
@@ -162,7 +162,7 @@ class All2AllPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
             hidden_states, 0, gathered_idxs_unsort.to(torch.float32).argsort().to(torch.int32)
         )
         gathered_tokens = new_x.new_empty(*expanded_x.shape)
-        dist.all_to_all_single(gathered_tokens, new_x, input_splits, output_splits)
+        dist.all_to_all_single(gathered_tokens, new_x, input_splits, output_splits, group=get_ep_group().device_group)
         return torch_npu.npu_moe_finalize_routing(
             gathered_tokens,
             skip1=None,
@@ -253,8 +253,7 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         hidden_states: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
-        agrs_prepare_permute_result: AGRSPreparePermuteResult,
-        pertoken_scale: torch.Tensor = None
+        agrs_prepare_permute_result: AGRSPreparePermuteResult
     ) -> torch.Tensor:
         expanded_row_idx = agrs_prepare_permute_result.expanded_row_idx
         gathered_topk_ids = agrs_prepare_permute_result.gathered_topk_ids
@@ -266,30 +265,32 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         if layer.quant_config is not None:
             if row_idx_type == 1:
                 x, pertoken_scale = hidden_states
-                hidden_size = x.shape[1]
-                batch_size = self.batch_size
+                batch_size = self.batch_size * get_dp_group().world_size
                 range1 = torch.arange(0, expanded_row_idx.shape[0], dtype=torch.int32, device="npu")
                 range2 = range1 * GROUPED_FINALIZE_ROW_INDEX_STRIDE
                 mask = (range1 >= torch.sum(expert_tokens)).to(torch.int32)
                 expanded_row_idx += range2 * mask
                 expanded_row_idx = expanded_row_idx % expanded_row_idx.shape[0]
                 expanded_row_idx = torch.clamp(expanded_row_idx, min=0, max=expanded_row_idx.shape[0] - 1)
-                sorted_topk_weight = torch.index_select(topk_weights.reshape(-1), 0, expanded_row_idx)
-                row_index = expanded_row_idx // topk_ids.shape[-1]
+                sorted_topk_weight = torch.index_select(gathered_topk_weights.reshape(-1), 0, expanded_row_idx)
+                row_index = expanded_row_idx // gathered_topk_ids.shape[-1]
                 row_index = row_index.to(torch.int64)
-                share_experts_output = torch.zeros(
-                    (batch_size // layer.dp_size, hidden_size),
-                    dtype=torch.bfloat16,
-                    device=current_platform.device_type
-                )
+
+                is_w4a8 = hasattr(layer, "w2_weight_int4_scale")
+                if is_w4a8:
+                    w2_scale = layer.w2_weight_int4_scale
+                    w2_bias = layer.w2_weight_bias
+                else:
+                    w2_scale = layer.w2_weight_scale.to(torch.float)
+                    w2_bias = layer.w2_bias if hasattr(layer, "w2_bias") else None
                 y = torch_npu.npu_grouped_matmul_finalize_routing(
                     x,
                     layer.w2_weight,
                     expert_tokens,
-                    scale=layer.w2_weight_scale.to(torch.float),
-                    bias=layer.w2_bias if hasattr(layer, "w2_bias") else None,
+                    scale=w2_scale,
+                    bias=w2_bias,
                     pertoken_scale=pertoken_scale,
-                    shared_input=share_experts_output,
+                    shared_input=None,
                     logit=sorted_topk_weight,
                     row_index=row_index,
                     output_bs=batch_size,
@@ -425,15 +426,26 @@ class CommunicationStrategySelector:
             decode_threshold = getattr(attn_metadata, "decode_threshold", 0)
 
         if self.is_a2_device:
-            # TP or DP only
-            if self.tp_size == 1 or self.dp_size == 1:
-                strategy = "agrs"
+            if model_extra_config.operator_opt_config.decode_moe_dispatch_combine:
+                # tokens per rank
+                if model_extra_config.parall_config.ena_seq_parallel:
+                    local_num_tokens = num_tokens
+                else:
+                    local_num_tokens = cdiv(num_tokens, self.tp_size)
+                if local_num_tokens > self.all2all_threshold:
+                    strategy = "all2all"
+                else:
+                    strategy = "dispatch_combine"
             else:
-                # TP + DP
-                if decode_threshold == 0 or num_tokens <= decode_threshold:
+                # TP or DP only
+                if self.tp_size == 1 or self.dp_size == 1:
                     strategy = "agrs"
                 else:
-                    strategy = "all2all"
+                    # TP + DP
+                    if decode_threshold == 0 or num_tokens <= decode_threshold:
+                        strategy = "agrs"
+                    else:
+                        strategy = "all2all"
         else:
             # TP or DP only
             if self.dp_size == 1 or self.tp_size == 1:

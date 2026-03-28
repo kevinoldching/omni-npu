@@ -1,5 +1,5 @@
 from typing import TypeVar
-from unittest.mock import patch, MagicMock  
+from unittest.mock import patch, MagicMock
 
 import torch
 import torch.nn as nn
@@ -19,7 +19,7 @@ from omni_npu.compilation.decorators import (
 
 @pytest.fixture(autouse=True)
 def setup_teardown():
-    """Before the test, back up all the global states. 
+    """Before the test, back up all the global states.
     After the test, restore them to avoid environmental contamination between test cases.
     """
     original_support_compile = _dec_mododule._support_torch_compile
@@ -146,6 +146,82 @@ def test_patch_compile_decorators_no_env():
     with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
         patch_compile_decorators()
         assert _dec_mododule._support_torch_compile.__name__ == "_patched_support_torch_compile"
+
+
+def test_patched_call_with_tensor_args():
+    """Test patched call processes tensor args correctly: gets range entry, compiles, and runs."""
+    import vllm.compilation.piecewise_backend as _piecewise_module
+
+    mock_backend = MagicMock()
+    mock_backend.range_entries = {}
+    mock_backend.to_be_compiled_ranges = set()
+    mock_backend.compile_sizes = []
+    mock_backend.compile_ranges = []
+
+    test_tensor = torch.randn(16, 32)
+
+    with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        os.environ["TORCH_COMPILE_GE"] = "False"
+        patch_compile_decorators()
+
+        # Call patched __call__
+        _piecewise_module.PiecewiseBackend.__call__(mock_backend, test_tensor)
+
+
+def test_patched_call_no_tensor_fallback_compile_sizes():
+    """Test patched call uses compile_sizes when no tensor args provided."""
+    import vllm.compilation.piecewise_backend as _piecewise_module
+    from vllm.config.utils import Range
+
+    mock_backend = MagicMock()
+    compile_range = Range(start=64, end=64)
+    mock_backend.range_entries = {compile_range: MagicMock()}
+    mock_backend.compile_sizes = [64]
+    mock_backend.compile_ranges = []
+
+    with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        os.environ["TORCH_COMPILE_GE"] = "False"
+        patch_compile_decorators()
+
+        # Call with non-tensor args
+        _piecewise_module.PiecewiseBackend.__call__(mock_backend, "string_arg")
+
+
+def test_patched_call_fallback_to_compile_ranges():
+    """Test patched call uses compile_ranges when no tensor and no compile_sizes."""
+    import vllm.compilation.piecewise_backend as _piecewise_module
+    from vllm.config.utils import Range
+
+    mock_backend = MagicMock()
+    range1 = Range(start=128, end=256)
+    mock_backend.range_entries = {range1: MagicMock()}
+    mock_backend.compile_sizes = []
+    mock_backend.compile_ranges = [range1]
+
+    with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        os.environ["TORCH_COMPILE_GE"] = "False"
+        patch_compile_decorators()
+
+        # Call with non-tensor args
+        _piecewise_module.PiecewiseBackend.__call__(mock_backend, "string_arg")
+
+
+def test_patched_call_no_fallback_raises_error():
+    """Test patched call raises error when no fallback available."""
+    import vllm.compilation.piecewise_backend as _piecewise_module
+
+    mock_backend = MagicMock()
+    mock_backend.range_entries = {}
+    mock_backend.compile_sizes = []
+    mock_backend.compile_ranges = []
+
+    with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        os.environ["TORCH_COMPILE_GE"] = "False"
+        patch_compile_decorators()
+
+        # Should raise RuntimeError
+        with pytest.raises(RuntimeError, match="Cannot determine fallback compile range"):
+            _piecewise_module.PiecewiseBackend.__call__(mock_backend, "string_arg")
 
 
 if __name__ == "__main__":

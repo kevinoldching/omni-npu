@@ -30,37 +30,78 @@ class TestConfigLoaderUnit(unittest.TestCase):
 
     def setUp(self):
         """Set up test fixtures"""
+        # Save original sys.modules state for restoration
+        self.original_modules = sys.modules.copy()
+
         # Mock torch_npu availability
         self.torch_npu_mock = MagicMock()
-        self.torch_npu_patcher = patch.dict('sys.modules', {'torch_npu': self.torch_npu_mock})
-        self.torch_npu_patcher.start()
-        
-        # Mock vllm dependencies
+        sys.modules['torch_npu'] = self.torch_npu_mock
+
+        # Mock ALL vllm dependencies and submodules
         self.vllm_mock = MagicMock()
         self.vllm_logger_mock = MagicMock()
-        self.vllm_patcher = patch.dict('sys.modules', {
-            'vllm': self.vllm_mock,
-            'vllm.logger': self.vllm_logger_mock,
-        })
-        self.vllm_patcher.start()
-        self.vllm_mock.logger.init_logger = MagicMock(return_value=self.vllm_logger_mock)
-        
-        # Mock features module
+        self.vllm_reasoning_mock = MagicMock()
+
+        # Create nested mock structure for vllm.reasoning
+        self.vllm_reasoning_abs_parsers_mock = MagicMock()
+        self.vllm_reasoning_deepseek_mock = MagicMock()
+        self.vllm_config_mock = MagicMock()
+        self.vllm_distributed_mock = MagicMock()
+        self.vllm_v1_mock = MagicMock()
+
+        # Set up the logger init_logger
+        self.vllm_mock.logger = self.vllm_logger_mock
+        self.vllm_logger_mock.init_logger = MagicMock(return_value=self.vllm_logger_mock)
+
+        # Set up vllm.reasoning structure
+        self.vllm_reasoning_mock.abs_reasoning_parsers = self.vllm_reasoning_abs_parsers_mock
+        self.vllm_reasoning_mock.deepseek_r1_reasoning_parser = self.vllm_reasoning_deepseek_mock
+
+        # Register all vllm submodules in sys.modules
+        sys.modules['vllm'] = self.vllm_mock
+        sys.modules['vllm.logger'] = self.vllm_logger_mock
+        sys.modules['vllm.reasoning'] = self.vllm_reasoning_mock
+        sys.modules['vllm.reasoning.abs_reasoning_parsers'] = self.vllm_reasoning_abs_parsers_mock
+        sys.modules['vllm.reasoning.deepseek_r1_reasoning_parser'] = self.vllm_reasoning_deepseek_mock
+        sys.modules['vllm.config'] = self.vllm_config_mock
+        sys.modules['vllm.distributed'] = self.vllm_distributed_mock
+        sys.modules['vllm.v1'] = self.vllm_v1_mock
+
+        # Mock omni_npu.v1.models.config_loader.features
         self.features_mock = MagicMock()
-        self.features_patcher = patch.dict('sys.modules', {
-            'omni_npu.v1.models.config_loader.features': self.features_mock
-        })
-        self.features_patcher.start()
-        
+        sys.modules['omni_npu.v1.models.config_loader.features'] = self.features_mock
+
+        # Mock omni_npu.v1.parsers (needed by some tests)
+        self.parsers_mock = MagicMock()
+        self.parsers_mock.register_lazy_parsers = MagicMock()
+        sys.modules['omni_npu.v1.parsers'] = self.parsers_mock
+
     def tearDown(self):
-        """Clean up after tests"""
-        # stop all patchers
-        if hasattr(self, 'torch_npu_patcher'):
-            self.torch_npu_patcher.stop()
-        if hasattr(self, 'vllm_patcher'):
-            self.vllm_patcher.stop()
-        if hasattr(self, 'features_patcher'):
-            self.features_patcher.stop()
+        """Clean up after tests - restore original sys.modules"""
+        # Carefully restore sys.modules to original state
+        # Remove any modules we added
+        modules_to_remove = [
+            'torch_npu',
+            'vllm',
+            'vllm.logger',
+            'vllm.reasoning',
+            'vllm.reasoning.abs_reasoning_parsers',
+            'vllm.reasoning.deepseek_r1_reasoning_parser',
+            'vllm.config',
+            'vllm.distributed',
+            'vllm.v1',
+            'omni_npu.v1.models.config_loader.features',
+            'omni_npu.v1.parsers',
+        ]
+
+        for module in modules_to_remove:
+            if module in sys.modules:
+                del sys.modules[module]
+
+        # Restore any modules that existed before
+        for module, value in self.original_modules.items():
+            if module not in sys.modules:
+                sys.modules[module] = value
 
     def test_model_operator_opt_config_post_init_enable_prefetch_true(self):
         """Test ModelOperatorOptConfig __post_init__ when enable_prefetch is True"""

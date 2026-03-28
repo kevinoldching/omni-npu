@@ -266,6 +266,7 @@ class TestNPUPlatform:
         Verifies that configuration is properly updated with NPU-specific
         settings including worker class, block size, and compilation config.
         """
+        from vllm.config.compilation import CUDAGraphMode
         vllm_config = self.vllm_cfg
 
         # Mock ConfigUpdater.update_vllm_config
@@ -290,7 +291,8 @@ class TestNPUPlatform:
                     fuse_norm_quant=None,
                     fuse_act_quant=None,
                     fuse_attn_quant=None,
-                )
+                ),
+                cudagraph_mode = CUDAGraphMode.FULL
             )
 
         monkeypatch.setattr(
@@ -313,6 +315,7 @@ class TestNPUPlatform:
         Verifies that when MLA is enabled, chunked prefill is disabled
         in the scheduler configuration.
         """
+        from vllm.config.compilation import CUDAGraphMode
         vllm_config = self.vllm_cfg
 
         def mock_update_vllm_config(config):
@@ -332,7 +335,8 @@ class TestNPUPlatform:
                     fuse_norm_quant=None,
                     fuse_act_quant=None,
                     fuse_attn_quant=None,
-                )
+                ),
+                cudagraph_mode = CUDAGraphMode.FULL
             )
 
         monkeypatch.setattr(

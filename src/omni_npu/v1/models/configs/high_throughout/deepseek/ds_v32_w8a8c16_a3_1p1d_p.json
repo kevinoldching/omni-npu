@@ -1,7 +1,14 @@
 {
     "model_parallel_config": {
         "ena_seq_parallel": true,
+        "ena_context_parallel": true,
         "layer_parallel_config": {
+            "self_attn.q_b_proj": {
+                "tp_size_or_ranks": 1
+            },
+            "self_attn.kv_b_proj": {
+                "tp_size_or_ranks": 1
+            },
             "self_attn.o_proj": {
                 "y_transform": {
                     "type": "ReduceScatter",

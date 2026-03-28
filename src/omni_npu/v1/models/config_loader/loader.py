@@ -105,7 +105,7 @@ class ModelParallelConfig:
     layer_parallel_config: dict[str, Any] = field(default_factory=dict)
     input_split: bool = False
     ena_seq_parallel: bool = False # 模型内，全局序列并行（tp切分token，对齐到tp_size，从vocab_embbeding到最后一个layernorm之间）
-
+    ena_context_parallel: bool = False # DSA的序列并行，依赖ena_seq_parallel开启
 
 @dataclass
 class ModelOperatorOptConfig:
@@ -118,7 +118,7 @@ class ModelOperatorOptConfig:
     two_stage_comm: bool = False
     gmm_nz: bool = False
     unquant_bmm_nz: bool = False
-    decode_moe_dispatch_combine: bool = True
+    decode_moe_dispatch_combine: bool = False
     decode_flash_comm_1: bool = True # decode节点开启FlashComm1优化
     enable_super_kernel: bool = False
     enable_prefill_micro_batch: bool = False

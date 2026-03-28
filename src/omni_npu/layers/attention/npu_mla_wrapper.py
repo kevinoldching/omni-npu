@@ -4,11 +4,36 @@
 import torch
 
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
-
+from vllm.model_executor.layers.mla import (
+    CacheConfig,
+    MLAModules,
+    MultiHeadLatentAttentionWrapper,
+    QuantizationConfig,
+)
+from omni_npu.v1.layers.utils import named_stream
 
 @MultiHeadLatentAttentionWrapper.register_oot
 class NPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        scale: float,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        v_head_dim: int,
+        q_lora_rank: int | None,
+        kv_lora_rank: int,
+        mla_modules: MLAModules,
+        cache_config: CacheConfig | None = None,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__(hidden_size, num_heads, scale, qk_nope_head_dim,
+                         qk_rope_head_dim, v_head_dim, q_lora_rank, kv_lora_rank,
+                         mla_modules, cache_config, quant_config, prefix)
+        self.mla_sub_stream = named_stream("mla_sub_stream")
+
     def forward_oot(
         self,
         positions: torch.Tensor,
@@ -34,7 +59,13 @@ class NPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 dim=-1,
             )
             q_c = self.q_a_layernorm(q_c)
+            cur_stream = torch.npu.current_stream()
+            self.mla_sub_stream.wait_stream(cur_stream)
             q = self.q_b_proj(q_c)[0]
+            with torch.npu.stream(self.mla_sub_stream):
+                kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+                kv_c_normed = self.kv_a_layernorm(kv_c)
+            cur_stream.wait_stream(self.mla_sub_stream)
         else:
             assert self.kv_a_proj_with_mqa is not None, (
                 "kv_a_proj_with_mqa is required when q_lora_rank is None"
@@ -42,11 +73,11 @@ class NPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             assert self.q_proj is not None, (
                 "q_proj is required when q_lora_rank is None"
             )
-            kv_lora = self.kv_a_proj_with_mqa(hidden_states)[0]
             q = self.q_proj(hidden_states)[0]
+            kv_lora = self.kv_a_proj_with_mqa(hidden_states)[0]
+            kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+            kv_c_normed = self.kv_a_layernorm(kv_c)
 
-        kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        kv_c_normed = self.kv_a_layernorm(kv_c)
 
         q = q.view(-1, self.num_heads, self.qk_head_dim)
         # Add head dim of 1 to k_pe

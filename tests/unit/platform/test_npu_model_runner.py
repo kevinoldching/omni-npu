@@ -95,7 +95,7 @@ class TestNPUModelRunner:
         # Uses NPU-specific sampler
         assert isinstance(self.runner.sampler, NPUSamplerV1)
 
-    @pytest.mark.skip(reason="Skipping test_npu_runner_init_with_rejection_sampler due to mock conflicts @sunhaochen")
+    # @pytest.mark.skip(reason="Skipping test_npu_runner_init_with_rejection_sampler due to mock conflicts @sunhaochen")
     def test_npu_runner_init_with_rejection_sampler(self, monkeypatch):
         """Test NPUModelRunner initialization with rejection_sampler (covers line 83)."""
         # Set up speculative_config and is_last_rank
@@ -128,6 +128,7 @@ class TestNPUModelRunner:
             draft_model_config=SimpleNamespace(
                 get_hidden_size=lambda: 1024,
                 get_inputs_embeds_size=lambda: 1024,
+                max_model_len=4096,
             ),
             num_speculative_tokens=4,
             speculative_token_tree="[(0,), (1,), (2,), (3,)]",
@@ -491,7 +492,7 @@ class TestNPUModelRunner:
         assert backend.reshape_kv_cache_called
         assert backend.head_size_v == 8
 
-    @pytest.mark.skip(reason="Skipping test_load_model_with_gegraph due to mock conflicts")
+    # @pytest.mark.skip(reason="Skipping test_load_model_with_gegraph due to mock conflicts")
     def test_load_model_with_gegraph(self, monkeypatch):
         """Test load_model with gegraph."""
         # Create runner
@@ -669,7 +670,7 @@ class TestNPUModelRunner:
         # Verify omni_cache attribute is set
         assert runner.omni_cache is mock_omni_cache
 
-    @pytest.mark.skip(reason="mock conflict")
+    # @pytest.mark.skip(reason="mock conflict")
     def test_kv_cache_after_wake_up(self, monkeypatch):
         """Test kv_cache_after_wake_up method."""
         # Create runner
@@ -920,8 +921,6 @@ class TestNPUModelRunner:
                 self.model = SimpleNamespace()
             if not hasattr(self.model, "model"):
                 self.model.model = SimpleNamespace()
-            if not hasattr(self.model.model, "prefetch_post_load"):
-                self.model.model.prefetch_post_load = lambda: None
             return None
 
         monkeypatch.setattr(
@@ -985,33 +984,37 @@ class TestNPUModelRunner:
         self.runner.load_model(eep_scale_up=False)
         assert prepare_called["called"] is True
 
-    def test_load_model_calls_prefetch_post_load_hook(self, monkeypatch):
-        """Test load_model calls model.prefetch_post_load() if present."""
-        monkeypatch.setattr(GPUModelRunner,
-                            "load_model",
-                            lambda self, eep_scale_up=False: None)
+    def test_load_model_calls_setup_prefetch_for_model(self, monkeypatch):
+        """load_model 在 super 返回后应对内层模块调用 setup_prefetch_for_model。"""
+        monkeypatch.setattr(
+            GPUModelRunner,
+            "load_model",
+            lambda self, eep_scale_up=False: None,
+        )
 
-        # Ensure we don't enter ACLGraphWrapper branch.
         self.runner.compilation_config = SimpleNamespace(
             cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
             cudagraph_capture_sizes=None,
         )
 
-        prefetch_called = {"called": False}
+        seen = []
 
-        def prefetch_post_load():
-            prefetch_called["called"] = True
+        def capture(inner_model):
+            seen.append(inner_model)
 
-        # In normal runtime, vLLM may wrap torch module as `self.model.model`.
-        raw_model = SimpleNamespace(prefetch_post_load=prefetch_post_load)
-        self.runner.model = SimpleNamespace(model=raw_model)
+        monkeypatch.setattr(
+            "omni_npu.layers.prefetch.setup_prefetch_for_model",
+            capture,
+        )
 
-        # Avoid EagleProposer branch.
+        inner = SimpleNamespace()
+        self.runner.model = SimpleNamespace(model=inner)
+
         if hasattr(self.runner, "drafter"):
             delattr(self.runner, "drafter")
 
         self.runner.load_model(eep_scale_up=False)
-        assert prefetch_called["called"] is True
+        assert seen == [inner]
 
     def test_load_model_with_cudagraph(self, monkeypatch):
         """Test load_model creates ACLGraphWrapper when cudagraph is enabled.
@@ -2189,3 +2192,153 @@ class TestNPUModelRunner:
         # Verify StaticSinkAttention was still processed
         assert mock_static_sink_module.populate_sink_kv_called is True
         mock_builder.reinit_block_table_with_sink.assert_called_once()
+
+
+class TestUnregisterAndReregisterKVCaches:
+    """Tests for unregister_kv_caches and reregister_kv_caches methods."""
+
+    def test_unregister_kv_caches_with_llmdatadist_connector(self, monkeypatch):
+        """Test unregister_kv_caches with LLMDataDistConnector config."""
+        from types import SimpleNamespace
+
+        # Create a mock runner without initializing the full NPUModelRunner
+        runner = SimpleNamespace()
+        runner.vllm_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config.kv_connector = "LLMDataDistConnector"
+
+        # Import the method and bind it to the mock runner
+        from omni_npu.worker.npu_model_runner import NPUModelRunner
+        runner.unregister_kv_caches = NPUModelRunner.unregister_kv_caches.__get__(runner, type(runner))
+
+        # Mock has_kv_transfer_group and get_kv_transfer_group
+        mock_kv_group = MagicMock()
+        mock_kv_group.unregister_kv_caches = MagicMock()
+
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.has_kv_transfer_group",
+            lambda: True
+        )
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.get_kv_transfer_group",
+            lambda: mock_kv_group
+        )
+
+        runner.unregister_kv_caches()
+
+        mock_kv_group.unregister_kv_caches.assert_called_once()
+
+    def test_unregister_kv_caches_without_kv_transfer_config(self, monkeypatch):
+        """Test unregister_kv_caches when kv_transfer_config is None."""
+        from types import SimpleNamespace
+
+        runner = SimpleNamespace()
+        runner.vllm_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config = None
+
+        from omni_npu.worker.npu_model_runner import NPUModelRunner
+        runner.unregister_kv_caches = NPUModelRunner.unregister_kv_caches.__get__(runner, type(runner))
+
+        # Should not raise and should return early
+        runner.unregister_kv_caches()
+
+    def test_unregister_kv_caches_with_different_connector(self, monkeypatch):
+        """Test unregister_kv_caches with different connector type."""
+        from types import SimpleNamespace
+
+        runner = SimpleNamespace()
+        runner.vllm_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config.kv_connector = "OtherConnector"
+
+        from omni_npu.worker.npu_model_runner import NPUModelRunner
+        runner.unregister_kv_caches = NPUModelRunner.unregister_kv_caches.__get__(runner, type(runner))
+
+        # Should not call unregister
+        runner.unregister_kv_caches()
+
+    def test_unregister_kv_caches_without_kv_transfer_group(self, monkeypatch):
+        """Test unregister_kv_caches when has_kv_transfer_group returns False."""
+        from types import SimpleNamespace
+
+        runner = SimpleNamespace()
+        runner.vllm_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config.kv_connector = "LLMDataDistConnector"
+
+        from omni_npu.worker.npu_model_runner import NPUModelRunner
+        runner.unregister_kv_caches = NPUModelRunner.unregister_kv_caches.__get__(runner, type(runner))
+
+        # Mock has_kv_transfer_group to return False
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.has_kv_transfer_group",
+            lambda: False
+        )
+
+        # Should not raise and should return early
+        runner.unregister_kv_caches()
+
+    def test_reregister_kv_caches_with_llmdatadist_connector(self, monkeypatch):
+        """Test reregister_kv_caches with LLMDataDistConnector config."""
+        from types import SimpleNamespace
+
+        runner = SimpleNamespace()
+        runner.vllm_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config.kv_connector = "LLMDataDistConnector"
+        runner.kv_caches = {"layer.0": torch.zeros(2, 3)}
+
+        from omni_npu.worker.npu_model_runner import NPUModelRunner
+        runner.reregister_kv_caches = NPUModelRunner.reregister_kv_caches.__get__(runner, type(runner))
+
+        # Mock has_kv_transfer_group and get_kv_transfer_group
+        mock_kv_group = MagicMock()
+        mock_kv_group.register_kv_caches = MagicMock()
+
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.has_kv_transfer_group",
+            lambda: True
+        )
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.get_kv_transfer_group",
+            lambda: mock_kv_group
+        )
+
+        runner.reregister_kv_caches()
+
+        mock_kv_group.register_kv_caches.assert_called_once_with(runner.kv_caches)
+
+    def test_reregister_kv_caches_without_kv_transfer_config(self, monkeypatch):
+        """Test reregister_kv_caches when kv_transfer_config is None."""
+        from types import SimpleNamespace
+
+        runner = SimpleNamespace()
+        runner.vllm_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config = None
+
+        from omni_npu.worker.npu_model_runner import NPUModelRunner
+        runner.reregister_kv_caches = NPUModelRunner.reregister_kv_caches.__get__(runner, type(runner))
+
+        # Should not raise and should return early
+        runner.reregister_kv_caches()
+
+    def test_reregister_kv_caches_without_kv_transfer_group(self, monkeypatch):
+        """Test reregister_kv_caches when has_kv_transfer_group returns False."""
+        from types import SimpleNamespace
+
+        runner = SimpleNamespace()
+        runner.vllm_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config = SimpleNamespace()
+        runner.vllm_config.kv_transfer_config.kv_connector = "LLMDataDistConnector"
+
+        from omni_npu.worker.npu_model_runner import NPUModelRunner
+        runner.reregister_kv_caches = NPUModelRunner.reregister_kv_caches.__get__(runner, type(runner))
+
+        # Mock has_kv_transfer_group to return False
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.has_kv_transfer_group",
+            lambda: False
+        )
+
+        # Should not raise and should return early
+        runner.reregister_kv_caches()

@@ -487,9 +487,8 @@ class NPUModelRunner(GPUModelRunner):
         super().load_model(eep_scale_up)
 
         if hasattr(self.model, "model"):
-            prefetch_post_load_hook = getattr(self.model.model, "prefetch_post_load", None)
-            if callable(prefetch_post_load_hook):
-                prefetch_post_load_hook()
+            from omni_npu.layers.prefetch import setup_prefetch_for_model
+            setup_prefetch_for_model(self.model.model)
 
         if hasattr(self, "drafter") and isinstance(self.drafter, EagleProposer):
             prepare_communication_buffer_for_model(self.drafter.model)
@@ -1001,3 +1000,15 @@ class NPUModelRunner(GPUModelRunner):
                 for attn_builder in attn_group.metadata_builders:
                     if hasattr(attn_builder, "reinit_block_table_with_sink"):
                         attn_builder.reinit_block_table_with_sink()
+
+    def unregister_kv_caches(self):
+        if self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.kv_connector == "LLMDataDistConnector":
+            if has_kv_transfer_group():
+                logger.info(f"unregister_kv_caches")
+                get_kv_transfer_group().unregister_kv_caches()
+
+    def reregister_kv_caches(self):
+        if self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.kv_connector == "LLMDataDistConnector":
+            if has_kv_transfer_group():
+                logger.info(f"reregister_kv_caches")
+                get_kv_transfer_group().register_kv_caches(self.kv_caches)
