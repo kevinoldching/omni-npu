@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from typing import Optional
 
 import torch
+import torch_npu
 from torch import nn
 from transformers import GptOssConfig
 
@@ -56,6 +57,11 @@ from omni_npu.v1.layers.linear import (
     QKVParallelFlashCommLinear,
     RowParallelFlashCommLinear,
 )
+from omni_npu.v1.models.config_loader.loader import model_extra_config
+
+# Only large expert-parallel groups benefit enough from down-proj prefetch to
+# offset the additional memory traffic.
+EXPERT_DOWN_PREFETCH_EP_SIZE_THRESHOLD = 64
 
 
 class GptOssAttention(nn.Module):
@@ -124,6 +130,7 @@ class GptOssAttention(nn.Module):
             torch.empty(self.num_heads, dtype=torch.bfloat16),
             requires_grad=False,
         )
+        self.next_layer: Optional[list[nn.Module]] = None
         layer_types = getattr(config, "layer_types", None)
         if layer_types is None:
             sliding_window = (
@@ -147,16 +154,54 @@ class GptOssAttention(nn.Module):
             sinks=self.sinks,
         )
 
+    def _apply_rotary_emb(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_tokens = query.shape[0]
+        rotary_dim = self.rotary_emb.rotary_dim
+
+        query_shape = query.shape
+        query = query.view(num_tokens, -1, self.head_dim)
+        query_rot = query[..., :rotary_dim]
+        query_pass = query[..., rotary_dim:]
+
+        key_shape = key.shape
+        key = key.view(num_tokens, -1, self.head_dim)
+        key_rot = key[..., :rotary_dim]
+        key_pass = key[..., rotary_dim:]
+
+        query_rot = torch_npu.npu_rotary_mul(
+            query_rot.unsqueeze(2),
+            cos,
+            sin,
+            rotary_mode="half",
+        ).squeeze(2)
+        key_rot = torch_npu.npu_rotary_mul(
+            key_rot.unsqueeze(2),
+            cos,
+            sin,
+            rotary_mode="half",
+        ).squeeze(2)
+
+        query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
+        key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
+        return query, key
+
     def forward(
         self,
-        positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, k = self.rotary_emb(positions, q, k)
+        q, k = self._apply_rotary_emb(q, k, cos, sin)
         attn_output = self.attn(q, k, v)
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(attn_output, next_layer=self.next_layer)
         return output
 
 
@@ -197,6 +242,29 @@ class GptOssMoE(nn.Module):
         self.experts.swiglu_limit = config.swiglu_limit
         self.experts.glu_alpha = 1.702
         self.experts.glu_bias = 1.0
+        self.experts.prefetch_moe = type(self).prefetch_moe.__get__(
+            self.experts, type(self.experts)
+        )
+
+    def prefetch_moe(
+        self,
+        trigger: torch.Tensor,
+        prefetch_experts: bool = True,
+        prefetch_shared_experts: bool = True,
+    ) -> None:
+        _ = prefetch_shared_experts
+        if not prefetch_experts:
+            return
+        self.prefetch_weight(
+            getattr(self, "w13_weight", None),
+            trigger,
+            getattr(self, "expert_gate_up_prefetch", self.min_prefetch_size),
+        )
+        self.prefetch_weight(
+            getattr(self, "w2_weight", None),
+            trigger,
+            getattr(self, "expert_down_prefetch", self.min_prefetch_size),
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
@@ -245,8 +313,9 @@ class GptOssDecoderLayer(nn.Module):
 
     def forward(
         self,
-        positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
@@ -254,7 +323,7 @@ class GptOssDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions, hidden_states)
+        hidden_states = self.self_attn(hidden_states, cos, sin)
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
@@ -303,6 +372,41 @@ class GptOssModel(nn.Module):
             self.config.hidden_size,
         )
         self.aux_hidden_state_layers = tuple[int, ...]()
+
+    def prefetch_post_load(self) -> None:
+        config = model_extra_config.operator_opt_config
+
+        for idx in range(self.start_layer, self.end_layer):
+            layer = self.layers[idx]
+            if isinstance(layer, PPMissingLayer):
+                continue
+            attn = layer.self_attn
+            experts = layer.mlp.experts
+            attn.next_layer = None
+            experts.attn_prefetch = 0
+            experts.expert_gate_up_prefetch = 0
+            experts.expert_down_prefetch = 0
+            experts.prefetch_tensors_map = {}
+
+            if not config.enable_prefetch or idx + 1 >= self.end_layer:
+                continue
+
+            next_layer = self.layers[idx + 1]
+            if isinstance(next_layer, PPMissingLayer):
+                continue
+
+            experts.attn_prefetch = config.attn_prefetch
+            experts.expert_gate_up_prefetch = config.expert_gate_up_prefetch
+            if experts.ep_size > EXPERT_DOWN_PREFETCH_EP_SIZE_THRESHOLD:
+                experts.expert_down_prefetch = config.expert_down_prefetch
+
+            next_attn = next_layer.self_attn
+            if experts.attn_prefetch > 0:
+                attn.next_layer = [next_attn.qkv_proj, next_attn.o_proj]
+                experts.prefetch_tensors_map = {
+                    "qkv_proj_weight": (next_attn.qkv_proj.weight, experts.attn_prefetch),
+                    "o_proj_weight": (next_attn.o_proj.weight, experts.attn_prefetch),
+                }
 
     @staticmethod
     def _remap_name(name: str) -> str:
@@ -485,13 +589,14 @@ class GptOssModel(nn.Module):
             residual = intermediate_tensors["residual"]
 
         aux_hidden_states = []
+        cos, sin = self.layers[self.start_layer].self_attn.rotary_emb.get_cos_sin(positions)
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
             if idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(
                     hidden_states if residual is None else hidden_states + residual
                 )
-            hidden_states, residual = layer(positions, hidden_states, residual)
+            hidden_states, residual = layer(hidden_states, cos, sin, residual)
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(

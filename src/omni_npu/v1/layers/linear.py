@@ -35,6 +35,8 @@ from omni_npu.v1.models.config_loader.loader import model_extra_config
 from omni_npu.v1.utils import (get_last_two_parts, ACL_FORMAT_FRACTAL_NZ)
 
 logger = init_logger(__name__)
+MB_TO_BYTES = 1024 * 1024
+
 
 def layer_parallel_communication_op(data: torch.Tensor,
                                     transform_type: str,
@@ -758,10 +760,13 @@ class RowParallelFlashCommLinear(FlashCommLinearBase):
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
         output_parallel = self.quant_method.apply(self, input_parallel, bias_, self.x_transform, self.x_dim)
         if next_layer:
-            # prefetch_size = model_extra_config.operator_opt_config.attn_prefetch * 1024 *1024
-            prefetch_size = 96 * 1024 *1024
-            for layer in next_layer:
-                torch_npu.npu_prefetch(layer.weight, output_parallel, prefetch_size)
+            # Config is expressed in MiB, while npu_prefetch expects bytes.
+            prefetch_size_bytes =  model_extra_config.operator_opt_config.attn_prefetch * MB_TO_BYTES
+            if prefetch_size_bytes > 0:
+                for layer in next_layer:
+                    torch_npu.npu_prefetch(
+                        layer.weight, output_parallel, prefetch_size_bytes
+                    )
         
         output = layer_parallel_communication_op(output_parallel, self.y_transform, self.layer_name_inside_block, "y", self.y_dim)
 
