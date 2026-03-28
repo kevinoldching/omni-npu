@@ -105,7 +105,7 @@ class ModelParallelConfig:
     layer_parallel_config: dict[str, Any] = field(default_factory=dict)
     input_split: bool = False
     ena_seq_parallel: bool = False # 模型内，全局序列并行（tp切分token，对齐到tp_size，从vocab_embbeding到最后一个layernorm之间）
-
+    ena_context_parallel: bool = False # DSA的序列并行，依赖ena_seq_parallel开启
 
 @dataclass
 class ModelOperatorOptConfig:

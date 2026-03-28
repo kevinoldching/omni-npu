@@ -37,6 +37,7 @@ def apply_seq_parallel(model_extra_config):
     cfg = model_extra_config.parall_config
     layer_cfg = cfg.layer_parallel_config
     ena_sp = cfg.ena_seq_parallel
+    ena_dsa_sp = cfg.ena_context_parallel
 
     def assert_comm(layer: dict, phase: str, type: str, dim=0):
         linear = layer_cfg.get(layer, {})
@@ -45,6 +46,8 @@ def apply_seq_parallel(model_extra_config):
             assert comm.get("type", None) == type
             assert comm.get("dim", -1) == dim
 
+    if ena_dsa_sp:
+        assert ena_sp, "ena_context_parallel requires ena_seq_parallel"
     if ena_sp:
         assert_comm("self_attn.o_proj", "y_transform", "ReduceScatter")
         assert_comm("mlp.gate_up_proj", "x_transform", "AllGather")
