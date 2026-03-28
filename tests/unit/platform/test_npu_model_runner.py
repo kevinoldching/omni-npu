@@ -236,17 +236,17 @@ class TestNPUModelRunner:
 
         # Set up speculative_config and is_last_rank
         # Mock _PP variable in parallel_state module to avoid assertion error
-        mock_pp_group = MagicMock()
-        mock_pp_group.is_last_rank = True
+        mock_pp_group = SimpleNamespace(is_last_rank=True)
 
         # Set the _PP variable directly in parallel_state module so get_pp_group() doesn't assert
         # This needs to be done before NPUModelRunner is instantiated
-        import vllm.distributed.parallel_state as ps
-        monkeypatch.setattr(ps, "_PP", mock_pp_group)
+        monkeypatch.setattr("vllm.distributed.parallel_state._PP", 
+                            mock_pp_group)
 
         # Mock get_pp_group function directly in the source module
         # This ensures that all imports (including those already done) get the mock
-        monkeypatch.setattr(ps, "get_pp_group", lambda: mock_pp_group)
+        monkeypatch.setattr("vllm.distributed.parallel_state.get_pp_group", 
+                            lambda: mock_pp_group)
 
         # Also mock it in gpu_model_runner module since it imports get_pp_group
         # at module level and has its own reference
