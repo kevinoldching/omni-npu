@@ -325,15 +325,24 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
 
         if layer.shared_experts is not None or enable_prefetch:
             cur_stream.wait_stream(self.sub_stream)
-
+            
+        use_custom_model_add = "omni_custom_models" in os.environ.get("VLLM_PLUGINS", "")
+        share_expert_tp = (
+            layer.shared_experts.gate_up_proj.tp_size
+            if layer.shared_experts is not None else 1
+        )
         if layer.shared_experts is not None:
-            if layer.shared_experts.gate_up_proj.tp_size > 1:
+            if share_expert_tp > 1:
                 shared_output = tensor_model_parallel_all_reduce(shared_output)
-            if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
+            elif use_custom_model_add:
                 routed_output = routed_output + shared_output
 
         if is_need_slice:
             routed_output = tensor_model_parallel_all_gather(routed_output, dim=0)[:orig_num_tokens]
+
+        if layer.shared_experts is not None and share_expert_tp > 1 and use_custom_model_add:
+            routed_output = routed_output + shared_output
+
         if shared_output is not None:
             return shared_output, routed_output
         return routed_output
@@ -598,7 +607,10 @@ class NPUCompressedTensorsW4A8Int4MoEMethod(NPUCompressedTensorsW8A8Int8MoEMetho
             activate_left=True,
             quant_mode=1)
 
-        hidden_states_experts = torch_npu.npu_grouped_matmul(
+        if use_grouped_matmul_finalize_routing:
+            return gate_up_proj, pertoken_scale
+
+        return torch_npu.npu_grouped_matmul(
             [gate_up_proj],
             [layer.w2_weight],
             scale=[layer.w2_weight_int4_scale],
@@ -610,5 +622,3 @@ class NPUCompressedTensorsW4A8Int4MoEMethod(NPUCompressedTensorsW8A8Int8MoEMetho
             group_type=0,
             group_list_type=1,
             tuning_config=tuning_config)[0]
-
-        return hidden_states_experts

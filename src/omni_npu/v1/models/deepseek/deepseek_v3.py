@@ -131,7 +131,7 @@ class DeepseekV2MoE(nn.Module):
                 intermediate_size=intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
-                disable_tp=True,
+                disable_tp=not model_extra_config.parall_config.enable_share_expert_tp,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
