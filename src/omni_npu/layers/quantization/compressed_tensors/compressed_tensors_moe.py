@@ -49,6 +49,7 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
         self.sub_stream = named_stream("sub_stream")
+        self.enable_best_ep = os.getenv("BEST_EP", 'False').lower() == 'true'
 
     def init_eplb(self, layer):
         self.enable_eplb = layer.enable_eplb
@@ -264,16 +265,23 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             e_score_correction_bias=e_score_correction_bias,
         )
         if enable_eplb:
-            _, topk_ids, _ = self.planner.plan(
-                layer_idx_moe=self.moe_layer_idx,
-                tokens=x_slice,
-                token_expert_ids=topk_ids,
-                token_expert_scores=topk_weights,
-                top_k=top_k,
-                expert_mapping=self.expert_mapping,
-            )
-            layer.planner = self.planner
-            layer.moe_layer_idx = self.moe_layer_idx
+            if self.enable_best_ep:
+                topk_ids = self.planner.apply_best_load_balance(
+                    topk_ids=topk_ids,
+                    global_num_experts=global_num_experts,
+                    moe_multi_stream_tune=model_extra_config.operator_opt_config.moe_multi_stream_tune
+                )
+            else:
+                _, topk_ids, _ = self.planner.plan(
+                    layer_idx_moe=self.moe_layer_idx,
+                    tokens=x_slice,
+                    token_expert_ids=topk_ids,
+                    token_expert_scores=topk_weights,
+                    top_k=top_k,
+                    expert_mapping=self.expert_mapping,
+                )
+                layer.planner = self.planner
+                layer.moe_layer_idx = self.moe_layer_idx
 
         prepare_permute_result = self.apply_prepare_permute(
             strategy_impl, layer, x_slice, topk_ids

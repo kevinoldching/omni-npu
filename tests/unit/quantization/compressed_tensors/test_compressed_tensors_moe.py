@@ -201,6 +201,22 @@ def mock_dependencies(monkeypatch: pytest.MonkeyPatch):
         model_config=SimpleNamespace(hf_config=SimpleNamespace(first_k_dense_replace=0))
     )
 
+    vllm_config_module.ParallelConfig = SimpleNamespace  # Mock class
+
+    # Mock the fused_moe config modules to avoid deep imports
+    fused_moe_config_module = _make_module(
+        monkeypatch, "vllm.model_executor.layers.fused_moe.config"
+    )
+    fused_moe_config_module.FusedMoEQuantConfig = SimpleNamespace
+    fused_moe_config_module.FusedMoEQuantDesc = SimpleNamespace
+    fused_moe_config_module._quant_flags_to_group_shape = lambda *a, **kw: None
+
+    # Mock the fused_moe __init__ to prevent auto-imports
+    fused_moe_init_module = _make_module(
+        monkeypatch, "vllm.model_executor.layers.fused_moe"
+    )
+    fused_moe_init_module.FusedMoE = SimpleNamespace
+
     npu_layer_module = _make_module(monkeypatch, "omni_npu.layers.fused_moe.layer")
     npu_layer_module.NPUFusedMoE = DummyNPUFusedMoE
 
@@ -221,8 +237,24 @@ def mock_dependencies(monkeypatch: pytest.MonkeyPatch):
     )
     prepare_module.PreparePermuteResult = DummyPreparePermuteResult
 
+    # Mock omni_npu.layers.fused_moe.config
+    npu_fused_moe_config_module = _make_module(
+        monkeypatch, "omni_npu.layers.fused_moe.config"
+    )
+    npu_fused_moe_config_module.int4_w4a8_moe_quant_config = lambda **kw: SimpleNamespace(**kw)
+
     utils_layer_module = _make_module(monkeypatch, "omni_npu.layers.utils")
     utils_layer_module.named_stream = lambda name: DummyNPUStream()
+
+    # Mock model_extra_config for v1 models config loader
+    model_extra_config = SimpleNamespace(
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
+        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=False, enable_prefetch=False)
+    )
+    config_loader_module = _make_module(
+        monkeypatch, "omni_npu.v1.models.config_loader.loader"
+    )
+    config_loader_module.model_extra_config = model_extra_config
 
     base_path = Path(__file__).resolve().parents[4]
     omni_pkg = types.ModuleType("omni_npu")
@@ -607,6 +639,228 @@ def test_supports_eplb_property(compressed_moe_module):
     layer = MockMoELayer(use_ep=True)
     method = _make_method(compressed_moe_module, layer)
     assert method.supports_eplb is True
+
+def test_init_enable_best_ep_default_false(compressed_moe_module, monkeypatch):
+    """Test that enable_best_ep defaults to False when BEST_EP env var is not set."""
+    monkeypatch.delenv("BEST_EP", raising=False)
+    layer = MockMoELayer(use_ep=True)
+    method = _make_method(compressed_moe_module, layer)
+    assert method.enable_best_ep is False
+
+
+def test_init_enable_best_ep_from_env_true(compressed_moe_module, monkeypatch):
+    """Test that enable_best_ep is True when BEST_EP='true' (case-insensitive)."""
+    monkeypatch.setenv("BEST_EP", "true")
+    layer = MockMoELayer(use_ep=True)
+    method = _make_method(compressed_moe_module, layer)
+    assert method.enable_best_ep is True
+
+
+def test_init_enable_best_ep_from_env_true_uppercase(compressed_moe_module, monkeypatch):
+    """Test that enable_best_ep is True when BEST_EP='TRUE' (case-insensitive)."""
+    monkeypatch.setenv("BEST_EP", "TRUE")
+    layer = MockMoELayer(use_ep=True)
+    method = _make_method(compressed_moe_module, layer)
+    assert method.enable_best_ep is True
+
+
+def test_init_enable_best_ep_from_env_false(compressed_moe_module, monkeypatch):
+    """Test that enable_best_ep is False when BEST_EP is set to non-'true' value."""
+    monkeypatch.setenv("BEST_EP", "false")
+    layer = MockMoELayer(use_ep=True)
+    method = _make_method(compressed_moe_module, layer)
+    assert method.enable_best_ep is False
+
+
+def test_init_enable_best_ep_from_env_invalid(compressed_moe_module, monkeypatch):
+    """Test that enable_best_ep is False when BEST_EP has invalid value."""
+    monkeypatch.setenv("BEST_EP", "invalid_value")
+    layer = MockMoELayer(use_ep=True)
+    method = _make_method(compressed_moe_module, layer)
+    assert method.enable_best_ep is False
+
+def test_apply_enable_eplb_with_best_ep_calls_apply_best_load_balance(
+    compressed_moe_module, monkeypatch
+):
+    """Test that when enable_eplb=True and enable_best_ep=True,
+    apply_best_load_balance is called with correct arguments."""
+    # Setup model_extra_config mock - directly patch the module
+    model_extra_config = SimpleNamespace(
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
+        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=False, enable_prefetch=False)
+    )
+    monkeypatch.setattr(compressed_moe_module, "model_extra_config", model_extra_config)
+
+    layer = MockMoELayer(use_ep=True)
+    layer.quant_config = object()
+    method = _make_method(compressed_moe_module, layer)
+    method.enable_best_ep = True  # Set the flag
+    method.select_communication_strategy = lambda n: (
+        "agrs",
+        DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
+    )
+    method.apply_experts = MagicMock(return_value=torch.full((3, 4), 1.0))
+
+    # Mock planner with apply_best_load_balance
+    apply_best_mock = MagicMock(return_value=torch.zeros(3, 1, dtype=torch.int64))
+    method.planner = MagicMock(apply_best_load_balance=apply_best_mock)
+    method.moe_layer_idx = 1
+    method.expert_mapping = {"x": 1}
+
+    hidden_states = torch.randn(3, 4, dtype=torch.bfloat16)
+    router_logits = torch.randn(3, 2, dtype=torch.float32)
+
+    output = method.apply(
+        layer=layer,
+        hidden_states=hidden_states,
+        router_logits=router_logits,
+        top_k=1,
+        renormalize=False,
+        enable_eplb=True,
+        global_num_experts=8,
+    )
+
+    # Verify apply_best_load_balance was called
+    assert apply_best_mock.call_count == 1
+    call_kwargs = apply_best_mock.call_args.kwargs
+    assert call_kwargs["topk_ids"].shape == (3, 1)
+    assert call_kwargs["global_num_experts"] == 8
+    assert call_kwargs["moe_multi_stream_tune"] is False
+    assert output.shape == (3, 4)
+
+
+def test_apply_enable_eplb_without_best_ep_calls_plan_path(
+    compressed_moe_module, monkeypatch
+):
+    """Test that when enable_eplb=True but enable_best_ep=False,
+    the planner.plan path is used instead of apply_best_load_balance."""
+    # Setup model_extra_config mock - directly patch the module
+    model_extra_config = SimpleNamespace(
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
+        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=True, enable_prefetch=False)
+    )
+    monkeypatch.setattr(compressed_moe_module, "model_extra_config", model_extra_config)
+
+    layer = MockMoELayer(use_ep=True)
+    layer.quant_config = object()
+    method = _make_method(compressed_moe_module, layer)
+    method.enable_best_ep = False  # Explicitly set to False
+    method.select_communication_strategy = lambda n: (
+        "agrs",
+        DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
+    )
+    method.apply_experts = MagicMock(return_value=torch.full((3, 4), 1.0))
+
+    # Mock planner with plan method (not apply_best_load_balance)
+    plan_mock = MagicMock(
+        return_value=(
+            None,
+            torch.zeros(3, 1, dtype=torch.int64),
+            None,
+        )
+    )
+    method.planner = MagicMock(plan=plan_mock)
+    method.planner.record_activation = MagicMock()
+    method.moe_layer_idx = 2
+    method.expert_mapping = {"y": 2}
+
+    hidden_states = torch.randn(3, 4, dtype=torch.bfloat16)
+    router_logits = torch.randn(3, 2, dtype=torch.float32)
+
+    output = method.apply(
+        layer=layer,
+        hidden_states=hidden_states,
+        router_logits=router_logits,
+        top_k=2,
+        renormalize=False,
+        enable_eplb=True,
+    )
+
+    # Verify plan was called (not apply_best_load_balance)
+    assert plan_mock.call_count == 1
+    assert layer.planner is method.planner
+    assert layer.moe_layer_idx == 2
+    assert output.shape == (3, 4)
+
+
+def test_apply_eplb_best_ep_respects_global_num_experts(
+    compressed_moe_module, monkeypatch
+):
+    """Test that apply_best_load_balance receives global_num_experts parameter correctly."""
+    model_extra_config = SimpleNamespace(
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
+        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=True, enable_prefetch=False)
+    )
+    monkeypatch.setattr(compressed_moe_module, "model_extra_config", model_extra_config)
+
+    layer = MockMoELayer(use_ep=True)
+    layer.quant_config = object()
+    method = _make_method(compressed_moe_module, layer)
+    method.enable_best_ep = True
+    method.select_communication_strategy = lambda n: (
+        "agrs",
+        DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
+    )
+    method.apply_experts = MagicMock(return_value=torch.full((3, 4), 1.0))
+
+    apply_best_mock = MagicMock(return_value=torch.zeros(3, 1, dtype=torch.int64))
+    method.planner = MagicMock(apply_best_load_balance=apply_best_mock)
+    method.moe_layer_idx = 1
+    method.expert_mapping = {"x": 1}
+
+    # Test with different global_num_experts values
+    for global_experts in [4, 8, 16]:
+        apply_best_mock.reset_mock()
+        method.apply(
+            layer=layer,
+            hidden_states=torch.randn(3, 4, dtype=torch.bfloat16),
+            router_logits=torch.randn(3, 2, dtype=torch.float32),
+            top_k=1,
+            renormalize=False,
+            enable_eplb=True,
+            global_num_experts=global_experts,
+        )
+        assert apply_best_mock.call_args.kwargs["global_num_experts"] == global_experts
+
+
+def test_apply_eplb_best_ep_respects_moe_multi_stream_tune(
+    compressed_moe_module, monkeypatch
+):
+    """Test that apply_best_load_balance receives moe_multi_stream_tune from config."""
+    # Test with moe_multi_stream_tune=True - modify the already imported module
+    model_extra_config = SimpleNamespace(
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
+        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=True, enable_prefetch=False)
+    )
+    # Directly patch the model_extra_config in the compressed_moe_module
+    monkeypatch.setattr(compressed_moe_module, "model_extra_config", model_extra_config)
+
+    layer = MockMoELayer(use_ep=True)
+    layer.quant_config = object()
+    method = _make_method(compressed_moe_module, layer)
+    method.enable_best_ep = True
+    method.select_communication_strategy = lambda n: (
+        "agrs",
+        DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
+    )
+    method.apply_experts = MagicMock(return_value=torch.full((3, 4), 1.0))
+
+    apply_best_mock = MagicMock(return_value=torch.zeros(3, 1, dtype=torch.int64))
+    method.planner = MagicMock(apply_best_load_balance=apply_best_mock)
+    method.moe_layer_idx = 1
+    method.expert_mapping = {"x": 1}
+
+    method.apply(
+        layer=layer,
+        hidden_states=torch.randn(3, 4, dtype=torch.bfloat16),
+        router_logits=torch.randn(3, 2, dtype=torch.float32),
+        top_k=1,
+        renormalize=False,
+        enable_eplb=True,
+        global_num_experts=8,
+    )
+
+    assert apply_best_mock.call_args.kwargs["moe_multi_stream_tune"] is True
 
 
 def test_init_eplb_sets_redundant_experts(compressed_moe_module, monkeypatch):
