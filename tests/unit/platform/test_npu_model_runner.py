@@ -95,7 +95,7 @@ class TestNPUModelRunner:
         # Uses NPU-specific sampler
         assert isinstance(self.runner.sampler, NPUSamplerV1)
 
-    @pytest.mark.skip(reason="Skipping test_npu_runner_init_with_rejection_sampler due to mock conflicts @sunhaochen")
+    # @pytest.mark.skip(reason="Skipping test_npu_runner_init_with_rejection_sampler due to mock conflicts @sunhaochen")
     def test_npu_runner_init_with_rejection_sampler(self, monkeypatch):
         """Test NPUModelRunner initialization with rejection_sampler (covers line 83)."""
         # Set up speculative_config and is_last_rank
@@ -128,6 +128,7 @@ class TestNPUModelRunner:
             draft_model_config=SimpleNamespace(
                 get_hidden_size=lambda: 1024,
                 get_inputs_embeds_size=lambda: 1024,
+                max_model_len=4096,
             ),
             num_speculative_tokens=4,
             speculative_token_tree="[(0,), (1,), (2,), (3,)]",
@@ -478,7 +479,7 @@ class TestNPUModelRunner:
         assert backend.reshape_kv_cache_called
         assert backend.head_size_v == 8
 
-    @pytest.mark.skip(reason="Skipping test_load_model_with_gegraph due to mock conflicts")
+    # @pytest.mark.skip(reason="Skipping test_load_model_with_gegraph due to mock conflicts")
     def test_load_model_with_gegraph(self, monkeypatch):
         """Test load_model with gegraph."""
         # Create runner
@@ -656,7 +657,7 @@ class TestNPUModelRunner:
         # Verify omni_cache attribute is set
         assert runner.omni_cache is mock_omni_cache
 
-    @pytest.mark.skip(reason="mock conflict")
+    # @pytest.mark.skip(reason="mock conflict")
     def test_kv_cache_after_wake_up(self, monkeypatch):
         """Test kv_cache_after_wake_up method."""
         # Create runner
