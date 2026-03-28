@@ -225,6 +225,8 @@ class TestNPUModelRunner:
 
         Verifies that cache data is correctly moved when speculative tokens are accepted.
         """
+        self.vllm_cfg.speculative_config = None
+
         # Setup configs
         monkeypatch.setattr(
             "omni_npu.worker.npu_model_runner.get_forward_context",
