@@ -385,6 +385,7 @@ def _make_dsa_config(
     factor=2.0,
     mscale_all_dim=False,
     apply_yarn_scaling=True,
+    indexer_rope_interleave=False,
 ):
     return SimpleNamespace(
         index_topk=index_topk,
@@ -398,6 +399,8 @@ def _make_dsa_config(
             "mscale_all_dim": mscale_all_dim,
             "apply_yarn_scaling": apply_yarn_scaling,
         },
+        rope_interleave=True,
+        indexer_rope_interleave=indexer_rope_interleave,
     )
 
 
@@ -507,6 +510,7 @@ def _patch_and_gen_configs(
     tp_rank: int = 0,
     pg: int = 128,
     rope_type: str = "default",
+    indexer_rope_interleave: bool = False,
     factor: float = 2.0,
     mscale_all_dim: bool = False,
     apply_yarn_scaling: bool = True,
@@ -534,6 +538,7 @@ def _patch_and_gen_configs(
         factor=factor,
         mscale_all_dim=mscale_all_dim,
         apply_yarn_scaling=apply_yarn_scaling,
+        indexer_rope_interleave=indexer_rope_interleave,
     )
     vllm_cfg = _make_vllm_config(
         speculative_config=None,
@@ -583,6 +588,8 @@ class TestIndexer:
             prefill=True,
             ena_seq_parallel=False,
             use_omni_cache=False,
+            indexer_rope_interleave=False,
+            rope_type="default",
         ) as (cfg, vllm_cfg, env):
             from omni_npu.v1.layers.attention.npu_dsa import Indexer, get_forward_context
 
@@ -612,6 +619,41 @@ class TestIndexer:
             assert tok_idx.shape == (T, 1, K)
             assert ki.shape == (T, 1, KI)
 
+    def test_case_2(self):
+        with _patch_and_gen_configs(
+            prefill=True,
+            ena_seq_parallel=False,
+            use_omni_cache=False,
+            indexer_rope_interleave=True,
+            rope_type="deepseek_yarn",
+        ) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_dsa import Indexer, get_forward_context
+
+            idx = Indexer(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                q_lora_rank=env.q_lora_rank,
+                quant_config=None,
+                cache_config=None,
+            )
+            D, R = env.hidden_size, env.qk_rope_head_dim
+            QR, KI = env.q_lora_rank, cfg.index_head_dim
+
+            attn_metadata = get_forward_context().attn_metadata
+            meta = attn_metadata.prefill or attn_metadata.decode
+            T = meta.query_cumlens.flatten()[-1].item()
+            K = cfg.index_topk
+            tok_idx, ki = idx.forward(
+                x=torch.zeros(T, D, **env.cfg_bf16),
+                qr=torch.zeros(T, QR, **env.cfg_bf16),
+                cos=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
+                sin=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
+                attn_metadata=attn_metadata,
+                ki_cache=torch.zeros(16, env.pg, 1, KI, **env.cfg_bf16),
+            )
+            assert tok_idx.shape == (T, 1, K)
+            assert ki.shape == (T, 1, KI)
 
 # =========================
 # NPUDeepseekSparseAttention 用例
@@ -625,6 +667,8 @@ class TestNPUDeepseekSparseAttention:
         ena_context_parallel: bool = False,
         use_omni_cache: bool = False,
         enable_mlaprolog: bool = False,
+        qk_nope_head_dim: int = 64,
+        rope_type: str = "deepseek_yarn",
     ):
         def init_flash_comm(linear):
             def reduce_scatter(x):
@@ -647,6 +691,8 @@ class TestNPUDeepseekSparseAttention:
             ena_context_parallel=ena_context_parallel,
             use_omni_cache=use_omni_cache,
             enable_mlaprolog=enable_mlaprolog,
+            qk_nope_head_dim=qk_nope_head_dim,
+            rope_type=rope_type,
             init_flash_comm=init_flash_comm,
         ) as (cfg, vllm_cfg, env):
             from omni_npu.v1.layers.attention.npu_dsa import (
@@ -695,6 +741,7 @@ class TestNPUDeepseekSparseAttention:
     def test_prefill_sp(self):
         self._test_with_cfg(
             prefill=True,
+            qk_nope_head_dim=128,
             ena_seq_parallel=True,
         )
 
@@ -713,4 +760,5 @@ class TestNPUDeepseekSparseAttention:
         self._test_with_cfg(
             prefill=False,
             enable_mlaprolog=True,
+            rope_type="default"
         )

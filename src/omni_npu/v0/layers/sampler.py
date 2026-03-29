@@ -801,7 +801,7 @@ class AscendTopKTopPSamplerV1(TopKTopPSampler):
         else:
             k = torch.ones((logits.shape[0],), dtype=torch.int32, device=logits.device) * logits.shape[1]
         q = generate_random_sequence(logits, generators, self.dsa_stream).type(torch.float32)
-        res = torch_npu.npu_top_k_top_p_sample(logits, k, p, q)
+        res = torch_npu.npu_top_k_top_p_sample(logits, k, p, q=q)
         return res[0]
 
 def _apply_penalties_v1(logits: torch.Tensor, prompt_mask: torch.Tensor,

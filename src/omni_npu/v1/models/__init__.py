@@ -44,7 +44,9 @@ def register_models():
     ModelRegistry.register_model(
         "KimiK25ForConditionalGeneration",
         "omni_npu.vllm_patches.patches.models.kimi.kimi_k25:KimiK25ForConditionalGeneration")
-
+    ModelRegistry.register_model(
+        "GlmMoeDsaForCausalLM",
+        "omni_npu.v1.models.deepseek.deepseek_v3:DeepseekV3ForCausalLM")
     import os
 
     if (

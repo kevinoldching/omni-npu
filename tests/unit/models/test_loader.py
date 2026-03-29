@@ -181,6 +181,28 @@ class TestConfigLoaderUnit(unittest.TestCase):
         self.assertEqual(model_name, "deepseek_v3")
         self.assertEqual(quant_type, "w8a8c16")
 
+    def test_parse_hf_config_deepseek_v32(self):
+        """Test parse_hf_config for deepseek_v32 model"""
+        from omni_npu.v1.models.config_loader.loader import parse_hf_config
+        # Mock hf_config
+        hf_config_mock = MagicMock()
+        hf_config_mock.model_type = "deepseek_v32"
+        hf_config_mock.quantization_config = {
+            'format': 'int-quantized',
+            'config_groups': {
+                'group_0': {
+                    'weights': {'num_bits': 8},
+                    'input_activations': {'num_bits': 8}
+                }
+            },
+            'kv_cache_scheme': 'default'
+        }
+        
+        model_name, quant_type = parse_hf_config(hf_config_mock)
+        
+        self.assertEqual(model_name, "deepseek_v32")
+        self.assertEqual(quant_type, "w8a8c16")
+
     def test_parse_hf_config_bf16(self):
         """Test parse_hf_config for BF16 model without quantization"""
         from omni_npu.v1.models.config_loader.loader import parse_hf_config

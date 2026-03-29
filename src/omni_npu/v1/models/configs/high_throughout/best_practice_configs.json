@@ -34,6 +34,25 @@
         }
     },
     {
+        "model": "glm_moe_dsa",
+        "hardware": "A3",
+        "precision": "w8a8c16",
+        "configs":{
+            "1P1D": {
+                "prefill_config_file": "glm/glm_5_w8a8c16_a3_1p1d_p.json",
+                "decode_config_file": "glm/glm_5_w8a8c16_a3_1p1d_d.json"
+            },
+            "2P1D": {
+                "prefill_config_file": "glm/glm_5_w8a8c16_a3_1p1d_p.json",
+                "decode_config_file": "glm/glm_5_w8a8c16_a3_1p1d_d.json"
+            },
+            "4P1D": {
+                "prefill_config_file": "glm/glm_5_w8a8c16_a3_1p1d_p.json",
+                "decode_config_file": "glm/glm_5_w8a8c16_a3_1p1d_d.json"
+            }
+        }
+    },
+    {
         "model": "qwen3_vl_moe",
         "hardware": "A2",
         "precision": "w8a8c16",

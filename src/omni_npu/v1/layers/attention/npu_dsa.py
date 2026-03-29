@@ -92,10 +92,12 @@ class Indexer(torch.nn.Module):
         assert x.dim() == 3 # TND
         R, D, N = self.rope_dim, self.head_dim, x.size(1)
         pe, nope = torch.split(x, [R, D - R], dim=-1)
-        pe = torch_npu.npu_rotary_mul(
-            pe.view(-1, N, 1, R), # BNSD
-            cos, sin,             # BNSD
-        ).view(-1, N, R)          # TND
+        pe = pe.view(-1, N, 1, R) # BNSD
+        if getattr(self.config, "indexer_rope_interleave", False):
+            pe = torch_npu.npu_interleave_rope(pe, cos, sin)
+        else:
+            pe = torch_npu.npu_rotary_mul(pe, cos, sin)
+        pe = pe.view(-1, N, R) # TND
         return torch.cat([pe, nope], dim=-1) # TND
 
     def _li_prolog_ext(
@@ -285,12 +287,16 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 if config.rope_parameters.get("apply_yarn_scaling", True)
                 else "deepseek_llama_scaling"
             )
+            is_neox_style = False # Deepseek V3.2
+        else:
+            is_neox_style = True # GLM 5 (for generating neox style sin and cos caches. gptj style will be applied by the npu_interleave_rope operator)
 
+        assert(config.rope_interleave == True) # neox style for MLA not implemented yet
         self.rotary_emb = get_rope(
             qk_rope_head_dim,
             max_position=max_position_embeddings,
             rope_parameters=config.rope_parameters,
-            is_neox_style=False,
+            is_neox_style=is_neox_style,
         )
 
         if (
@@ -381,11 +387,14 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         tok = q_lora.size(0)
         q = self.q_b_proj(q_lora)[0].view(tok, -1, Q + R) # TND
         q_nope, q_pe = torch.split(q, [Q, R], dim=-1)     # TND
-        q_nope = torch_npu.npu_transpose_batchmatmul(
-            q_nope.transpose(0, 1),       # TND -> NTD
-            weight=self.attn.impl.W_UK_T, # [Q, L]
-            perm_y=(1, 0, 2),             # NTD -> TND
-        )
+        if self.attn.impl.W_UK_T.shape[-1] % 128 != 0 or self.attn.impl.W_UK_T.shape[-2] % 128 != 0:
+            q_nope = (q_nope.transpose(0, 1) @ self.attn.impl.W_UK_T).transpose(1, 0)
+        else:
+            q_nope = torch_npu.npu_transpose_batchmatmul(
+                q_nope.transpose(0, 1),       # TND -> NTD
+                weight=self.attn.impl.W_UK_T, # [Q, L]
+                perm_y=(1, 0, 2),             # NTD -> TND
+            )
         q_pe = torch_npu.npu_interleave_rope(
             q_pe.view(tok, -1, 1, R), # BNSD
             cos, sin,                 # BNSD

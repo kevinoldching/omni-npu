@@ -21,6 +21,17 @@
         "n_shared_experts": 1,
         "moe_intermediate_size": 2048
     },
+    "glm_moe_dsa":{
+        "model_type": "deepseek_v32",
+        "hidden_size": 6144,
+        "num_attention_heads": 64,
+        "max_position_embeddings": 202752,
+        "vocab_size": 154880,
+        "intermediate_size": 12288,
+        "n_routed_experts": 256,
+        "n_shared_experts": 1,
+        "moe_intermediate_size": 2048
+    },
     "qwen3-235B":{
         "model_type": "qwen3_moe",
         "hidden_size": 4096,
