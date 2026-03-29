@@ -33,6 +33,8 @@ class NPUAggregateConv(AggregateConv):
             cache_slot_id = forward_context.cache_slot_id
             cache_idx_offset = 0
 
+        decode_token_num = self.spec_token_num + 1
+
         if (attn_metadata.num_prefills > 0 or not batch_descriptor.uniform or short_prefill) and not force_decode:
             batch_size = len(query_start_loc) - 1
             conv_output_list = []
@@ -49,28 +51,23 @@ class NPUAggregateConv(AggregateConv):
                 if not self.padding and cache_slot_id[i] == 0:
                     conv_output[:self.cache_length] = 0
                 conv_output_list.append(conv_output)
-                self.cache_states[i + 1 + cache_idx_offset, :self.cache_length, :] = conv_input[-self.cache_length:, :]
+
+                if e-s == decode_token_num:
+                    self.cache_states[i + 1 + cache_idx_offset, :self.cache_capacity, :] = conv_input[-self.cache_capacity:, :]
+                else:
+                    self.cache_states[i + 1 + cache_idx_offset, :self.cache_length, :] = conv_input[-self.cache_length:, :]
+
             if e < hidden_states.shape[0]:
                 conv_output_list.append(hidden_states[e:])
             conv_output =  torch.cat(conv_output_list, dim=0)
         else:
-            batch_size = len(attn_metadata.query_start_loc) - 1
-            num_decode_req = attn_metadata.num_decodes
-            decode_token_num = self.spec_token_num + 1
-            current_state = hidden_states.view(num_decode_req, decode_token_num, -1)
-            conv_input = torch.cat([self.cache_states[cache_slot_id[:num_decode_req], :self.cache_length], current_state], dim=1)
-            if batch_size<=8:
-                conv_input_transpose = conv_input.permute(1, 0, 2)
-                weight = self.merge_conv.weight.squeeze(1).transpose(0, 1)
-                conv_output = torch.ops.custom.npu_aggregate_hidden(
-                                conv_input_transpose, weight)
-                conv_output = conv_output[self.cache_length:].view(-1, self.hidden_size)
-            else:
-                conv_input_transpose = conv_input.permute(0, 2, 1)
-                conv_output = self.merge_conv(conv_input_transpose).permute(0, 2, 1).reshape(-1, self.hidden_size)
-            # idx 0 for new requests padding 0
-            if decode_token_num > 1:
-                self.cache_states[1: num_decode_req + 1, :self.cache_capacity, :] = conv_input[:, -self.cache_capacity:, :]
-            else:
-                self.cache_states[1: num_decode_req + 1, :self.cache_length, :] = conv_input[:, -self.cache_length:, :]
+            batch_size = hidden_states.shape[0] // (self.spec_token_num + 1)
+            current_state = hidden_states.view(batch_size, decode_token_num, -1)
+            conv_input = torch.cat([self.cache_states[cache_slot_id[:batch_size], :self.cache_length], current_state], dim=1)
+
+            conv_input_transpose = conv_input.permute(0, 2, 1)
+            conv_output = self.merge_conv(conv_input_transpose).permute(0, 2, 1).reshape(-1, self.hidden_size)
+
+            self.cache_states[1: batch_size + 1, :self.cache_capacity, :] = conv_input[:, -self.cache_capacity:, :]
+
         return conv_output

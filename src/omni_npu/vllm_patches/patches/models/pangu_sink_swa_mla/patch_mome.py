@@ -68,8 +68,8 @@ class MoMEPatch(VLLMPatch):
             self.cache_states = torch.zeros((self.max_num_seqs + 1, self.cache_capacity, hidden_size), device='npu')
 
         def cache_lmove(self, cache_slot_id: torch.Tensor, target_indices: torch.Tensor):
-            tmp = torch.gather(self.cache_states[cache_slot_id], 1, target_indices.unsqueeze(-1).expand(-1, -1, self.hidden_size))
-            cache_slot_id_t = cache_slot_id.unsqueeze(0).permute(1, 0)
+            tmp = torch.gather(self.cache_states[1:], 1, target_indices.unsqueeze(-1).expand(-1, -1, self.hidden_size))
+            cache_slot_id_t = torch.arange(cache_slot_id.shape[0],device=cache_slot_id.device,dtype=cache_slot_id.dtype).unsqueeze(1) + 1
             torch_npu.npu_scatter_nd_update_(self.cache_states, cache_slot_id_t, tmp)
 
         def forward(self, hidden_states: torch.Tensor, only_prefill=False, force_decode=False, short_prefill=False) -> torch.Tensor:
