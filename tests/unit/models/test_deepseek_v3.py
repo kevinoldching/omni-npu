@@ -298,9 +298,11 @@ class TestDeepseekV2ForCausalLMLoadWeights(unittest.TestCase):
         weights = [
             ("model.layers.1.rotary_emb.inv_freq", torch.ones(1)),
             ("model.layers.10.self_attn.q_proj.weight", torch.ones(1)),
+            ("rot.weight", torch.ones(1)),
         ]
         loaded = m.load_weights(weights)
-        self.assertEqual(len(loaded), 0)
+        self.assertEqual(len(loaded), 1)
+        self.assertIn("rot.weight", loaded)
 
     @patch.object(deepseek_v3_mod, "is_pp_missing_parameter", return_value=False)
     @patch.object(

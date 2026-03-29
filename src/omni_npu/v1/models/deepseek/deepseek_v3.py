@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Inference-only DeepseekV3 model."""
+# Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+"""Inference-only Deepseek V3 and GLM 5 models."""
 
 import typing
 from collections.abc import Callable, Iterable
@@ -664,6 +664,10 @@ class DeepseekV2ForCausalLM(
                             # We've checked that this is an expert weight
                             # However it's not mapped locally to this rank
                             # So we simply skip it
+                            continue
+
+                        # Skip unused quantization parameter for inference mode
+                        if name == "rot.weight":
                             continue
 
                         # Skip loading extra bias for GPTQ models.
