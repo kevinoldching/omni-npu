@@ -77,6 +77,8 @@ class NPUPlatform(Platform):
     def import_kernels(cls):
         from omni_npu.compilation.decorators import patch_compile_decorators
         patch_compile_decorators()
+        from omni_npu.connector.ec_connector import register_ec_connectors
+        register_ec_connectors()
         if "omni_cache" in os.environ.get("VLLM_PLUGINS", ""):
             from omni_cache.connector import register_connectors
             register_connectors()
