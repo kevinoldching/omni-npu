@@ -21,7 +21,7 @@ class PanguReasoningParser(DeepSeekR1ReasoningParser):
 
     def __init__(self, tokenizer: TokenizerLike, *args, **kwargs):
         super().__init__(tokenizer, *args, **kwargs)
-        self.delta_token_ids = None
+        self.delta_token_ids = []
         self.is_reasoning_end_count = 0
 
     @property
