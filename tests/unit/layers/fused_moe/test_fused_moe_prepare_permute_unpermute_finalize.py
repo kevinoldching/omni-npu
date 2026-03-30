@@ -411,7 +411,7 @@ def test_agrs_unpermute_finalize_quant_row_idx_type_1_uses_grouped_finalize(
     assert kwargs["output_bs"] == 2
     assert kwargs["group_list_type"] == 1
     assert kwargs["bias"] is layer.w2_bias
-    assert kwargs["shared_input"].shape == (2, 3)
+    assert kwargs["shared_input"] is None
 
 def test_strategy_selector_a2_tp_dp_branches(prepare_module):
     module, stubs = prepare_module
@@ -421,6 +421,9 @@ def test_strategy_selector_a2_tp_dp_branches(prepare_module):
     module.get_dp_group = lambda: SimpleNamespace(world_size=2)
     module.get_forward_context = lambda: SimpleNamespace(
         attn_metadata={0: SimpleNamespace(decode_threshold=4)}
+    )
+    module.model_extra_config = SimpleNamespace(
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False)
     )
 
     selector = module.CommunicationStrategySelector(layer)
@@ -440,11 +443,135 @@ def test_strategy_selector_a2_tp_only_always_agrs(prepare_module):
     module.get_forward_context = lambda: SimpleNamespace(
         attn_metadata={0: SimpleNamespace(decode_threshold=0)}
     )
+    module.model_extra_config = SimpleNamespace(
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False)
+    )
 
     selector = module.CommunicationStrategySelector(layer)
     strategy, _ = selector.select_communication_strategy(num_tokens=999)
 
     assert strategy == "agrs"
+
+
+def test_strategy_selector_a2_dp_only_always_agrs(prepare_module):
+    """A2 device, dp=1, tp=4, dispatch_combine=False → always agrs."""
+    module, stubs = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    stubs.torch_npu.npu.get_device_name = lambda _: "Ascend910B"
+    module.get_tensor_model_parallel_world_size = lambda: 4
+    module.get_dp_group = lambda: SimpleNamespace(world_size=1)
+    module.get_forward_context = lambda: SimpleNamespace(
+        attn_metadata={0: SimpleNamespace(decode_threshold=0)}
+    )
+    module.model_extra_config = SimpleNamespace(
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False)
+    )
+
+    selector = module.CommunicationStrategySelector(layer)
+    strategy, _ = selector.select_communication_strategy(num_tokens=999)
+
+    assert strategy == "agrs"
+
+
+def test_strategy_selector_a2_dispatch_combine_enabled_small_tokens(prepare_module):
+    """A2 device, dispatch_combine=True, small local tokens → dispatch_combine."""
+    module, stubs = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    stubs.torch_npu.npu.get_device_name = lambda _: "Ascend910B"
+    module.get_tensor_model_parallel_world_size = lambda: 4
+    module.get_dp_group = lambda: SimpleNamespace(world_size=1)
+    module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+    module.model_extra_config = SimpleNamespace(
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=True),
+        parall_config=SimpleNamespace(ena_seq_parallel=False)
+    )
+
+    selector = module.CommunicationStrategySelector(layer)
+    # local_num_tokens = cdiv(16, 4) = 4, threshold default 64 → dispatch_combine
+    strategy, _ = selector.select_communication_strategy(num_tokens=16)
+
+    assert strategy == "dispatch_combine"
+
+
+def test_strategy_selector_a2_dispatch_combine_enabled_large_tokens(prepare_module):
+    """A2 device, dispatch_combine=True, large local tokens → all2all."""
+    module, stubs = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    stubs.torch_npu.npu.get_device_name = lambda _: "Ascend910B"
+    module.get_tensor_model_parallel_world_size = lambda: 2
+    module.get_dp_group = lambda: SimpleNamespace(world_size=1)
+    module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+    module.model_extra_config = SimpleNamespace(
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=True),
+        parall_config=SimpleNamespace(ena_seq_parallel=False)
+    )
+
+    selector = module.CommunicationStrategySelector(layer)
+    # local_num_tokens = cdiv(200, 2) = 100, threshold 64 → all2all
+    strategy, _ = selector.select_communication_strategy(num_tokens=200)
+
+    assert strategy == "all2all"
+
+
+def test_strategy_selector_non_a2_dp1_tp_gt1_small_tokens(prepare_module):
+    """Non-A2, dp=1, tp=4, small local tokens → dispatch_combine."""
+    module, _ = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    module.get_tensor_model_parallel_world_size = lambda: 4
+    module.get_dp_group = lambda: SimpleNamespace(world_size=1)
+    module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+
+    selector = module.CommunicationStrategySelector(layer)
+    # local_num_tokens = cdiv(32, 4) = 8, threshold 64 → dispatch_combine
+    strategy, _ = selector.select_communication_strategy(num_tokens=32)
+
+    assert strategy == "dispatch_combine"
+
+
+def test_strategy_selector_non_a2_dp1_tp_gt1_large_tokens(prepare_module):
+    """Non-A2, dp=1, tp=2, large local tokens → all2all."""
+    module, _ = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    module.get_tensor_model_parallel_world_size = lambda: 2
+    module.get_dp_group = lambda: SimpleNamespace(world_size=1)
+    module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+
+    selector = module.CommunicationStrategySelector(layer)
+    # local_num_tokens = cdiv(200, 2) = 100, threshold 64 → all2all
+    strategy, _ = selector.select_communication_strategy(num_tokens=200)
+
+    assert strategy == "all2all"
+
+
+def test_strategy_selector_non_a2_dp_gt1_tp1_small_tokens(prepare_module):
+    """Non-A2, dp>1, tp=1 → dispatch_combine for small tokens."""
+    module, _ = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    module.get_tensor_model_parallel_world_size = lambda: 1
+    module.get_dp_group = lambda: SimpleNamespace(world_size=4)
+    module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+
+    selector = module.CommunicationStrategySelector(layer)
+    # tp=1, dp>1 → TP/DP only path
+    # local_num_tokens = cdiv(8, 1) = 8, threshold 64 → dispatch_combine
+    strategy, _ = selector.select_communication_strategy(num_tokens=8)
+
+    assert strategy == "dispatch_combine"
+
+
+def test_strategy_selector_non_a2_dp_gt1_tp1_large_tokens(prepare_module):
+    """Non-A2, dp>1, tp=1, large tokens → all2all."""
+    module, _ = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    module.get_tensor_model_parallel_world_size = lambda: 1
+    module.get_dp_group = lambda: SimpleNamespace(world_size=4)
+    module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+
+    selector = module.CommunicationStrategySelector(layer)
+    # local_num_tokens = cdiv(200, 1) = 200, threshold 64 → all2all
+    strategy, _ = selector.select_communication_strategy(num_tokens=200)
+
+    assert strategy == "all2all"
 
 
 def test_strategy_selector_returns_dispatch_for_small_token_on_non_a2(prepare_module):

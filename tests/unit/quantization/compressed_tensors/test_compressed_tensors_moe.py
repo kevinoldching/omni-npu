@@ -710,7 +710,7 @@ def test_w4a8_apply_experts_calls_grouped_matmul_and_swiglu(compressed_moe_modul
 
 @pytest.mark.unit
 def test_w4a8_apply_experts_finalize_routing_returns_intermediate(compressed_moe_module, monkeypatch):
-    """W4A8 apply_experts ignores use_grouped_matmul_finalize_routing; still returns final down output."""
+    """W4A8 apply_experts returns intermediate (gate_up, pertoken_scale) when use_grouped_matmul_finalize_routing=True."""
     _npu_to_cpu(monkeypatch)
     module = compressed_moe_module
     torch_npu = sys.modules["torch_npu"]
@@ -718,9 +718,8 @@ def test_w4a8_apply_experts_finalize_routing_returns_intermediate(compressed_moe
     gate_up_out = torch.randn(3, 8)
     swiglu_out = torch.randn(3, 4)
     swiglu_scale = torch.ones(3)
-    down_out = torch.randn(3, 4)
 
-    torch_npu.npu_grouped_matmul = MagicMock(side_effect=[[gate_up_out], [down_out]])
+    torch_npu.npu_grouped_matmul = MagicMock(side_effect=[[gate_up_out]])
     torch_npu.npu_dequant_swiglu_quant = MagicMock(return_value=(swiglu_out, swiglu_scale))
 
     W4A8 = module.NPUCompressedTensorsW4A8Int4MoEMethod
@@ -744,7 +743,10 @@ def test_w4a8_apply_experts_finalize_routing_returns_intermediate(compressed_moe
 
     result = method.apply_experts(layer, prepare_result, use_grouped_matmul_finalize_routing=True)
 
-    assert not isinstance(result, tuple)
-    assert result is down_out
-    assert torch_npu.npu_grouped_matmul.call_count == 2
+    assert isinstance(result, tuple)
+    assert len(result) == 2
+    intermediate, pertoken_scale = result
+    assert intermediate is swiglu_out
+    assert torch.equal(pertoken_scale, swiglu_scale)
+    assert torch_npu.npu_grouped_matmul.call_count == 1
     assert torch_npu.npu_dequant_swiglu_quant.call_count == 1

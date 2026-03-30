@@ -164,14 +164,22 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
         if layer.shared_experts is not None or enable_prefetch:
             cur_stream.wait_stream(self.sub_stream)
 
+        use_custom_model_add = "omni_custom_models" in os.environ.get("VLLM_PLUGINS", "")
+        share_expert_tp = (
+            layer.shared_experts.gate_up_proj.tp_size
+            if layer.shared_experts is not None else 1
+        )
         if layer.shared_experts is not None:
-            if layer.shared_experts.gate_up_proj.tp_size > 1:
+            if share_expert_tp > 1:
                 shared_output = tensor_model_parallel_all_reduce(shared_output)
-            if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
+            elif use_custom_model_add:
                 routed_output = routed_output + shared_output
 
         if is_need_slice:
             routed_output = tensor_model_parallel_all_gather(routed_output, dim=0)[:orig_num_tokens]
+
+        if layer.shared_experts is not None and share_expert_tp > 1 and use_custom_model_add:
+            routed_output = routed_output + shared_output
         if shared_output is not None:
             return shared_output, routed_output
         return routed_output

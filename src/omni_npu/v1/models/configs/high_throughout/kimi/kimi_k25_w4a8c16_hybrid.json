@@ -1,31 +1,26 @@
 {
     "model_parallel_config": {
+        "ena_seq_parallel": true,
         "layer_parallel_config": {
             "self_attn.o_proj": {
-                "tp_size_or_ranks": 8,
-                "x_transform": {
-                    "type": "None"
-                },
                 "y_transform": {
-                    "type": "AllReduce",
-                    "tp_size_or_ranks": 8
+                    "type": "ReduceScatter",
+                    "dim": 0
                 }
             },
             "mlp.gate_up_proj": {
-                "tp_size_or_ranks": 8
+                "x_transform": {
+                    "type": "AllGather",
+                    "dim": 0
+                }
             },
             "mlp.down_proj": {
-                "tp_size_or_ranks": 8,
-                "x_transform": {
-                    "type": "None"
-                },
                 "y_transform": {
-                    "type": "AllReduce",
-                    "tp_size_or_ranks": 8
+                    "type": "ReduceScatter",
+                    "dim": 0
                 }
             }
-        },
-        "input_split": true
+        }
     },
     "operator_optimization_config": {
         "enable_kv_rmsnorm_rope_cache": true,
@@ -36,6 +31,7 @@
         "control_accept_rate": -1,
         "enable_prefill_micro_batch": false,
         "experts_pruning": false,
-        "disable_npu_top_k_top_p_sample": true
+        "disable_npu_top_k_top_p_sample": true,
+        "decode_moe_dispatch_combine": true
     }
 }

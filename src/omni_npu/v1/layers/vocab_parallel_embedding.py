@@ -159,8 +159,13 @@ class NPUVocabParallelEmbedding(VocabParallelEmbedding):
             weight_loader=self.weight_loader,
         )
 
-    def forward(self, input_):
+    def forward(self, input_, reduce=None):
+        # reduce=None: auto (RS when SP enabled, AR otherwise)
+        # reduce=0: force AllReduce (for callers outside model forward, e.g. model runner)
+        # reduce=1: force ReduceScatter
         ena_seq_parallel = model_extra_config.parall_config.ena_seq_parallel
+        if reduce is not None:
+            ena_seq_parallel = (reduce == 1)
 
         if ena_seq_parallel: # global sequence parallel
             # pad because RS only support same size across ranks

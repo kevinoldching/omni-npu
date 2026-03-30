@@ -796,6 +796,7 @@ class TestOpenPanguDecoderLayer(unittest.TestCase):
     def test_forward_dispatches(self):
         d = openpangu_mod.OpenPanguDecoderLayer.__new__(openpangu_mod.OpenPanguDecoderLayer)
         d.use_mhc = False
+        d.is_mtp_layer = False
         d.forward_normal = MagicMock(return_value=(torch.ones(2, 8), None))
         d.forward_mhc = MagicMock(return_value=(torch.ones(2, 8), None))
         d.use_mhc = False

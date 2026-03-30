@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Inference-only Deepseek V3 and GLM 5 models."""
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+"""Inference-only DeepseekV3 model."""
 
 import typing
 from collections.abc import Callable, Iterable
@@ -18,6 +18,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
@@ -30,6 +31,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -45,6 +47,7 @@ from vllm.model_executor.models.utils import (
 
 from omni_npu.v1.layers.fused_mlp.layer import FusedMLP
 from omni_npu.layers.fused_moe.layer import NPUSharedFusedMoE
+from omni_npu.layers.utils import SPManager
 from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
 from omni_npu.v1.layers.attention.npu_dsa import NPUDeepseekSparseAttention
 from omni_npu.v1.layers.vocab_parallel_embedding import (
@@ -131,7 +134,7 @@ class DeepseekV2MoE(nn.Module):
                 intermediate_size=intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
-                disable_tp=True,
+                disable_tp=not model_extra_config.parall_config.enable_share_expert_tp,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
@@ -333,8 +336,10 @@ class DeepseekV2Model(nn.Module):
             ["hidden_states", "residual"], config.hidden_size
         )
 
-    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+    def embed_input_ids(self, input_ids: torch.Tensor, reduce=0) -> torch.Tensor:
+        # reduce=0 (default): AllReduce, safe for external callers (model runner _preprocess)
+        # reduce=None: auto (RS when SP enabled), used by model forward
+        return self.embed_tokens(input_ids, reduce=reduce)
 
     def forward(
         self,
@@ -346,8 +351,14 @@ class DeepseekV2Model(nn.Module):
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+                # inputs_embeds bypasses NPUVocabParallelEmbedding which does RS internally.
+                # In SP mode, we need to split tokens across ranks manually.
+                if model_extra_config.parall_config.ena_seq_parallel:
+                    sp = SPManager(tok=hidden_states.size(0), sp_group=get_tp_group())
+                    hidden_states = sp.slice_tokens(hidden_states)
             else:
-                hidden_states = self.embed_input_ids(input_ids)
+                # reduce=None: auto (RS when SP enabled, AR otherwise)
+                hidden_states = self.embed_input_ids(input_ids, reduce=None)
             residual = None
         else:
             assert intermediate_tensors is not None
@@ -466,8 +477,8 @@ class DeepseekV2ForCausalLM(
 
         self.extract_moe_parameters(example_moe)
 
-    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.model.embed_input_ids(input_ids)
+    def embed_input_ids(self, input_ids: torch.Tensor, reduce=0) -> torch.Tensor:
+        return self.model.embed_input_ids(input_ids, reduce=reduce)
 
     def forward(
         self,
@@ -666,10 +677,6 @@ class DeepseekV2ForCausalLM(
                             # So we simply skip it
                             continue
 
-                        # Skip unused quantization parameter for inference mode
-                        if name == "rot.weight":
-                            continue
-
                         # Skip loading extra bias for GPTQ models.
                         if name.endswith(".bias") and name not in params_dict:
                             continue
@@ -680,6 +687,11 @@ class DeepseekV2ForCausalLM(
                             continue
 
                         if is_pp_missing_parameter(name, self):
+                            continue
+
+                        # Skip unused quantization parameter for inference mode
+                        if name == "rot.weight":
+                            loaded_params.add(name)
                             continue
 
                         param = params_dict[name]
