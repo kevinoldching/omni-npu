@@ -88,7 +88,7 @@ class SPManager:
         return y
 
     def slice_tokens(self, x: torch.Tensor) -> torch.Tensor:
-        assert x.size(0) == self.tok
+        assert x.size(0) >= self.tok
         a, b = self.slice_domain
         if b == a + self.sp_len:
             return x[a:b]
@@ -224,12 +224,15 @@ class SPManager:
         frag_lens = cdiv(seq_lens, frag_num) # [B]
         seq_blks = cdiv(seq_lens, self.pg)   # [B]
 
+        kv_lens_1 = frag_lens * (self.sp_rank + 1)                # [B]
+        kv_lens_2 = frag_lens * (frag_num - self.sp_rank)         # [B]
+        frag_cumlens = frag_lens.cumsum(dim=0, dtype=torch.int32) # [B]
+        self.cp_attn_metadata_half = (frag_cumlens, frag_cumlens, kv_lens_1, kv_lens_2)
+
         q_lens = frag_lens.repeat_interleave(2, dim=0)      # [2B]
         q_cumlens = q_lens.cumsum(dim=0, dtype=torch.int32) # [2B]
-        kv_lens = torch.stack([
-            frag_lens * (self.sp_rank + 1),        # [B]
-            frag_lens * (frag_num - self.sp_rank), # [B]
-        ]).transpose(0, 1).flatten()               # [2B]
+        kv_lens = torch.stack([kv_lens_1, kv_lens_2])       # [2, B]
+        kv_lens = kv_lens.transpose(0, 1).flatten()         # [2B]
 
         blk_base = seq_blks.cumsum(dim=0, dtype=torch.int32) - seq_blks
         table0 = torch.arange(self.table_size, dtype=torch.int32, device=cumlens.device)
@@ -241,8 +244,15 @@ class SPManager:
         self.blk_align_metadata = (seq_lens, align_lens)
 
     def cp_attn_meta(self) -> tuple:
+        # FA once:
+        #
         assert self.init_zigzag
         return self.cp_attn_metadata # q_cumlens, kv_lens, blk_table
+
+    def cp_attn_meta_2(self) -> tuple:
+        assert self.init_zigzag
+        # return q_cumlens_1, q_cumlens_2, kv_lens_1, kv_lens_2
+        return self.cp_attn_metadata_half
 
     def page_align(self, x: torch.Tensor) -> torch.Tensor:
         assert self.init_zigzag
@@ -293,3 +303,82 @@ def lazy_init_cos_sin(
         sp_manager.cp_sin = sp_manager.cp_slice(sin)
     sp_manager.sp_cos = sp_manager.slice_tokens(cos)
     sp_manager.sp_sin = sp_manager.slice_tokens(sin)
+
+
+def paged_scatter(
+    slot_mapping: torch.Tensor,  # [T]
+    cumlens: np.ndarray,         # [B + 1]
+    computed: np.ndarray = None, # [B]
+    pg: int = 128,
+):
+    if type(cumlens) is torch.Tensor:
+        cumlens = np.array(cumlens.tolist(), dtype=np.int32)
+    assert cumlens.ndim == 1 and cumlens.size > 1
+    assert slot_mapping.dim() == 1
+    assert slot_mapping.size(0) == cumlens[-1]
+
+    seq_lens = np.diff(cumlens, axis=0)
+
+    if computed is not None:
+        assert computed.ndim == 1
+        assert seq_lens.size() == computed.size()
+        pre_lens = computed % pg
+    else:
+        pre_lens = seq_lens * 0
+
+    pre_odds = (pg - pre_lens) % pg
+    pre_odds = np.clip(pre_odds, a_min=0, a_max=seq_lens)
+    full_base = cumlens[:-1] + pre_odds
+    full_lens = (seq_lens - pre_odds) // pg * pg
+    full_ends = full_base + full_lens
+    odd_base = np.concatenate(([0], full_ends))
+    odd_lens = np.concatenate((full_base, [cumlens[-1]])) - odd_base
+
+    def extraction(base: np.ndarray, lens: np.ndarray):
+        return [(int(src), int(src + num)) for src, num
+            in zip(base, lens) if num > 0]
+
+    def extract(x: torch.Tensor, frags: list):
+        if len(frags) == 0:
+            return x.new_empty(0)
+        return torch.cat([x[a:b] for a, b in frags])
+
+    ori_len = int(cumlens[-1])
+    odd_frags = extraction(odd_base, odd_lens)
+    full_frags = extraction(full_base, full_lens)
+
+    odds_slots = extract(slot_mapping, odd_frags)
+    full_slots = extract(slot_mapping, full_frags)
+    page_idx = full_slots[::pg].contiguous() // pg
+
+    def full_pages(x: torch.Tensor): # [T, ...]
+        assert x.dim() >= 2 and x.size(0) == ori_len
+        x = extract(x, full_frags).view(-1, pg, *x.shape[1:])
+        return x, page_idx # [*, pg, ...], [*]
+
+    def odd_tokens(x: torch.Tensor): # [T, ...]
+        assert x.dim() >= 2 and x.size(0) == ori_len
+        return extract(x, odd_frags), odds_slots # [T, ...], [T]
+
+    return full_pages, odd_tokens
+
+
+def paged_cache(
+    slot_mapping: torch.Tensor,  # [T]
+    cumlens: np.ndarray,         # [B + 1]
+    computed: np.ndarray = None, # [B]
+    pg: int = 128,
+):
+    full_pages, odd_tokens = paged_scatter(
+        slot_mapping, cumlens, computed, pg)
+
+    def cache_fn(x: torch.Tensor, cache: torch.Tensor):
+        assert x.dim() == 2 and cache.dim() >= 3
+        assert cache.size(-1) == x.size(-1)
+        D = x.size(-1)
+        odd_x, odd_slots = odd_tokens(x) # [T, D],     [D]
+        full_x, page_idx = full_pages(x) # [*, pg, D], [D]
+        cache.view(-1, D)[odd_slots] = odd_x
+        cache.view(-1, pg * D)[page_idx] = full_x.view(-1, pg * D)
+
+    return cache_fn

@@ -662,7 +662,10 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             cp_x, q_lora, sp_x, cp_cos_sin, sp_cos_sin)
         ki = sp_manager.ag_tokens(ki)
         if attn_metadata:
-            self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
+            if hasattr(attn_metadata.prefill, "cache_fn"):
+                attn_metadata.prefill.cache_fn(ki.view(-1, ki.size(-1)), kv_cache[2])
+            else:
+                self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
         ki = sp_manager.page_align(ki) # [*, pg, 1, D]
 
         q_cumlens, kv_lens, blk_table = sp_manager.cp_attn_meta()

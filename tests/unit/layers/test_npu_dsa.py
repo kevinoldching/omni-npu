@@ -465,6 +465,7 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True):
 
         from omni_npu.v1.layers.attention.npu_dsa import (
             get_tp_group, model_extra_config, SPManager)
+        from omni_npu.attention.backends.utils import paged_cache
         if model_extra_config.parall_config.ena_seq_parallel:
             metadata = ctx.attn_metadata.prefill
             metadata.sp_manager = SPManager(
@@ -472,6 +473,10 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True):
                 metadata.block_table,
                 metadata.query_cumlens,
                 init_zigzag=model_extra_config.parall_config.ena_context_parallel,
+            )
+            metadata.cache_fn = paged_cache(
+                ctx.attn_metadata.slot_mapping,
+                metadata.query_cumlens, # [B + 1]
             )
     else:
         ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)

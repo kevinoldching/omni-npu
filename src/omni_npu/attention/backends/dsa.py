@@ -34,7 +34,11 @@ from vllm.v1.attention.backends.mla.common import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from omni_npu.attention.backends.utils import register_attention_backend, SPManager
+from omni_npu.attention.backends.utils import (
+    register_attention_backend,
+    SPManager,
+    paged_cache,
+)
 from omni_npu.v1.models.config_loader.loader import model_extra_config
 
 ENABLE_OMNI_CACHE = int(os.getenv("ENABLE_OMNI_CACHE", "0")) == 1
@@ -174,6 +178,10 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                     prefill.block_table,
                     prefill.query_start_loc, # [B + 1]
                     init_zigzag=model_extra_config.parall_config.ena_context_parallel,
+                )
+                prefill.cache_fn = paged_cache(
+                    metadata.slot_mapping,
+                    prefill.query_start_loc, # [B + 1]
                 )
 
         if ENABLE_OMNI_CACHE:
