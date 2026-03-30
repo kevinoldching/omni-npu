@@ -79,9 +79,12 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
 
         orig_num_tokens = hidden_states.shape[0]
         strategy, strategy_impl = self.select_communication_strategy(orig_num_tokens)
-
-        is_need_slice = (not model_extra_config.parall_config.ena_seq_parallel and
-            self.tp_size > 1 and strategy in ["all2all", "dispatch_combine"])
+        is_sequence_parallel = getattr(layer, "is_sequence_parallel", False)
+        is_need_slice = (
+            not model_extra_config.parall_config.ena_seq_parallel
+            and self.tp_size > 1 and not is_sequence_parallel
+            and strategy in ["all2all", "dispatch_combine"]
+        )
         x_slice = hidden_states
         if is_need_slice:
             padded_num_tokens = -(orig_num_tokens // -self.tp_size) * self.tp_size

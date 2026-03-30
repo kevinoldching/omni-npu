@@ -153,6 +153,12 @@ class NPUModelRunner(GPUModelRunner):
         hf_config = vllm_config.model_config.hf_config
         if getattr(hf_config, "use_mhc", False) and hasattr(hf_config, "vision_config"):
             self.inputs_embeds.gpu=self.inputs_embeds.gpu.repeat(1,hf_config.mhc_num_stream)
+        
+        self.batch_execution_and_padding_state: tuple[
+            CUDAGraphMode,
+            BatchDescriptor,
+            torch.Tensor | None,
+        ] | None = None
 
     def _bookkeeping_sync(
         self,
@@ -458,10 +464,11 @@ class NPUModelRunner(GPUModelRunner):
         # Adapt start: MTP extra property.
         # Add `batch_descriptor` and `cudagraph_mode` for latter use in mtp.
         if self.speculative_config and isinstance(self.drafter, EagleProposer):
-            self.drafter.batch_desc = batch_descriptor
-            self.drafter.target_model_cuda_graph_mode = cudagraph_mode
-        # Adapt end: MTP extra property.
-
+            self.batch_execution_and_padding_state = (
+                cudagraph_mode,
+                batch_descriptor,
+                num_tokens_across_dp,
+            )
         return (
             cudagraph_mode,
             batch_descriptor,
@@ -844,16 +851,14 @@ class NPUModelRunner(GPUModelRunner):
                 if self.compilation_config.cudagraph_specialize_lora and activate_lora:
                     use_cudagraphs = False
 
-                # Adapt start: to pass attn_metadata and batch_desc
+                # Adapt start: to pass attn_metadata
                 self.drafter.dummy_run(
                     attn_metadata,
-                    num_tokens_padded,
+                    num_tokens,
                     use_cudagraphs=use_cudagraphs,
                     is_graph_capturing=is_graph_capturing,
-                    batch_descriptor=batch_desc,
-                    cudagraph_runtime_mode=cudagraph_runtime_mode,
                 )
-                # Adapt end: to pass attn_metadata and batch_desc
+                # Adapt end: to pass attn_metadata
 
         # We register layerwise NVTX hooks here after the first dynamo tracing is
         # done to avoid nvtx operations in hook functions being traced by

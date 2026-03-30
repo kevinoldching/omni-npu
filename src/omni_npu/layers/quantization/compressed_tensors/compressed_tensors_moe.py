@@ -15,7 +15,6 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
     get_tensor_model_parallel_world_size,
     get_tensor_model_parallel_rank,
-    get_dp_group
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import CompressedTensorsW8A8Int8MoEMethod
 from vllm.model_executor.layers.fused_moe.layer import FusedMoeWeightScaleSupported
@@ -216,9 +215,12 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
 
         orig_num_tokens = hidden_states.shape[0]
         strategy, strategy_impl = self.select_communication_strategy(orig_num_tokens)
-
-        is_need_slice = (not model_extra_config.parall_config.ena_seq_parallel and
-            self.tp_size > 1 and strategy in ["all2all", "dispatch_combine"])
+        is_sequence_parallel = getattr(layer, "is_sequence_parallel", False)
+        is_need_slice = (
+            not model_extra_config.parall_config.ena_seq_parallel
+            and self.tp_size > 1 and not is_sequence_parallel
+            and strategy in ["all2all", "dispatch_combine"]
+        )
         x_slice = hidden_states
         if is_need_slice:
             padded_num_tokens = -(orig_num_tokens // -self.tp_size) * self.tp_size
