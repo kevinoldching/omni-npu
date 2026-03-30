@@ -96,6 +96,13 @@ class create_static_sink_attention_backendPatch(VLLMPatch):
                     device=self.device,
                     dtype=torch.int32,
                 )
+            def build_for_drafting(self,
+                common_attn_metadata: CommonAttentionMetadata,
+                draft_index: int,):
+                common_attn_metadata.max_seq_len = (
+                    common_attn_metadata.max_seq_len + self.sink_len
+                )
+                return super().build(0, common_attn_metadata, True)
             def build(
                 self,
                 common_prefix_len: int,

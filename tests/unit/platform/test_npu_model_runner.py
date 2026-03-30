@@ -221,11 +221,13 @@ class TestNPUModelRunner:
         assert runner.cache_range.device == self.npu_device
         assert runner.cache_range.shape == (runner.cache_capacity,)
 
-    def test_bookkeeping_sync_with_speculative_decoding(self, monkeypatch):
+    @pytest.mark.parametrize("supports_mm_inputs", [False, True])
+    def test_bookkeeping_sync_with_speculative_decoding(self, monkeypatch, supports_mm_inputs):
         """Test _bookkeeping_sync with speculative decoding metadata
 
         Verifies that cache data is correctly moved when speculative tokens are accepted.
         """
+
         # Setup configs
         monkeypatch.setattr(
             "omni_npu.worker.npu_model_runner.get_forward_context",
@@ -238,12 +240,12 @@ class TestNPUModelRunner:
 
         # Set the _PP variable directly in parallel_state module so get_pp_group() doesn't assert
         # This needs to be done before NPUModelRunner is instantiated
-        monkeypatch.setattr("vllm.distributed.parallel_state._PP",
+        monkeypatch.setattr("vllm.distributed.parallel_state._PP", 
                             mock_pp_group)
 
         # Mock get_pp_group function directly in the source module
         # This ensures that all imports (including those already done) get the mock
-        monkeypatch.setattr("vllm.distributed.parallel_state.get_pp_group",
+        monkeypatch.setattr("vllm.distributed.parallel_state.get_pp_group", 
                             lambda: mock_pp_group)
 
         # Also mock it in gpu_model_runner module since it imports get_pp_group
@@ -270,9 +272,15 @@ class TestNPUModelRunner:
         runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
 
         # mock model with layer_cache_lmove method
-        mock_model = MagicMock()
-        mock_model.model = MagicMock()
-        mock_model.model.layer_cache_lmove = MagicMock()
+        if supports_mm_inputs:
+            mock_model = MagicMock()
+            mock_model.language_model = MagicMock()
+            mock_model.language_model.model = MagicMock()
+            mock_model.language_model.model.layer_cache_lmove = MagicMock()
+        else:
+            mock_model = MagicMock()
+            mock_model.model = MagicMock()
+            mock_model.model.layer_cache_lmove = MagicMock()
         runner.model = mock_model
 
         mock_model_mtp = MagicMock()
@@ -307,6 +315,7 @@ class TestNPUModelRunner:
 
         # Store initial cache_slot_id and target_indices
         initial_target_indices = runner.target_indices.clone()
+        runner.supports_mm_inputs = supports_mm_inputs
 
         # Call _bookkeeping_sync
         result = runner._bookkeeping_sync(
@@ -319,8 +328,12 @@ class TestNPUModelRunner:
         )
 
         # Verify layer_cache_lmove was called
-        mock_model.model.layer_cache_lmove.assert_called_once()
-        mock_model_mtp.model.layer_cache_lmove.assert_called_once()
+        if supports_mm_inputs:
+            mock_model.language_model.model.layer_cache_lmove.assert_called_once()
+            mock_model_mtp.model.layer_cache_lmove.assert_called_once()
+        else:
+            mock_model.model.layer_cache_lmove.assert_called_once()
+            mock_model_mtp.model.layer_cache_lmove.assert_called_once()
 
         # Verify target indices was updated based on accepted tokens
         assert not torch.equal(runner.target_indices[:3], initial_target_indices[:3])
