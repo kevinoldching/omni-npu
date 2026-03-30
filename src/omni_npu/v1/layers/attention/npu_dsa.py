@@ -640,26 +640,42 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             attn_metadata.prefill.sp_manager
             if attn_metadata is not None
             else DummySPManager(get_tp_group()))
+        
+        cur_stream = torch.npu.current_stream()
+        sub_stream = named_stream("sub_stream")
 
         lazy_init_cos_sin(sp_manager, cos, sin, init_zigzag=True)
 
         sp_cos_sin = (sp_manager.sp_cos, sp_manager.sp_sin)
         cp_cos_sin = (sp_manager.cp_cos, sp_manager.cp_sin)
-        sp_x, cp_x = x, sp_manager.sp_to_cp(x) # TD
+        q_lora = self.q_a_proj(x)[0]     # TD, cp
 
-        q_lora = self.q_a_proj(cp_x)[0]     # TD, cp
+        sub_stream.wait_stream(cur_stream)
+        with torch.npu.stream(sub_stream):
+            kv = self.kv_a_proj_with_mqa(x)[0] # TD, sp
+
         q_lora = self.q_a_layernorm(q_lora) # TD, cp
+        q_lora = sp_manager.sp_to_cp(q_lora)
+       
+        sub_stream.wait_stream(cur_stream)
+        with torch.npu.stream(sub_stream):
+            kv = sp_manager.ag_tokens(kv)         # TD
+        
         q_nope, q_pe = self._q_absorb(q_lora, *cp_cos_sin) # TND, full head, cp
-
-        kv = self.kv_a_proj_with_mqa(sp_x)[0] # TD, sp
-        kv = sp_manager.ag_tokens(kv)         # TD
-        _, _, k_nope, k_pe = self._kv_norm_rope_cache(
-            kv, cos, sin, attn_metadata, kv_cache, fused_op=True)
-        k_nope = sp_manager.page_align(k_nope) # [*, pg, 1, D]
-        k_pe = sp_manager.page_align(k_pe)     # [*, pg, 1, D]
-
+        
+        sub_stream.wait_stream(cur_stream)
+        with torch.npu.stream(sub_stream):
+            _, _, k_nope, k_pe = self._kv_norm_rope_cache(
+                kv, cos, sin, attn_metadata, kv_cache, fused_op=True)
+        
         wi, qi, ki = self.indexer._li_prolog_ext(
-            cp_x, q_lora, sp_x, cp_cos_sin, sp_cos_sin)
+            x, q_lora, x, cp_cos_sin, sp_cos_sin)
+        wi = sp_manager.sp_to_cp(wi)
+
+        sub_stream.wait_stream(cur_stream)
+        with torch.npu.stream(sub_stream):
+            k_nope = sp_manager.page_align(k_nope) # [*, pg, 1, D]
+            k_pe = sp_manager.page_align(k_pe)     # [*, pg, 1, D]
         ki = sp_manager.ag_tokens(ki)
         if attn_metadata:
             if hasattr(attn_metadata.prefill, "cache_fn"):
@@ -667,7 +683,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             else:
                 self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
         ki = sp_manager.page_align(ki) # [*, pg, 1, D]
-
+        cur_stream.wait_stream(sub_stream)
         q_cumlens, kv_lens, blk_table = sp_manager.cp_attn_meta()
         topk_idx = self.indexer._apply_lightning_indexer(
             wi, qi,             # TND, cp
