@@ -40,11 +40,6 @@ class _FakeAggregateConv:
         return x
 
 
-class _Fake_even_odd_indexing():
-    def __call__(self, x):
-        return x
-
-
 class _Fake_insert_tensor_by_start_loc():
     def __call__(self, x, insert_segment=None, start_loc=None):
         return x
@@ -191,21 +186,6 @@ class TestNPUMLAForwardRouting(unittest.TestCase):
         expected = torch.tensor([[9], [8], [1], [2], [9], [8], [3], [4], [5]], dtype=torch.int32)
         self.assertTrue(torch.equal(out, expected))
 
-    def test_even_odd_indexing(self):
-        x = torch.tensor([
-            [1, 2, 3, 4],
-            [5, 6, 7, 8]
-        ])
-        expected = torch.tensor([
-            [1, 3, 2, 4],
-            [5, 7, 6, 8]
-        ])
-        
-        fc = SimpleNamespace(attn_metadata=None, virtual_engine=0)
-        with patch.object(npu_mla_mod, "get_forward_context", return_value=fc):
-            out = npu_mla_mod.NPUDeepseekMLAAttention.even_odd_indexing(x)
-        self.assertTrue(torch.equal(out, expected))
-
 
 class TestNPUMLAPrefillDecode(unittest.TestCase):
     def _make_stub(self):
@@ -239,7 +219,6 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
         m.compresskv_conv = _FakeAggregateConv()
         m.merge_conv = None
         m.o_conv = _FakeAggregateConv()
-        m.even_odd_indexing = _Fake_even_odd_indexing()
         m._insert_tensor_by_start_loc = _Fake_insert_tensor_by_start_loc()
 
         impl = SimpleNamespace(
@@ -315,6 +294,8 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
         ), patch.object(
             npu_mla_mod.torch_npu, "npu_interleave_rope", side_effect=lambda x, c, s: x, create=True
         ), patch.object(
+            npu_mla_mod.torch_npu, "npu_rotary_mul", side_effect=lambda x, c, s: x, create=True
+        ), patch.object(
             npu_mla_mod.torch.ops.npu, "npu_fused_infer_attention_score", side_effect=_fake_fused_attention, create=True
         ), patch.object(
             npu_mla_mod.torch.ops.custom, "npu_fused_infer_attention_sink", side_effect=_fake_fused_attention, create=True
@@ -352,6 +333,8 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
             npu_mla_mod.torch_npu, "npu_kv_rmsnorm_rope_cache", side_effect=_fake_kv_rmsnorm_rope_cache, create=True
         ), patch.object(
             npu_mla_mod.torch_npu, "npu_interleave_rope", side_effect=lambda x, c, s: x, create=True
+        ), patch.object(
+            npu_mla_mod.torch_npu, "npu_rotary_mul", side_effect=lambda x, c, s: x, create=True
         ), patch.object(
             npu_mla_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=_fake_tbm, create=True
         ), patch.object(
@@ -410,6 +393,8 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
         ), patch.object(
             npu_mla_mod.torch_npu, "npu_interleave_rope", side_effect=lambda x, c, s: x, create=True
         ), patch.object(
+            npu_mla_mod.torch_npu, "npu_rotary_mul", side_effect=lambda x, c, s: x, create=True
+        ), patch.object(
             npu_mla_mod.torch.ops.npu, "npu_fused_infer_attention_score", side_effect=_fake_fused_attention, create=True
         ), patch.object(
             npu_mla_mod.torch.ops.custom, "npu_fused_infer_attention_sink", side_effect=_fake_fused_attention, create=True
@@ -445,6 +430,8 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
             npu_mla_mod.torch_npu, "npu_kv_rmsnorm_rope_cache", side_effect=_fake_kv_rmsnorm_rope_cache, create=True
         ), patch.object(
             npu_mla_mod.torch_npu, "npu_interleave_rope", side_effect=lambda x, c, s: x, create=True
+        ), patch.object(
+            npu_mla_mod.torch_npu, "npu_rotary_mul", side_effect=lambda x, c, s: x, create=True
         ), patch.object(
             npu_mla_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=_fake_tbm, create=True
         ), patch.object(

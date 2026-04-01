@@ -313,7 +313,9 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
             else:
                 kv_c = self.compresskv_conv(kv_c, force_decode=force_decode, short_prefill=short_prefill) + kv_c
             if not self.rope_interleaved:
-                k_pe = self.even_odd_indexing(k_pe)
+                k_pe = k_pe.view(-1, 2, self.qk_rope_head_dim // 2) \
+                        .transpose(-1, -2) \
+                        .reshape(-1, self.qk_rope_head_dim)
             kv = torch.cat([kv_c, k_pe], dim=-1)
 
         if self.qa_conv is not None and self.merge_conv is None:
@@ -348,8 +350,9 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
             k_nope = k_nope.view(block_num, block_size, self.kv_lora_rank)
             k_rope = k_rope.view(block_num, block_size, self.qk_rope_head_dim)
         if not self.rope_interleaved:
-            q_pe = self.even_odd_indexing(q_pe)
-        q_pe = torch_npu.npu_interleave_rope(q_pe, cos, sin) # BNSD
+            q_pe = torch_npu.npu_rotary_mul(q_pe, cos, sin)
+        else:
+            q_pe = torch_npu.npu_interleave_rope(q_pe, cos, sin) # BNSD
         q_nope = q_nope.view(bsz, self.num_local_heads, self.kv_lora_rank)
         q_pe = q_pe.view(bsz, self.num_local_heads, -1)
 
@@ -513,7 +516,9 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
                 else:
                     kv_c = self.compresskv_conv(kv_c, only_prefill=only_prefill) + kv_c
                 if not self.rope_interleaved:
-                    k_pe = self.even_odd_indexing(k_pe)
+                    k_pe = k_pe.view(-1, 2, self.qk_rope_head_dim // 2) \
+                        .transpose(-1, -2) \
+                        .reshape(-1, self.qk_rope_head_dim)
                 latent_cache = torch.cat([kv_c, k_pe], dim=-1)
 
         if self.qa_conv is not None and self.merge_conv is None:
@@ -550,8 +555,9 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
         q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim],  dim=-1)
         q_pe = q_pe.unsqueeze(2)
         if not self.rope_interleaved:
-            q_pe = self.even_odd_indexing(q_pe)
-        q_pe = torch_npu.npu_interleave_rope(q_pe, cos, sin) # BNSD
+            q_pe = torch_npu.npu_rotary_mul(q_pe, cos, sin)
+        else:
+            q_pe = torch_npu.npu_interleave_rope(q_pe, cos, sin) # BNSD
         q_pe = q_pe.squeeze(2) # BSH
         with torch.npu.stream(sub_stream):
             prefill_kv_a = kv_a[:actual_seq_qlen[-1]]
@@ -665,23 +671,6 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
             result[offset:offset+seg_len] = raw_tensor[start_loc[i]:start_loc[i+1]]
             offset += seg_len
 
-        return result
-
-    @staticmethod
-    def even_odd_indexing(x):
-        """
-        使用索引实现：偶数位置←前半部分，奇数位置←后半部分
-        """
-        *prefix, dim = x.shape
-        assert dim % 2 == 0, "最后维度必须是偶数"
-        
-        half = dim // 2
-        
-        result = torch.zeros_like(x)
-        
-        result[..., 0::2] = x[..., :half]
-        result[..., 1::2] = x[..., half:]
-        
         return result
 
 def npu_mla_forward(  

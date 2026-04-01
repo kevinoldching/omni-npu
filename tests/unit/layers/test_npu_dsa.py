@@ -172,6 +172,14 @@ def _mock_vllm_distributed(cards: int = 4, rank: int = 0):
         yield
 
 
+class _FakeAggregateConv:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __call__(self, x, only_prefill=False, force_decode=False, short_prefill=False):
+        return x
+
+
 @contextmanager
 def _mock_omni_cache(
     kv_lora_rank: int = 512,
@@ -234,6 +242,9 @@ def _mock_mla_attention(
             impl.W_UK_T = w_uk.permute(1, 2, 0).contiguous()
             impl.W_UV = w_uv.transpose(0, 1).contiguous()
             self.impl = impl
+            self.sink_k_pe = torch.zeros((128, qk_rope_head_dim), dtype=torch.bfloat16)
+            self.sink_compressed_kv = torch.zeros((128, kv_lora_rank), dtype=torch.bfloat16)
+            self.sink_populated = False
 
             if use_omni_cache:
                 self.kv_cache = [None]
@@ -243,6 +254,9 @@ def _mock_mla_attention(
                 kv1 = torch.zeros(num_slots, pg, 1, qk_rope_head_dim, **cfg_bf16)
                 kv2 = torch.zeros(num_slots, pg, 1, idx_dim, **cfg_bf16)
                 self.kv_cache = [(kv0, kv1, kv2)]
+
+        def populate_sink_kv(self, k_nope_cache: torch.Tensor, k_pe_cache: torch.Tensor):
+            self.sink_populated = True
 
     with patch(f"{DSA_MODULE}.MLAAttention", MockMLAAttention):
         yield
@@ -401,6 +415,7 @@ def _make_dsa_config(
         },
         rope_interleave=True,
         indexer_rope_interleave=indexer_rope_interleave,
+        use_mome=True,
     )
 
 
@@ -413,6 +428,7 @@ def _make_vllm_config(
         speculative_config=speculative_config,
         npu_compilation_config=SimpleNamespace(decode_gear_list=decode_gear_list or [1]),
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=cudagraph_capture_sizes),
+        cache_config=SimpleNamespace(block_size=128),
     )
 
 
@@ -444,7 +460,7 @@ def _mock_model_extra_config(
 
 
 @contextmanager
-def _mock_forward_context(seq_lens: list, prefill: bool = True):
+def _mock_forward_context(seq_lens: list, prefill: bool = True, pd_mixed: bool = False):
     ctx = MagicMock()
     ctx.attn_metadata = MagicMock()
     ctx.virtual_engine = 0
@@ -458,10 +474,22 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True):
             self.block_table = torch.zeros(sum(q_lens), pg, **cfg_i32)
             self.prefix_meta = None
 
-    if prefill:
+    if pd_mixed:
+        ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
+        ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)
+        ctx.attn_metadata.slot_mapping = torch.arange(len(seq_lens) + sum(seq_lens), **cfg_i64)
+        ctx.attn_metadata.num_decodes = 2
+        ctx.attn_metadata.num_prefills = 2
+        ctx.attn_metadata.num_actual_tokens = 81
+        ctx.attn_metadata.num_decode_tokens = 2
+    elif prefill:
         ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
         ctx.attn_metadata.decode = None
         ctx.attn_metadata.slot_mapping = torch.arange(sum(seq_lens), **cfg_i64)
+        ctx.attn_metadata.num_decodes = 0
+        ctx.attn_metadata.num_prefills = 2
+        ctx.attn_metadata.num_actual_tokens = 79
+        ctx.attn_metadata.num_decode_tokens = 0
 
         from omni_npu.v1.layers.attention.npu_dsa import (
             get_tp_group, model_extra_config, SPManager)
@@ -482,6 +510,10 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True):
         ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)
         ctx.attn_metadata.prefill = None
         ctx.attn_metadata.slot_mapping = torch.arange(len(seq_lens), **cfg_i64)
+        ctx.attn_metadata.num_decodes = 2
+        ctx.attn_metadata.num_prefills = 0
+        ctx.attn_metadata.num_actual_tokens = 2
+        ctx.attn_metadata.num_decode_tokens = 2
 
     with patch(f"{DSA_MODULE}.get_forward_context", return_value=ctx):
         yield
@@ -519,6 +551,7 @@ def _patch_and_gen_configs(
     factor: float = 2.0,
     mscale_all_dim: bool = False,
     apply_yarn_scaling: bool = True,
+    pd_mixed: bool = False,
 ):
     env = SimpleNamespace(
         seq_lens=seq_lens,
@@ -532,6 +565,7 @@ def _patch_and_gen_configs(
         q_lora_rank=q_lora_rank,
         kv_lora_rank=kv_lora_rank,
         pg=pg,
+        param_sink_number=128,
     )
     cfg = _make_dsa_config(
         index_topk=index_topk,
@@ -577,7 +611,7 @@ def _patch_and_gen_configs(
         _mock_mla_attention(num_slots=64, pg=pg, use_omni_cache=use_omni_cache),
         mock_omni,
         # 运行时
-        _mock_forward_context(seq_lens=seq_lens, prefill=prefill),
+        _mock_forward_context(seq_lens=seq_lens, prefill=prefill, pd_mixed=pd_mixed),
     ):
         yield cfg, vllm_cfg, env
 
@@ -605,6 +639,7 @@ class TestIndexer:
                 q_lora_rank=env.q_lora_rank,
                 quant_config=None,
                 cache_config=None,
+                sink_len=128,
             )
             D, R = env.hidden_size, env.qk_rope_head_dim
             QR, KI = env.q_lora_rank, cfg.index_head_dim
@@ -668,6 +703,7 @@ class TestNPUDeepseekSparseAttention:
 
     def _test_with_cfg(self,
         prefill: bool = True,
+        pd_mixed: bool = False,
         ena_seq_parallel: bool = False,
         ena_context_parallel: bool = False,
         use_omni_cache: bool = False,
@@ -699,11 +735,14 @@ class TestNPUDeepseekSparseAttention:
             qk_nope_head_dim=qk_nope_head_dim,
             rope_type=rope_type,
             init_flash_comm=init_flash_comm,
+            pd_mixed=pd_mixed,
         ) as (cfg, vllm_cfg, env):
             from omni_npu.v1.layers.attention.npu_dsa import (
                 NPUDeepseekSparseAttention,
                 get_forward_context,
             )
+            import omni_npu.v1.layers.attention.npu_dsa as npu_dsa_mod
+            npu_dsa_mod.AggregateConv = _FakeAggregateConv
 
             m = NPUDeepseekSparseAttention(
                 vllm_config=vllm_cfg,
@@ -718,6 +757,8 @@ class TestNPUDeepseekSparseAttention:
                 cache_config=None,
                 quant_config=None,
             )
+            m.param_sink_number = env.param_sink_number
+            m.param_sink_with_value = True
             D, R = env.hidden_size, env.qk_rope_head_dim
             attn_metadata = get_forward_context().attn_metadata
             meta = attn_metadata.prefill or attn_metadata.decode
@@ -766,4 +807,9 @@ class TestNPUDeepseekSparseAttention:
             prefill=False,
             enable_mlaprolog=True,
             rope_type="default"
+        )
+
+    def test_prefill_decode_mixed(self):
+        self._test_with_cfg(
+            pd_mixed=True,
         )

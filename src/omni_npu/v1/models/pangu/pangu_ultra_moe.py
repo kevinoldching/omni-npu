@@ -47,6 +47,7 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+from omni_npu.v1.layers.attention.npu_dsa import NPUDeepseekSparseAttention
 from omni_npu.layers.fused_moe.layer import NPUSharedFusedMoE
 from omni_npu.v1.layers.fused_mlp.layer import FusedMLP
 from omni_npu.v1.layers.vocab_parallel_embedding import NPUVocabParallelEmbedding
@@ -273,7 +274,12 @@ class OpenPanguDecoderLayer(nn.Module):
 
         _normalize_rope_parameters(config, max_position_embeddings=max_position_embeddings)
 
-        self.self_attn = NPUDeepseekMLAAttention(
+        is_dsa = hasattr(config, "index_topk") and (not hasattr(config, "dsa_layers") or layer_idx in config.dsa_layers)
+        if is_dsa:
+            attn_cls = NPUDeepseekSparseAttention
+        else:
+            attn_cls = NPUDeepseekMLAAttention
+        self.self_attn = attn_cls(
             vllm_config=vllm_config,
             config=config,
             hidden_size=self.hidden_size,
