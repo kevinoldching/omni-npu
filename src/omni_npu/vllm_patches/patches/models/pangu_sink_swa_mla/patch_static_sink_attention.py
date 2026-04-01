@@ -99,9 +99,7 @@ class create_static_sink_attention_backendPatch(VLLMPatch):
             def build_for_drafting(self,
                 common_attn_metadata: CommonAttentionMetadata,
                 draft_index: int,):
-                common_attn_metadata.max_seq_len = (
-                    common_attn_metadata.max_seq_len + self.sink_len
-                )
+
                 return super().build(0, common_attn_metadata, True)
             def build(
                 self,
@@ -116,6 +114,9 @@ class create_static_sink_attention_backendPatch(VLLMPatch):
                         :num_reqs, self.num_sink_blocks : self.num_sink_blocks + max_num_blocks
                     ] = common_attn_metadata.block_table_tensor[:, :max_num_blocks]
                     common_attn_metadata.block_table_tensor = self.block_table_with_sink[:num_reqs]
+                    common_attn_metadata.block_table_tensor.masked_fill_(
+                        common_attn_metadata.block_table_tensor == -1 , 0
+                    )
 
                     zero_mask = common_attn_metadata.seq_lens.eq(0)
                     common_attn_metadata.seq_lens.add_(self.sink_len)
