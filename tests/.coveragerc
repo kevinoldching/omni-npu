@@ -5,7 +5,6 @@ parallel = True
 concurrency = multiprocessing
 
 omit =
-    */omni_npu/v0/*
     */omni_npu/vllm_patches/*
 
 [paths]

@@ -43,6 +43,7 @@ class ConfigUpdater:
             logger.warning("Graph mode unsupported due to low torch version. Disabling.")
             vllm_config.npu_compilation_config.use_gegraph = False
 
+
 class NPUPlatform(Platform):
     try:
         # In case vllm already defined HUAWEI_NPU platform
@@ -122,10 +123,8 @@ class NPUPlatform(Platform):
         For example, the out-of-tree quantization config can be imported and
         registered here dynamically.
         """
+        # Import NPU custom layers to ensure they're registered before use
         from omni_npu import layers
-        if "omni_models_v0" in os.environ.get("VLLM_PLUGINS", ""):
-            from omni_npu.v0.patches.model_patch import patch_all
-            patch_all()
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:  # type: ignore[name-defined]
@@ -165,16 +164,13 @@ class NPUPlatform(Platform):
         selected_backend,
         attn_selector_config,
     ) -> str:
-        if "omni_models_v0" in os.environ.get("VLLM_PLUGINS", ""):
-            return "omni_npu.v0.layers.attention.backend.attention.NPUAttentionBackend"
-        else:
-            if attn_selector_config.use_mla:
-                if attn_selector_config.use_sparse:
-                    return "omni_npu.attention.backends.dsa.NPUDSABackend"
-                else:
-                    return "omni_npu.attention.backends.mla.NPUMLABackend"
+        if attn_selector_config.use_mla:
+            if attn_selector_config.use_sparse:
+                return "omni_npu.attention.backends.dsa.NPUDSABackend"
             else:
-                return "omni_npu.attention.backends.attention.NPUAttentionBackend"
+                return "omni_npu.attention.backends.mla.NPUMLABackend"
+        else:
+            return "omni_npu.attention.backends.attention.NPUAttentionBackend"
 
     @property
     def simple_compile_backend(self):
@@ -200,7 +196,7 @@ class NPUPlatform(Platform):
         Get the pass manager class for the current platform.
         """
         return "omni_npu.compilation.pass_manager.GraphPassManager"
-        
+
     @classmethod
     def get_compile_backend(cls) -> str:
         """
@@ -217,7 +213,7 @@ class NPUPlatform(Platform):
         Returns if the sleep mode is available for the current platform.
         """
         return True
-    
+
     @classmethod
     def opaque_attention_op(cls) -> bool:
         return True
