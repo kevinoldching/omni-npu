@@ -11,6 +11,8 @@ from vllm.logger import init_logger
 
 from omni_npu.v1.utils import on_ascend950
 
+from npu_ai_infra_mhc_sandwich_norm_post_preonly import npu_ai_infra_mhc_sandwich_norm_post_preonly
+
 logger = init_logger(__name__)
 try:
     import omni_training_custom_ops
@@ -232,3 +234,91 @@ class NPUmHC(torch.nn.Module):
         hidden_states = hidden_states.view(-1, self.num_stream * self.hidden_size)
 
         return hidden_states
+
+class MHCFusedBridge:
+    """Unified fused bridge for all three MHC fusion patterns.
+
+    Encapsulates the sequence:
+        post_norm -> mhc_post -> [block_post_norm] -> pre_mhc.mhc_pre -> pre_norm
+
+    Parameters
+    ----------
+    post_norm:
+        Norm applied to the sub-module output before mhc_post.
+        Case 1: post_attention_layernorm
+        Case 2/End: post_mlp_layernorm
+    post_mhc:
+        NPUmHC instance whose mhc_post() combines the sub-module output
+        with the multi-stream residual.
+        Case 1: attn_mhc_module
+        Case 2/End: mlp_mhc_module
+    block_post_norm:
+        Optional norm inserted after mhc_post (SandwichNorm post-block norm).
+        None when the layer has no block_post_layernorm.
+    mhc_num_stream, hidden_size:
+        Shape scalars required for the reshape around block_post_norm.
+        Ignored when block_post_norm is None.
+    pre_mhc:
+        NPUmHC instance whose mhc_pre() splits hidden_states back into
+        per-stream representation and produces h_post / h_res side outputs.
+        Case 1: mlp_mhc_module
+        Case 2: next_layer.attn_mhc_module
+        End:    merge_mhc_module  (pre_only=True => h_post/h_res are None)
+    pre_norm:
+        Norm applied to the mhc_pre output before passing it to the next
+        sub-module.
+        Case 1: pre_mlp_layernorm
+        Case 2: next_layer.input_layernorm
+        End:    model.norm  (final RMSNorm)
+    """
+
+    def __init__(
+        self,
+        post_norm,
+        post_mhc,
+        block_post_norm,
+        mhc_num_stream,
+        hidden_size,
+        pre_mhc,
+        pre_norm,
+        hidden_only,
+    ) -> None:
+        self.post_norm       = post_norm
+        self.post_mhc        = post_mhc
+        self.block_post_norm = block_post_norm
+        self.mhc_num_stream  = mhc_num_stream
+        self.hidden_size     = hidden_size
+        self.pre_mhc         = pre_mhc
+        self.pre_norm        = pre_norm
+        self.hidden_only     = hidden_only
+
+    def __call__(
+        self,
+        hidden_states: torch.Tensor,
+        h_post:     torch.Tensor,
+        residual:   torch.Tensor,
+        h_res:      torch.Tensor,
+    ) -> tuple:
+        
+        hidden_states, residual = npu_ai_infra_mhc_sandwich_norm_post_preonly(
+            hidden_states,
+            residual,
+            h_post,
+            h_res,
+            self.pre_mhc.phi.weight[:self.mhc_num_stream] * self.pre_mhc.norm_gamma,
+            self.pre_mhc.branch_alpha_pre,
+            self.pre_mhc.branch_beta_pre,
+            self.post_norm.weight.float(),
+            self.pre_norm.weight.float(),
+            self.block_post_norm.weight.float() if self.block_post_norm is not None else None,
+            norm_eps=self.pre_mhc.norm_eps,
+            hc_eps=self.pre_mhc.hc_eps,
+        )
+
+        if self.hidden_only:
+            return hidden_states, None, None, None
+        else:
+            _, h_post, h_res = self.pre_mhc.mhc_pre(
+                residual,
+            )
+            return hidden_states, residual, h_post, h_res
