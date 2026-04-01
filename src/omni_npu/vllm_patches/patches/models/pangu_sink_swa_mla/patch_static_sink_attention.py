@@ -29,7 +29,12 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.model_executor.layers.attention import static_sink_attention
 from vllm.utils.math_utils import cdiv
-
+from vllm.model_executor.layers.attention.static_sink_attention import (
+    StaticSinkAttention,
+    get_attn_backend,
+    create_static_sink_attention_backend,
+)
+from vllm.model_executor.custom_op import CustomOp
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 
 
@@ -300,3 +305,103 @@ class StaticSinkAttentionPatch(VLLMPatch):
 
     static_sink_attention.PanguSinkAttentionBase = PanguSinkAttentionBase
     static_sink_attention.StaticSinkMLAAttention = StaticSinkMLAAttention
+
+
+@register_patch("StaticSinkAttentionClassPatch", StaticSinkAttention)
+class StaticSinkAttentionClassPatch(VLLMPatch):
+    """
+    Attention with static sink  tokens
+    """
+    _attr_names_to_apply = ['__init__', 'forward_native', 'populate_sink_kv']
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        scale: float,
+        sink_len: int,
+        attn_backend: type[AttentionBackend] | None = None,
+        cache_config: CacheConfig | None = None,
+        **kwargs,
+    ):
+        dtype = torch.get_default_dtype()
+        CustomOp.__init__(self)
+
+        if cache_config is not None:
+            kv_cache_dtype = cache_config.cache_dtype
+            block_size = cache_config.block_size
+        else:
+            kv_cache_dtype = "auto"
+            block_size = 16
+
+        if attn_backend is not None:
+            underlying_attn_backend = attn_backend
+        else:
+            underlying_attn_backend = get_attn_backend(
+                head_size, dtype, kv_cache_dtype, block_size
+            )
+        attn_backend = create_static_sink_attention_backend(
+            underlying_attn_backend,  # type: ignore[arg-type]
+            sink_len=sink_len,
+        )
+        Attention.__init__(
+            self=self,
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=scale,
+            cache_config=cache_config,
+            attn_backend=attn_backend,
+            **kwargs,
+        )
+
+        self.sink_len = sink_len
+        self.block_size = block_size
+        self.sink_populated = False
+        self.sink_key = None
+        self.sink_value = None
+
+    def forward_native(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output_shape: torch.Size | None = None,
+    ) -> torch.Tensor:
+        assert self.sink_key is not None and self.sink_value is not None, (
+            "sink_key and sink_value have not been prepared"
+        )
+        if not self.sink_populated:
+            forward_context: ForwardContext = get_forward_context()
+            self_kv_cache = self.kv_cache[forward_context.virtual_engine]
+            if self_kv_cache is not None and len(self_kv_cache) > 0:
+                self.populate_sink_kv(self_kv_cache[0], self_kv_cache[1])
+
+        return Attention.forward(self, query, key, value, output_shape)
+
+    def populate_sink_kv(
+        self,
+        self_k_cache: torch.Tensor,
+        self_v_cache: torch.Tensor
+    ) -> None:
+        sink_kv_slot_mapping = torch.arange(
+            self.block_size,
+            self.sink_len + self.block_size,
+            device=current_platform.current_device(),
+            dtype=torch.long,
+        ).view(-1, 1)
+
+        torch_npu.npu_scatter_nd_update_(
+            self_k_cache.view(-1, self_k_cache.shape[-1]),
+            sink_kv_slot_mapping,
+            self.sink_key
+        )
+        torch_npu.npu_scatter_nd_update_(
+            self_v_cache.view(-1, self_v_cache.shape[-1]),
+            sink_kv_slot_mapping,
+            self.sink_value
+        )
+        self.sink_populated = True
+
+    StaticSinkAttention.__init__ = __init__
+    StaticSinkAttention.forward_native = forward_native
+    StaticSinkAttention.populate_sink_kv = populate_sink_kv
