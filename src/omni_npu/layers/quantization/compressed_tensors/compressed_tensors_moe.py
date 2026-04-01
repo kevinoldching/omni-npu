@@ -51,9 +51,9 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
         self.enable_best_ep = os.getenv("BEST_EP", 'False').lower() == 'true'
 
     def init_eplb(self, layer):
-        self.enable_eplb = layer.enable_eplb
-        self.n_routed_experts = layer.moe_config.num_experts
         self.prefix = layer.layer_name
+        self.enable_eplb = layer.enable_eplb and not self.prefix.startswith('mtp')
+        self.n_routed_experts = layer.moe_config.num_experts
         self.vllm_config = get_current_vllm_config().model_config.hf_config
         self.num_of_redundant_experts = 0
         if self.enable_eplb:
@@ -266,7 +266,7 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             routed_scaling_factor=routed_scaling_factor,
             e_score_correction_bias=e_score_correction_bias,
         )
-        if enable_eplb:
+        if self.enable_eplb:
             if self.enable_best_ep:
                 topk_ids = self.planner.apply_best_load_balance(
                     topk_ids=topk_ids,
@@ -289,7 +289,7 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             strategy_impl, layer, x_slice, topk_ids
         )
 
-        if enable_eplb:
+        if self.enable_eplb:
             self.planner.record_activation(self.moe_layer_idx, prepare_permute_result.expert_tokens, support_multi_stream=False)
 
         use_grouped_matmul_finalize_routing = (strategy == "agrs" and prepare_permute_result.row_idx_type == 1)

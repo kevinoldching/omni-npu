@@ -55,7 +55,7 @@ class EPLBStatePatch(VLLMPatch):
         if OmniPlanner is not None and model_config.runner != "draft":
             param_dict = dict(model.named_parameters())
             planner = OmniPlanner()
-            planner.init_dram_weights(param_dict, first_k_dense_replace=3)
+            planner.init_dram_weights(param_dict, first_k_dense_replace=model_config.hf_config.first_k_dense_replace)
             self.planner = planner
         else:
             self.planner = None

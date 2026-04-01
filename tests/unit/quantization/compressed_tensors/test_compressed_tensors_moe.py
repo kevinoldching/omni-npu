@@ -603,6 +603,7 @@ def test_apply_enable_eplb_calls_planner(compressed_moe_module):
     layer = MockMoELayer(use_ep=True)
     layer.quant_config = object()
     method = _make_method(compressed_moe_module, layer)
+    method.enable_eplb = True
     method.select_communication_strategy = lambda n: (
         "agrs",
         DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
@@ -695,6 +696,7 @@ def test_apply_enable_eplb_with_best_ep_calls_apply_best_load_balance(
     layer.quant_config = object()
     method = _make_method(compressed_moe_module, layer)
     method.enable_best_ep = True  # Set the flag
+    method.enable_eplb = True
     method.select_communication_strategy = lambda n: (
         "agrs",
         DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
@@ -745,6 +747,7 @@ def test_apply_enable_eplb_without_best_ep_calls_plan_path(
     layer.quant_config = object()
     method = _make_method(compressed_moe_module, layer)
     method.enable_best_ep = False  # Explicitly set to False
+    method.enable_eplb = True
     method.select_communication_strategy = lambda n: (
         "agrs",
         DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
@@ -797,6 +800,7 @@ def test_apply_eplb_best_ep_respects_global_num_experts(
     layer.quant_config = object()
     method = _make_method(compressed_moe_module, layer)
     method.enable_best_ep = True
+    method.enable_eplb = True
     method.select_communication_strategy = lambda n: (
         "agrs",
         DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
@@ -839,6 +843,7 @@ def test_apply_eplb_best_ep_respects_moe_multi_stream_tune(
     layer.quant_config = object()
     method = _make_method(compressed_moe_module, layer)
     method.enable_best_ep = True
+    method.enable_eplb = True
     method.select_communication_strategy = lambda n: (
         "agrs",
         DummyStrategyImpl(_make_prepare_result(dynamic_scale=torch.ones(3))),
