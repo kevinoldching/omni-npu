@@ -34,12 +34,8 @@ from vllm.v1.attention.backends.mla.common import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from omni_npu.attention.backends.utils import (
-    register_attention_backend,
-    SPManager,
-    paged_cache,
-)
-from omni_npu.v1.models.config_loader.loader import model_extra_config
+from omni_npu.attention.backends.utils import register_attention_backend, SPManager, paged_cache
+from omni_npu.model_config.config_loader.loader import model_extra_config
 
 ENABLE_OMNI_CACHE = int(os.getenv("ENABLE_OMNI_CACHE", "0")) == 1
 

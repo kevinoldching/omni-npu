@@ -31,7 +31,7 @@ from omni_npu.v1.distributed.parallel_state_ext import (
     get_local_world_group,
     get_world_group,
 )
-from omni_npu.v1.models.config_loader.loader import model_extra_config
+from omni_npu.model_config.config_loader.loader import model_extra_config
 from omni_npu.v1.distributed.communication_op_ext import reduce_scatter_local
 
 

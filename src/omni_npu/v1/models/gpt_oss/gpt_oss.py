@@ -57,7 +57,7 @@ from omni_npu.v1.layers.linear import (
     QKVParallelFlashCommLinear,
     RowParallelFlashCommLinear,
 )
-from omni_npu.v1.models.config_loader.loader import model_extra_config
+from omni_npu.model_config.config_loader.loader import model_extra_config
 
 # Only large expert-parallel groups benefit enough from down-proj prefetch to
 # offset the additional memory traffic.

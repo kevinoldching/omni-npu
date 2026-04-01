@@ -1,6 +1,5 @@
 {
     "model_parallel_config": {
-        "o_proj_tp_size": 1,
         "layer_parallel_config": {
             "self_attn.o_proj": {
                 "tp_size_or_ranks": 16,
@@ -12,14 +11,17 @@
                     "tp_size_or_ranks": 16
                 }
             },
+            "mlp.gate_up_proj": {
+                "tp_size_or_ranks": 4
+            },
             "mlp.down_proj": {
-                "tp_size_or_ranks": 16,
+                "tp_size_or_ranks": 4,
                 "x_transform": {
                     "type": "None"
                 },
                 "y_transform": {
                     "type": "AllReduce",
-                    "tp_size_or_ranks": 16
+                    "tp_size_or_ranks": 4
                 }
             }
         },
@@ -27,6 +29,6 @@
     },
     "operator_optimization_config": {
         "enable_kv_rmsnorm_rope_cache": true,
-        "prefill_moe_all_to_all": true
+        "experts_pruning": false
     }
 }

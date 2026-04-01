@@ -51,7 +51,7 @@ from omni_npu.v1.layers.vocab_parallel_embedding import (
     NPUVocabParallelEmbedding,
     NPUParallelLMHead,
 )
-from omni_npu.v1.models.config_loader.loader import model_extra_config
+from omni_npu.model_config.config_loader.loader import model_extra_config
 
 
 logger = init_logger(__name__)

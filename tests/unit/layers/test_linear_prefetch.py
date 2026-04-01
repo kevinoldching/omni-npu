@@ -87,12 +87,12 @@ def _install_linear_stubs(monkeypatch):
     omni_models_pkg = types.ModuleType("omni_npu.v1.models")
     omni_models_pkg.__path__ = [str(repo_root / "src" / "omni_npu" / "v1" / "models")]
     monkeypatch.setitem(sys.modules, "omni_npu.v1.models", omni_models_pkg)
-    omni_config_loader_pkg = types.ModuleType("omni_npu.v1.models.config_loader")
+    omni_config_loader_pkg = types.ModuleType("omni_npu.model_config.config_loader")
     omni_config_loader_pkg.__path__ = [
         str(repo_root / "src" / "omni_npu" / "v1" / "models" / "config_loader")
     ]
     monkeypatch.setitem(
-        sys.modules, "omni_npu.v1.models.config_loader", omni_config_loader_pkg
+        sys.modules, "omni_npu.model_config.config_loader", omni_config_loader_pkg
     )
 
     comm_mod = types.ModuleType("omni_npu.v1.distributed.communication_op_ext")
@@ -113,11 +113,11 @@ def _install_linear_stubs(monkeypatch):
         sys.modules, "omni_npu.v1.distributed.parallel_state_ext", parallel_state_mod
     )
 
-    loader_mod = types.ModuleType("omni_npu.v1.models.config_loader.loader")
+    loader_mod = types.ModuleType("omni_npu.model_config.config_loader.loader")
     loader_mod.model_extra_config = SimpleNamespace(
         operator_opt_config=SimpleNamespace(attn_prefetch=0, enable_mlaprolog=False)
     )
-    monkeypatch.setitem(sys.modules, "omni_npu.v1.models.config_loader.loader", loader_mod)
+    monkeypatch.setitem(sys.modules, "omni_npu.model_config.config_loader.loader", loader_mod)
 
     utils_v1_mod = types.ModuleType("omni_npu.v1.utils")
     utils_v1_mod.get_last_two_parts = lambda name: ".".join(name.split(".")[-2:])

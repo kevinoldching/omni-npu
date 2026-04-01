@@ -252,7 +252,7 @@ def mock_dependencies(monkeypatch: pytest.MonkeyPatch):
         operator_opt_config=SimpleNamespace(moe_multi_stream_tune=False, enable_prefetch=False)
     )
     config_loader_module = _make_module(
-        monkeypatch, "omni_npu.v1.models.config_loader.loader"
+        monkeypatch, "omni_npu.model_config.config_loader.loader"
     )
     config_loader_module.model_extra_config = model_extra_config
 

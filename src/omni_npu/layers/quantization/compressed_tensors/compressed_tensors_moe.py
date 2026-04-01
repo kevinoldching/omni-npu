@@ -28,7 +28,7 @@ from omni_npu.layers.fused_moe.config import int4_w4a8_moe_quant_config
 from omni_npu.layers.fused_moe.fused_moe_method_base import NPUFusedMoEMethodBase
 from omni_npu.layers.fused_moe.prepare_permute_unpermute_finalize import PreparePermuteResult
 from omni_npu.layers.utils import named_stream
-from omni_npu.v1.models.config_loader.loader import model_extra_config
+from omni_npu.model_config.config_loader.loader import model_extra_config
 
 torch.npu.config.allow_internal_format = True
 logger = init_logger(__name__)

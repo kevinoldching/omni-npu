@@ -19,7 +19,7 @@ from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
-from omni_npu.v1.models.config_loader.loader import model_extra_config
+from omni_npu.model_config.config_loader.loader import model_extra_config
 
 DEFAULT_ALL2ALL_THRESHOLD = 64
 GROUPED_FINALIZE_ROW_INDEX_STRIDE = 991

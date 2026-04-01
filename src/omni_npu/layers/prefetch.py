@@ -5,7 +5,7 @@ from typing import Any, Dict, Optional, List
 import torch
 import torch_npu
 
-from omni_npu.v1.models.config_loader.loader import model_extra_config
+from omni_npu.model_config.config_loader.loader import model_extra_config
 
 _ATTN_LINEAR_NAMES = (
     "fused_qkv_a_proj",
