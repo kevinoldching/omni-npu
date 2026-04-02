@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+import os
 from vllm.logger import logger
 
 
@@ -38,6 +39,23 @@ def apply_seq_parallel(model_extra_config):
     layer_cfg = cfg.layer_parallel_config
     ena_sp = cfg.ena_seq_parallel
     ena_dsa_sp = cfg.ena_context_parallel
+
+    plugins = os.environ.get("VLLM_PLUGINS", "").split(',')
+    if "omni_custom_models" not in plugins:
+        cfg.ena_seq_parallel = False
+        cfg.ena_context_parallel = False
+        default_tp_cfg = {
+            "self_attn.o_proj": {"y_transform": {"type": "AllReduce"}},
+            "mlp.gate_up_proj": {},
+            "mlp.down_proj": {"y_transform": {"type": "AllReduce"}},
+            "self_attn.q_b_proj": {},
+            "self_attn.kv_b_proj": {},
+        }
+
+        if ena_sp or ena_dsa_sp:
+            layer_cfg.update(default_tp_cfg)
+            logger.warning(f"[WARNING] base-layer does not support 'ena_seq_parallel' or 'ena_context_parallel', disabled")
+        return
 
     def assert_comm(layer: dict, phase: str, type: str, dim=0):
         linear = layer_cfg.get(layer, {})
