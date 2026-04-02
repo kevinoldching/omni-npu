@@ -1,0 +1,738 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+
+"""
+Unit tests for omni_npu.plugin_decorators module (plugin-based decorators).
+Covers missing lines: 38-42, 46-51, 53, 60-65, 67, 112-118, 121-129, 131, 134-136, 139-145, 147, 149
+"""
+
+import pytest
+from unittest.mock import Mock
+
+from omni_npu.plugin_decorators import (
+    _cached_eps,
+    create_plugin_decorator,
+    create_conditional_plugin_decorator,
+    load_model_decorator,
+    init_config_decorator,
+    prepare_inputs_decorator,
+)
+
+
+class TestCreatePluginDecorator:
+    """Tests for create_plugin_decorator factory function."""
+
+    def setup_method(self):
+        """Clear cached entry points before each test."""
+        _cached_eps.clear()
+
+    def test_plugin_decorator_calls_pre_hook(self, monkeypatch):
+        """Test that pre-hook is called before the decorated function (covers lines 46-48)."""
+        # Create a mock plugin with pre method
+        mock_plugin = Mock()
+        mock_plugin.pre_method = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.pre_post":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        # Create decorator
+        decorator = create_plugin_decorator(
+            "test.pre_post",
+            "pre_method",
+            "post_method"
+        )
+
+        @decorator
+        def test_func(arg1, arg2):
+            return "result"
+
+        result = test_func("a", "b")
+
+        # Verify pre-hook was called
+        mock_plugin.pre_method.assert_called_once_with("a", "b")
+        assert result == "result"
+
+    def test_plugin_decorator_calls_post_hook(self, monkeypatch):
+        """Test that post-hook is called after the decorated function (covers lines 60-62)."""
+        mock_plugin = Mock()
+        mock_plugin.post_method = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.post_only":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_plugin_decorator(
+            "test.post_only",
+            "pre_method",
+            "post_method"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        test_func()
+
+        mock_plugin.post_method.assert_called_once()
+
+    def test_plugin_decorator_pre_hook_raises_exception(self, monkeypatch):
+        """Test exception handling in pre-hook (covers lines 49-51)."""
+        mock_plugin = Mock()
+        mock_plugin.pre_method = Mock(side_effect=RuntimeError("Pre-hook failed"))
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.pre_exception":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_plugin_decorator(
+            "test.pre_exception",
+            "pre_method",
+            "post_method"
+        )
+
+        @decorator
+        def test_func():
+            return "should not reach"
+
+        with pytest.raises(RuntimeError, match="Pre-hook failed"):
+            test_func()
+
+    def test_plugin_decorator_post_hook_raises_exception(self, monkeypatch):
+        """Test exception handling in post-hook (covers lines 63-65)."""
+        mock_plugin = Mock()
+        mock_plugin.pre_method = Mock()
+        mock_plugin.post_method = Mock(side_effect=RuntimeError("Post-hook failed"))
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.post_exception":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_plugin_decorator(
+            "test.post_exception",
+            "pre_method",
+            "post_method"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        with pytest.raises(RuntimeError, match="Post-hook failed"):
+            test_func()
+
+    def test_plugin_decorator_plugin_missing_pre_method(self, monkeypatch):
+        """Test warning when plugin missing pre_method (covers line 53)."""
+        mock_plugin = Mock(spec=[])  # No pre_method attribute
+        mock_plugin.post_method = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.missing_pre":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        mock_logger = Mock()
+        monkeypatch.setattr("omni_npu.plugin_decorators.logger", mock_logger)
+
+        decorator = create_plugin_decorator(
+            "test.missing_pre",
+            "pre_method",
+            "post_method"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        test_func()
+
+        # Verify warning was logged for missing pre_method
+        warning_calls = [call for call in mock_logger.warning.call_args_list]
+        assert any("missing method: pre_method" in str(call) for call in warning_calls)
+
+    def test_plugin_decorator_plugin_missing_post_method(self, monkeypatch):
+        """Test warning when plugin missing post_method (covers line 67)."""
+        mock_plugin = Mock(spec=["pre_method"])
+        mock_plugin.pre_method = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.missing_post":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        mock_logger = Mock()
+        monkeypatch.setattr("omni_npu.plugin_decorators.logger", mock_logger)
+
+        decorator = create_plugin_decorator(
+            "test.missing_post",
+            "pre_method",
+            "post_method"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        test_func()
+
+        # Verify warning was logged for missing post_method
+        warning_calls = [call for call in mock_logger.warning.call_args_list]
+        assert any("missing method: post_method" in str(call) for call in warning_calls)
+
+    def test_plugin_decorator_failed_to_load_plugin(self, monkeypatch):
+        """Test handling of failed plugin loading (covers lines 38-42)."""
+        mock_ep = Mock()
+        mock_ep.load = Mock(side_effect=ImportError("Plugin not found"))
+        mock_ep.name = "failing_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.load_fail":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        mock_logger = Mock()
+        monkeypatch.setattr("omni_npu.plugin_decorators.logger", mock_logger)
+
+        decorator = create_plugin_decorator(
+            "test.load_fail",
+            "pre_method",
+            "post_method"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        result = test_func()
+
+        # Function should still execute
+        assert result == "done"
+        # Warning should be logged
+        mock_logger.warning.assert_called()
+        assert "Failed to load plugin" in mock_logger.warning.call_args[0][0]
+
+    def test_plugin_decorator_no_plugins(self, monkeypatch):
+        """Test decorator with no plugins registered."""
+        def mock_entry_points(group):
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_plugin_decorator(
+            "test.no_plugins",
+            "pre_method",
+            "post_method"
+        )
+
+        @decorator
+        def test_func(x, y):
+            return x + y
+
+        result = test_func(1, 2)
+        assert result == 3
+
+
+class TestCreateConditionalPluginDecorator:
+    """Tests for create_conditional_plugin_decorator factory function."""
+
+    def setup_method(self):
+        """Clear cached entry points before each test."""
+        _cached_eps.clear()
+
+    def test_conditional_decorator_executes_original_when_not_skipped(self, monkeypatch):
+        """Test that original function executes when pre_hook returns False (covers lines 134-136)."""
+        mock_plugin = Mock()
+        mock_plugin.pre_check = Mock(return_value=False)
+        mock_plugin.post_check = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.conditional":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_conditional_plugin_decorator(
+            "test.conditional",
+            "pre_check",
+            "post_check"
+        )
+
+        @decorator
+        def test_func():
+            return "original_result"
+
+        result = test_func()
+        assert result == "original_result"
+
+    def test_conditional_decorator_skips_original_when_pre_returns_true(self, monkeypatch):
+        """Test that original function is skipped when pre_hook returns True (covers lines 125-126, 134-136)."""
+        mock_plugin = Mock()
+        mock_plugin.pre_check = Mock(return_value=True)
+        mock_plugin.post_check = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.skip_original":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_conditional_plugin_decorator(
+            "test.skip_original",
+            "pre_check",
+            "post_check"
+        )
+
+        func_called = []
+
+        @decorator
+        def test_func():
+            func_called.append(True)
+            return "should_not_return"
+
+        result = test_func()
+
+        # Original function should not be called
+        assert len(func_called) == 0
+        # Result should be None since original was skipped
+        assert result is None
+        # Post hook should still be called
+        mock_plugin.post_check.assert_called_once()
+
+    def test_conditional_decorator_pre_hook_raises_exception(self, monkeypatch):
+        """Test exception handling in conditional pre-hook (covers lines 127-129)."""
+        mock_plugin = Mock()
+        mock_plugin.pre_check = Mock(side_effect=ValueError("Pre-check error"))
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.conditional_pre_exception":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_conditional_plugin_decorator(
+            "test.conditional_pre_exception",
+            "pre_check",
+            "post_check"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        with pytest.raises(ValueError, match="Pre-check error"):
+            test_func()
+
+    def test_conditional_decorator_post_hook_raises_exception(self, monkeypatch):
+        """Test exception handling in conditional post-hook (covers lines 143-145)."""
+        mock_plugin = Mock()
+        mock_plugin.pre_check = Mock(return_value=False)
+        mock_plugin.post_check = Mock(side_effect=RuntimeError("Post-check error"))
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.conditional_post_exception":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_conditional_plugin_decorator(
+            "test.conditional_post_exception",
+            "pre_check",
+            "post_check"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        with pytest.raises(RuntimeError, match="Post-check error"):
+            test_func()
+
+    def test_conditional_decorator_missing_pre_method(self, monkeypatch):
+        """Test warning when plugin missing pre_method in conditional decorator (covers line 131)."""
+        mock_plugin = Mock(spec=[])  # No pre_check method
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.conditional_missing_pre":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        mock_logger = Mock()
+        monkeypatch.setattr("omni_npu.plugin_decorators.logger", mock_logger)
+
+        decorator = create_conditional_plugin_decorator(
+            "test.conditional_missing_pre",
+            "pre_check",
+            "post_check"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        test_func()
+
+        # Verify warning was logged
+        warning_calls = [call for call in mock_logger.warning.call_args_list]
+        assert any("missing method: pre_check" in str(call) for call in warning_calls)
+
+    def test_conditional_decorator_missing_post_method(self, monkeypatch):
+        """Test warning when plugin missing post_method in conditional decorator (covers line 147)."""
+        mock_plugin = Mock(spec=["pre_check"])
+        mock_plugin.pre_check = Mock(return_value=False)
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.conditional_missing_post":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        mock_logger = Mock()
+        monkeypatch.setattr("omni_npu.plugin_decorators.logger", mock_logger)
+
+        decorator = create_conditional_plugin_decorator(
+            "test.conditional_missing_post",
+            "pre_check",
+            "post_check"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        test_func()
+
+        # Verify warning was logged
+        warning_calls = [call for call in mock_logger.warning.call_args_list]
+        assert any("missing method: post_check" in str(call) for call in warning_calls)
+
+    def test_conditional_decorator_failed_to_load_plugin(self, monkeypatch):
+        """Test handling of failed plugin loading in conditional decorator (covers lines 112-118)."""
+        mock_ep = Mock()
+        mock_ep.load = Mock(side_effect=ImportError("Plugin load failed"))
+        mock_ep.name = "failing_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.conditional_load_fail":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        mock_logger = Mock()
+        monkeypatch.setattr("omni_npu.plugin_decorators.logger", mock_logger)
+
+        decorator = create_conditional_plugin_decorator(
+            "test.conditional_load_fail",
+            "pre_check",
+            "post_check"
+        )
+
+        @decorator
+        def test_func():
+            return "done"
+
+        result = test_func()
+
+        # Function should still execute
+        assert result == "done"
+        # Warning should be logged
+        mock_logger.warning.assert_called()
+
+    def test_conditional_decorator_return_value(self, monkeypatch):
+        """Test return value handling in conditional decorator (covers line 149)."""
+        mock_plugin = Mock()
+        mock_plugin.pre_check = Mock(return_value=False)
+        mock_plugin.post_check = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.return_value":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_conditional_plugin_decorator(
+            "test.return_value",
+            "pre_check",
+            "post_check"
+        )
+
+        @decorator
+        def test_func():
+            return "expected_result"
+
+        result = test_func()
+        assert result == "expected_result"
+
+    def test_conditional_decorator_return_none_when_skipped(self, monkeypatch):
+        """Test that None is returned when original function is skipped."""
+        mock_plugin = Mock()
+        mock_plugin.pre_check = Mock(return_value=True)
+        mock_plugin.post_check = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        def mock_entry_points(group):
+            if group == "test.skip_return":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_conditional_plugin_decorator(
+            "test.skip_return",
+            "pre_check",
+            "post_check"
+        )
+
+        @decorator
+        def test_func():
+            return "not_returned"
+
+        result = test_func()
+        assert result is None
+
+
+class TestPredefinedDecorators:
+    """Tests for predefined decorator instances."""
+
+    def test_load_model_decorator_exists(self):
+        """Test that load_model_decorator is properly defined."""
+        assert callable(load_model_decorator)
+
+    def test_init_config_decorator_exists(self):
+        """Test that init_config_decorator is properly defined."""
+        assert callable(init_config_decorator)
+
+    def test_prepare_inputs_decorator_exists(self):
+        """Test that prepare_inputs_decorator is properly defined."""
+        assert callable(prepare_inputs_decorator)
+
+    def test_load_model_decorator_can_decorate(self, monkeypatch):
+        """Test that load_model_decorator can be applied to a function."""
+        def mock_entry_points(group):
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+        _cached_eps.clear()
+
+        @load_model_decorator
+        def sample_load_function():
+            return "model_loaded"
+
+        result = sample_load_function()
+        assert result == "model_loaded"
+
+    def test_init_config_decorator_can_decorate(self, monkeypatch):
+        """Test that init_config_decorator can be applied to a function."""
+        def mock_entry_points(group):
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+        _cached_eps.clear()
+
+        @init_config_decorator
+        def sample_init_function():
+            return "config_initialized"
+
+        result = sample_init_function()
+        assert result == "config_initialized"
+
+    def test_prepare_inputs_decorator_can_decorate(self, monkeypatch):
+        """Test that prepare_inputs_decorator can be applied to a function."""
+        def mock_entry_points(group):
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+        _cached_eps.clear()
+
+        @prepare_inputs_decorator
+        def sample_prepare_function():
+            return "inputs_prepared"
+
+        result = sample_prepare_function()
+        assert result == "inputs_prepared"
+
+
+class TestCachedEntryPoints:
+    """Tests for entry point caching behavior."""
+
+    def test_entry_points_are_cached(self, monkeypatch):
+        """Test that entry points are cached after first load."""
+        _cached_eps.clear()
+
+        call_count = [0]
+
+        def mock_entry_points(group):
+            call_count[0] += 1
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = create_plugin_decorator(
+            "test.cache",
+            "pre",
+            "post"
+        )
+
+        @decorator
+        def func1():
+            return 1
+
+        @decorator
+        def func2():
+            return 2
+
+        func1()
+        func2()
+
+        # entry_points should only be called once due to caching
+        assert call_count[0] == 1
+
+        _cached_eps.clear()
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

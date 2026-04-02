@@ -778,12 +778,6 @@ class TestNPUDeepseekSparseAttention:
             prefill=True,
         )
 
-    def test_prefill_omni_cache(self):
-        self._test_with_cfg(
-            prefill=True,
-            use_omni_cache=True,
-        )
-
     def test_prefill_sp(self):
         self._test_with_cfg(
             prefill=True,

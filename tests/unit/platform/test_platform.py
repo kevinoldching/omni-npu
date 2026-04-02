@@ -118,6 +118,71 @@ class TestNPUPlatform:
         assert patch_decorators_called["called"] is True
         assert register_connectors_called["called"] is True
 
+    def test_import_kernels_connector_load_failure(self, monkeypatch):
+        """Test import_kernels handles connector load failure (covers lines 89-93).
+
+        Verifies that when a connector entry point fails to load,
+        a warning is logged and the method continues without raising.
+        """
+        patch_decorators_called = {"called": False}
+        register_connectors_called = {"called": False}
+
+        def mock_patch_decorators():
+            patch_decorators_called["called"] = True
+
+        def mock_register_connectors():
+            register_connectors_called["called"] = True
+
+        monkeypatch.setattr(
+            "omni_npu.compilation.decorators.patch_compile_decorators",
+            mock_patch_decorators,
+        )
+        monkeypatch.setattr(
+            "omni_npu.connector.register_connectors",
+            mock_register_connectors,
+        )
+
+        # Create a mock entry point that fails to load
+        mock_ep = MagicMock()
+        mock_ep.name = "failing_connector"
+        mock_ep.load = MagicMock(side_effect=ImportError("Connector not found"))
+
+        # Mock entry_points to return our failing entry point
+        # entry_points is imported inside import_kernels, so we patch the builtin
+        from importlib.metadata import entry_points
+
+        def mock_entry_points():
+            class MockEntryPointsResult:
+                def select(self, group):
+                    if group == "omni.kv_connectors":
+                        return [mock_ep]
+                    return []
+            return MockEntryPointsResult()
+
+        monkeypatch.setattr(
+            "omni_npu.platform.entry_points",
+            mock_entry_points,
+        )
+
+        # Mock logger.warning to verify it's called
+        warning_called = {"called": False, "msg": ""}
+        original_warning = warning_called
+
+        def mock_warning(msg):
+            original_warning["called"] = True
+            original_warning["msg"] = msg
+
+        monkeypatch.setattr("omni_npu.platform.logger.warning", mock_warning)
+
+        # Should not raise, just log a warning
+        NPUPlatform.import_kernels()
+
+        assert patch_decorators_called["called"] is True
+        assert register_connectors_called["called"] is True
+        assert warning_called["called"] is True
+        assert "Failed to load connector" in warning_called["msg"]
+        assert "failing_connector" in warning_called["msg"]
+
     def test_pre_register_and_update(self, monkeypatch):
         """Test pre_register_and_update method (covers lines 111-112).
         
