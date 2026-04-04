@@ -140,9 +140,12 @@ class NPUModelRunner(GPUModelRunner):
         else:
             self.router_sliding_window = 0
         if self.router_sliding_window > 0:
-            self.req_cache_map = {self.max_num_reqs + 1: 0}
-            self.cache_slot_id = torch.zeros(self.max_num_reqs, 
-                                    dtype=torch.long, device=self.device)
+            self.req_cache_map = {}
+            self.cache_slot_id = torch.arange(0, self.max_num_reqs, 
+                                    dtype=torch.int32, device=self.device)
+            self.initial_state_mode = torch.ones(self.max_num_reqs, 
+                                    dtype=torch.int32, device=self.device)
+            self.ocupied_cache_id = [0]*self.max_num_reqs
             self.cache_length = self.router_sliding_window - 1
             spec_token_num = 0
             if self.speculative_config:
@@ -185,21 +188,49 @@ class NPUModelRunner(GPUModelRunner):
                 self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
         return ret
 
+    # def _build_conv_context(self, dummy:bool = False):
+    #     forward_context = get_forward_context()
+    #     if not dummy:
+    #         keys_to_remove = [k for k in self.req_cache_map if k not in self.input_batch.req_ids]
+    #         for k in keys_to_remove:
+    #             del self.req_cache_map[k]
+    #         for idx, req_id in enumerate(self.input_batch.req_ids):
+    #             if req_id in self.req_cache_map:
+    #                 cache_id = self.req_cache_map[req_id]
+    #                 self.cache_slot_id[idx] = cache_id
+    #             else:
+    #                 self.cache_slot_id[idx] = 0
+    #             self.req_cache_map[req_id] = idx + 1
+    #         self.cache_slot_id[self.input_batch.num_reqs:] = 0
+    #     forward_context.cache_slot_id = self.cache_slot_id
+
     def _build_conv_context(self, dummy:bool = False):
         forward_context = get_forward_context()
+        num_reqs = self.max_num_reqs
         if not dummy:
             keys_to_remove = [k for k in self.req_cache_map if k not in self.input_batch.req_ids]
             for k in keys_to_remove:
+                cache_id = self.req_cache_map.pop(k)
+                self.ocupied_cache_id[cache_id] = 0
                 del self.req_cache_map[k]
             for idx, req_id in enumerate(self.input_batch.req_ids):
                 if req_id in self.req_cache_map:
                     cache_id = self.req_cache_map[req_id]
                     self.cache_slot_id[idx] = cache_id
+                    self.initial_state_mode = 1
                 else:
-                    self.cache_slot_id[idx] = 0
-                self.req_cache_map[req_id] = idx + 1
-            self.cache_slot_id[self.input_batch.num_reqs:] = 0
-        forward_context.cache_slot_id = self.cache_slot_id
+                    new_id = self.ocupied_cache_id.index(0)
+                    self.ocupied_cache_id[new_id] = 1
+                    self.cache_slot_id[idx] = new_id
+                    self.req_cache_map[req_id] = new_id
+                    self.initial_state_mode = 2
+            num_reqs = self.input_batch.num_reqs
+            self.cache_slot_id[num_reqs:] = -1
+        forward_context.cache_slot_id = self.cache_slot_id[:num_reqs]
+        forward_context.initial_state_mode = self.initial_state_mode[:num_reqs]
+        forward_context.query_start_loc = self.query_start_loc.gpu[:num_reqs + 1].to(torch.int32)
+        # for mtp
+        forward_context.num_accepted_tokens = self.num_accepted_tokens if self.use_spec_decode else None
 
     def _model_forward(
         self,

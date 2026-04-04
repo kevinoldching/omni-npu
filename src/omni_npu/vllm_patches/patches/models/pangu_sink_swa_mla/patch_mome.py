@@ -56,16 +56,18 @@ class MoMEPatch(VLLMPatch):
             )
             self.attn_prefix = attn_prefix
             set_weight_attrs(self.merge_conv.weight, {"weight_loader": self.weight_loader})
+            self.conv_weight = torch.zeros(self.router_sliding_window, hidden_size, device=current_platform.device_type)
             self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
             self.cache_length = self.router_sliding_window - 1
-            self.cache_states = torch.zeros((self.max_num_seqs + 1, self.cache_length, hidden_size), device=current_platform.device_type)
             self.padding = padding
+            self.padding_mode = 2 if padding else 0
+            self.residual_connection = 0 # always 0 for 7b, can be set to 1 for 30b above
             spec_token_num = 0
             if vllm_config.speculative_config:
                 spec_token_num = vllm_config.speculative_config.num_speculative_tokens
             self.cache_capacity = self.cache_length + spec_token_num
             self.spec_token_num = spec_token_num
-            self.cache_states = torch.zeros((self.max_num_seqs + 1, self.cache_capacity, hidden_size), device='npu')
+            self.cache_states = torch.zeros((self.max_num_seqs + 1, self.cache_capacity, hidden_size), device=current_platform.device_type)
 
         def cache_lmove(self, cache_slot_id: torch.Tensor, target_indices: torch.Tensor):
             tmp = torch.gather(self.cache_states[1:], 1, target_indices.unsqueeze(-1).expand(-1, -1, self.hidden_size))
@@ -129,6 +131,7 @@ class MoMEPatch(VLLMPatch):
                 loaded_weight = loaded_weight.narrow(0, tp_rank * self.hidden_size, self.hidden_size)
             assert param_data.shape == loaded_weight.shape
             param_data.copy_(loaded_weight)
+            self.conv_weight.copy_(loaded_weight.squeeze(1).transpose(0, 1))
     # patch end
     
     layers.mome.AggregateConv = AggregateConv
