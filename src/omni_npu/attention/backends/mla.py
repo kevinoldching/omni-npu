@@ -117,14 +117,17 @@ class NPUMLABackend(MLACommonBackend):
 
 @dataclass
 class NPUMLAPrefillMetadata(MLACommonPrefillMetadata):
-    query_cumlens: list[int] = None
-    seq_lens: list[int] = None
+    query_cumlens: torch.Tensor = None
+    seq_lens: torch.Tensor = None
     slot_mapping: torch.Tensor = None
 
 
 @dataclass
 class NPUMLADecodeMetadata(MLACommonDecodeMetadata):
     query_cumlens: torch.Tensor
+    _num_tokens: int = 0  # Python int for host-side indexing (avoids D2H sync during torch.compile)
+    _query_cumlens_list: list = None  # Host-side list for graph capture workspace alloc
+    _seq_lens_list: list = None  # Host-side list for graph capture workspace alloc
     mc2_mask: torch.Tensor = None
     slot_mapping: torch.Tensor = None
 
@@ -177,8 +180,11 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
     ) -> NPUMLADecodeMetadata:
         return NPUMLADecodeMetadata(
             block_table=block_table_tensor,
-            seq_lens=seq_lens_device.cpu().tolist(),
-            query_cumlens=query_start_loc_cpu[1:].tolist(),
+            seq_lens=seq_lens_device.to(torch.int64),
+            query_cumlens=query_start_loc_device[1:].to(torch.int64),
+            _num_tokens=int(query_start_loc_cpu[-1]),
+            _query_cumlens_list=query_start_loc_cpu[1:].tolist(),
+            _seq_lens_list=seq_lens_device.cpu().tolist(),
             dcp_tot_seq_lens=dcp_tot_seq_lens_device
         )
 
@@ -192,26 +198,26 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
         metadata.decode_threshold = self.reorder_batch_threshold
         if metadata.decode is not None and self.vllm_config.kv_transfer_config is not None:
             # for pd-mixed, TP is used, no need to use mc2_mask
-            metadata.decode.mc2_mask = self.generate_activate_mask(metadata.decode.query_cumlens[-1])
+            metadata.decode.mc2_mask = self.generate_activate_mask(metadata.decode._num_tokens)
         if metadata.decode is not None and hasattr(self, "sink_len") and self.sink_len > 0:
             # for static sink attention, we need to add the sink length to the seq_lens
             metadata.decode.sink_len = self.sink_len
-            metadata.decode.seq_lens = [self.sink_len if seq == 0 else seq for seq in metadata.decode.seq_lens]
+            metadata.decode.seq_lens = torch.where(metadata.decode.seq_lens == 0, self.sink_len, metadata.decode.seq_lens)
+            metadata.decode._seq_lens_list = [self.sink_len if s == 0 else s for s in metadata.decode._seq_lens_list]
         if metadata.prefill is not None:
             metadata.prefill.query_start_loc_list = metadata.prefill.query_start_loc.tolist()
-            metadata.prefill.query_cumlens = metadata.prefill.query_start_loc[1:].cpu().tolist()
+            metadata.prefill.query_cumlens = metadata.prefill.query_start_loc[1:].to(torch.int64)
             prefill_seq_lens = common_attn_metadata.seq_lens[
                 metadata.num_decodes : metadata.num_decodes + metadata.num_prefills
             ]
             if isinstance(prefill_seq_lens, torch.Tensor):
-                prefill_seq_lens = prefill_seq_lens.cpu().tolist()
+                prefill_seq_lens = prefill_seq_lens.to(device=self.device, dtype=torch.int64)
+            else:
+                prefill_seq_lens = torch.tensor(prefill_seq_lens, dtype=torch.int64, device=self.device)
             metadata.prefill.seq_lens = prefill_seq_lens
             if hasattr(self, "sink_len") and self.sink_len > 0:
                 metadata.prefill.sink_len = self.sink_len
-                metadata.prefill.seq_lens = [
-                    self.sink_len if seq == 0 else seq
-                    for seq in metadata.prefill.seq_lens
-                ]
+                metadata.prefill.seq_lens = torch.where(metadata.prefill.seq_lens == 0, self.sink_len, metadata.prefill.seq_lens)
         if self.dcp_world_size > 1:
             self.prepare_dcp_slots(metadata)
             self.prepare_dcp_ag_reorg(metadata)
@@ -640,7 +646,7 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             return q.view(N, -1, D).transpose(0, 1) # NTD -> TND
 
         # DCP does not yet support graph mode or sink attn
-        num_tokens = decode_meta.query_cumlens[-1]
+        num_tokens = decode_meta._num_tokens
         ql_nope = ql_nope[:num_tokens]
         q_pe = q_pe[:num_tokens]
 
@@ -713,7 +719,7 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
         # In graph/dummy-run mode, decode queries may be padded while
         # actual_seq_lengths still records real token count.
         # Keep query T aligned with actual_seq_lengths[-1] for TND kernels.
-        num_tokens = attn_metadata.decode.query_cumlens[-1]
+        num_tokens = attn_metadata.decode._num_tokens
         decode_ql_nope = decode_ql_nope[:num_tokens]
         decode_q_pe = decode_q_pe[:num_tokens]
         forward_context = get_forward_context()
@@ -746,11 +752,14 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             attn_output = torch.empty(attn_output_shape, dtype=decode_ql_nope.dtype, device=decode_ql_nope.device)
             softmax_lse = torch.empty(num_tokens, dtype=decode_ql_nope.dtype, device=decode_ql_nope.device)
             if forward_context.capturing:
+                capture_kwargs = kwargs.copy()
+                capture_kwargs["actual_seq_qlen"] = attn_metadata.decode._query_cumlens_list
+                capture_kwargs["actual_seq_kvlen"] = attn_metadata.decode._seq_lens_list
                 capture_multi_fia_sink_graph_size(
                     attn_output=attn_output,
                     softmax_lse=softmax_lse ,
                     num_tokens=num_tokens,
-                    const_args=kwargs,
+                    const_args=capture_kwargs,
                     layer_name=layer.layer_name,
                 )
                 o = attn_output.transpose(0, 1).contiguous()
@@ -787,11 +796,14 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
                 "sparse_mode":  sparse_mode
             }
             if forward_context.capturing:
+                capture_kwargs = kwargs.copy()
+                capture_kwargs["actual_seq_lengths"] = attn_metadata.decode._query_cumlens_list
+                capture_kwargs["actual_seq_lengths_kv"] = attn_metadata.decode._seq_lens_list
                 capture_multi_fia_graph_size(
                     attn_output=attn_output,
                     softmax_lse=softmax_lse ,
                     num_tokens=num_tokens,
-                    const_args=kwargs,
+                    const_args=capture_kwargs,
                     layer_name=layer.layer_name,
                 )
                 o = attn_output

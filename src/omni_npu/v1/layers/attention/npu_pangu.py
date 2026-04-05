@@ -950,7 +950,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         sink_k_pe = self.param_sink_k_pe.unsqueeze(1)
 
         query_cumlens = attn_metadata.decode.query_cumlens
-        num_actual_tokens = query_cumlens[-1]
+        num_actual_tokens = attn_metadata.decode._num_tokens
         kwargs = {
             "query": q_nope[:num_actual_tokens],
             "key": kv_cache[0],
@@ -991,14 +991,21 @@ class NPUPanguSparseAttention(torch.nn.Module):
             })
             forward_context = get_forward_context()
             if forward_context.capturing:
+                # Capture path: lists for seq lengths (avoids D2H sync during graph recording)
+                # Device tensors in kwargs are for eager path only
+                capture_kwargs = kwargs.copy()
+                capture_kwargs["actual_seq_qlen"] = attn_metadata.decode._query_cumlens_list
+                capture_kwargs["actual_seq_kvlen"] = attn_metadata.decode._seq_lens_list
                 capture_multi_fia_sink_graph_size(
                     attn_output=attn_output,
                     softmax_lse=softmax_lse,
                     num_tokens=num_tokens,
-                    const_args=kwargs,
-                    layer_name=f"{self.prefix}.attn", 
+                    const_args=capture_kwargs,
+                    layer_name=f"{self.prefix}.attn",
                 )
             else:
+                # Eager path: metadata provides device tensors directly
+                # (MLA MetadataBuilder keeps int64 tensors; no list->tensor needed)
                 attn_output[:, :num_actual_tokens] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
 
         attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank) 

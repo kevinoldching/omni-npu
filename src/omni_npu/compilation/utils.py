@@ -34,6 +34,7 @@ def capture_multi_fia_graph_size(
     num_tokens,
     const_args,
     layer_name,
+    workspace_const_args=None,
 ):
     graph_params = get_graph_params()
     stream = torch_npu.npu.current_stream()
@@ -44,8 +45,9 @@ def capture_multi_fia_graph_size(
 
     workspace = graph_params.workspaces.get(num_tokens)
     if workspace is None:
+        ws_args = workspace_const_args if workspace_const_args is not None else const_args
         workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-            **const_args
+            **ws_args
         )
         update_graph_params_workspaces(num_tokens, workspace)
             
@@ -71,6 +73,7 @@ def capture_multi_fia_v2_graph_size(
     num_tokens,
     const_args,
     layer_name,
+    workspace_const_args=None,
 ):
     graph_params = get_graph_params()
     stream = torch_npu.npu.current_stream()
@@ -81,8 +84,9 @@ def capture_multi_fia_v2_graph_size(
 
     workspace = graph_params.workspaces.get(num_tokens)
     if workspace is None:
+        ws_args = workspace_const_args if workspace_const_args is not None else const_args
         workspace = torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
-            **const_args
+            **ws_args
         )
         update_graph_params_workspaces(num_tokens, workspace)
             
@@ -109,6 +113,7 @@ def capture_multi_fia_sink_graph_size(
     num_tokens,
     const_args,
     layer_name,
+    workspace_const_args=None,
 ):
     graph_params = get_graph_params()
     stream = torch_npu.npu.current_stream()
@@ -119,8 +124,9 @@ def capture_multi_fia_sink_graph_size(
 
     workspace = graph_params.workspaces.get(num_tokens)
     if workspace is None:
+        ws_args = workspace_const_args if workspace_const_args is not None else const_args
         workspace = torch.ops.custom._npu_fused_infer_attention_sink_get_max_workspace(
-            **const_args
+            **ws_args
         )
         update_graph_params_workspaces(num_tokens, workspace)
             

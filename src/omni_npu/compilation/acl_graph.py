@@ -270,6 +270,20 @@ class ACLGraphWrapper:
             v = lst[-1]
         return (lst + [v] * (n - len(lst))) if len(lst) < n else lst[:n]
 
+    def _pad_tensor(self, t, n, v=None):
+        """Pad or truncate a 1-D tensor to length *n*, analogous to _pad_list."""
+        if t is None:
+            return None
+        length = t.numel()
+        if length == n:
+            return t.clone()
+        if v is None:
+            v = t[-1].item()
+        if length < n:
+            pad = torch.full((n - length,), v, dtype=t.dtype, device=t.device)
+            return torch.cat([t, pad])
+        return t[:n].clone()
+
     def _update_fia_params(self, forward_context, key):
         sink_len = None
         is_gqa = False
@@ -289,13 +303,21 @@ class ACLGraphWrapper:
         if aslkv is None:
             return asl, aslkv
         
-        if isinstance(aslkv, torch.Tensor):
-            return asl, aslkv
-        
         batch_descriptor = forward_context.batch_descriptor
         padding_lens = batch_descriptor.num_reqs
         if padding_lens is None:
             padding_lens = min(self.vllm_config.scheduler_config.max_num_seqs, batch_descriptor.num_tokens)
+
+        if isinstance(aslkv, torch.Tensor):
+            # Tensor path: pad using tensor ops (MLA MetadataBuilder now keeps device tensors)
+            asl = self._pad_tensor(asl, padding_lens)
+            aslkv = self._pad_tensor(aslkv, padding_lens, 0)
+            if sink_len is None and (aslkv[-1].item() != 0 or (not is_gqa)):
+                aslkv[-1] += batch_descriptor.num_tokens - asl[-1]
+            asl[-1] = batch_descriptor.num_tokens
+            return asl, aslkv
+
+        # List path (original)
         asl = self._pad_list(asl, padding_lens) # padding asl to match gear
         aslkv = self._pad_list(aslkv, padding_lens, 0) # padding aslkv to match gear
         if sink_len is None and (aslkv[-1] != 0 or (not is_gqa)):
@@ -335,6 +357,11 @@ class ACLGraphWrapper:
                     actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
                     if actual_seq_len_kv is None:
                         raise RuntimeError(f"kv length is None. {(forward_context.attn_metadata[key] is None)=}")
+                    # Convert list to tensor for graph mode (required for future tiling on AI_CPU)
+                    if isinstance(actual_seq_len, list):
+                        actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device=query.device)
+                    if isinstance(actual_seq_len_kv, list):
+                        actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
                     torch.npu.graph_task_update_begin(update_stream, handle)
                     torch_npu.npu_fused_infer_attention_score.out(
@@ -376,6 +403,11 @@ class ACLGraphWrapper:
                     actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
                     if actual_seq_len_kv is None:
                         raise RuntimeError(f"kv length is None. {(forward_context.attn_metadata[key] is None)=}")
+                    # Convert list to tensor for graph mode (required for future tiling on AI_CPU)
+                    if isinstance(actual_seq_len, list):
+                        actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device=query.device)
+                    if isinstance(actual_seq_len_kv, list):
+                        actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
                     torch.npu.graph_task_update_begin(update_stream, handle)
                     torch_npu.npu_fused_infer_attention_score_v2.out(
@@ -420,6 +452,11 @@ class ACLGraphWrapper:
                     actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
                     if actual_seq_len_kv is None:
                         raise RuntimeError(f"kv length is None. {(forward_context.attn_metadata[key] is None)=}")
+                    # Convert list to tensor for graph mode (required for future tiling on AI_CPU)
+                    if isinstance(actual_seq_len, list):
+                        actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device=query.device)
+                    if isinstance(actual_seq_len_kv, list):
+                        actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
                     torch.npu.graph_task_update_begin(update_stream, handle)
                     torch.ops.custom.npu_fused_infer_attention_sink.out(
@@ -454,11 +491,13 @@ class ACLGraphWrapper:
             key: metadata
             for key, metadata in forward_context.attn_metadata.items()
             if hasattr(metadata, "decode") and metadata.decode \
-                and hasattr(metadata.decode, "seq_lens") and isinstance(metadata.decode.seq_lens, list)
+                and hasattr(metadata.decode, "seq_lens") and metadata.decode.seq_lens is not None
         }
         graph_params = get_graph_params()
         with torch.npu.stream(update_stream):
             for key in attn_metadata:
+                if key not in graph_params.attn_params.get(runtime_shape, {}):
+                    continue  # DSA layers do not use FIA task groups
                 param = graph_params.attn_params[runtime_shape][key]
                 handle = graph_params.handles[runtime_shape][key]
                 event = graph_params.events[runtime_shape][key]
@@ -487,6 +526,11 @@ class ACLGraphWrapper:
                     actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
                     if actual_seq_len_kv is None:
                         raise RuntimeError(f"kv length is None. {(forward_context.attn_metadata[key] is None)=}")
+                    # Convert list to tensor for graph mode (required for future tiling on AI_CPU)
+                    if isinstance(actual_seq_len, list):
+                        actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device=query.device)
+                    if isinstance(actual_seq_len_kv, list):
+                        actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
                     torch.npu.graph_task_update_begin(update_stream, handle)
                     torch_npu.npu_fused_infer_attention_score.out(
@@ -545,6 +589,11 @@ class ACLGraphWrapper:
                     actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
                     if actual_seq_len_kv is None:
                         raise RuntimeError(f"kv length is None. {(forward_context.attn_metadata[key] is None)=}")
+                    # Convert list to tensor for graph mode (required for future tiling on AI_CPU)
+                    if isinstance(actual_seq_len, list):
+                        actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device=query.device)
+                    if isinstance(actual_seq_len_kv, list):
+                        actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
                     torch.npu.graph_task_update_begin(update_stream, handle)
                     torch.ops.custom.npu_fused_infer_attention_sink.out(
