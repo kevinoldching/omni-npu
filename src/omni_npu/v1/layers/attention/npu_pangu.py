@@ -1451,6 +1451,26 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "value_sink": sink_v,
                 "key_rope_sink": sink_k_pe,
             }
+            meta_data_args = {
+                "num_heads_q": self.num_local_heads,
+                "num_heads_kv": self.num_local_heads,
+                "head_dim_qk": q_nope.shape[-1],
+                "head_dim_v": v.shape[-1],
+                "actual_seq_lengths": attn_metadata.prefill.query_cumlens,
+                "actual_seq_lengths_kv": attn_metadata.prefill.query_cumlens,
+                "batch_size": q_nope.shape[0],
+                "sparse_mode": 4,
+                "pre_tokens": self.sliding_window - 1,
+                "next_tokens": 0,
+                "input_layout": "TND",
+                "input_layout_kv": "TND",
+                "sink_num": 0,
+                "rope_head_dim": q_pe.shape[-1],
+                "k_sink_num": sink_k_nope.shape[0],
+                "block_size": self.block_size,
+            }
+            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+            kwargs["meta_data"] = meta_data
             attn_output = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
 
         return attn_output.view(-1, self.num_local_heads * self.v_head_dim)
