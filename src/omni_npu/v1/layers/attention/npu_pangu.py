@@ -989,6 +989,24 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "actual_seq_kvlen": attn_metadata.decode.seq_lens,
                 "softmax_scale": self.scaling,
             })
+            meta_data_args = {
+                "num_heads_q": self.num_local_heads,
+                "num_heads_kv": 1,
+                "head_dim_qk": q_nope.shape[-1],
+                "head_dim_v": kv_cache[0].shape[-1],
+                "actual_seq_lengths": query_cumlens,
+                "actual_seq_lengths_kv": attn_metadata.decode.seq_lens,
+                "batch_size": q_nope[:num_actual_tokens].shape[0],
+                "sparse_mode": 4,
+                "pre_tokens": self.sliding_window - 1,
+                "next_tokens": 0,
+                "input_layout": "TND",
+                "input_layout_kv": "BnBsH",
+                "sink_num": 0,
+                "rope_head_dim": q_pe.shape[-1],
+                "k_sink_num": sink_k_nope.shape[0],
+                "block_size": self.block_size,
+            }
             forward_context = get_forward_context()
             if forward_context.capturing:
                 # Capture path: lists for seq lengths (avoids D2H sync during graph recording)
@@ -1002,10 +1020,12 @@ class NPUPanguSparseAttention(torch.nn.Module):
                     num_tokens=num_tokens,
                     const_args=capture_kwargs,
                     layer_name=f"{self.prefix}.attn",
+                    meta_data_const_args=meta_data_args,
                 )
             else:
-                # Eager path: metadata provides device tensors directly
-                # (MLA MetadataBuilder keeps int64 tensors; no list->tensor needed)
+                # Eager path: generate metadata then call operator
+                meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+                kwargs["meta_data"] = meta_data
                 attn_output[:, :num_actual_tokens] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
 
         attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank) 

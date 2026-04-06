@@ -751,6 +751,24 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             attn_output_shape = (num_tokens, query_heads, self.kv_lora_rank)
             attn_output = torch.empty(attn_output_shape, dtype=decode_ql_nope.dtype, device=decode_ql_nope.device)
             softmax_lse = torch.empty(num_tokens, dtype=decode_ql_nope.dtype, device=decode_ql_nope.device)
+            meta_data_args = {
+                "num_heads_q": query_heads,
+                "num_heads_kv": 1,
+                "head_dim_qk": decode_ql_nope.shape[-1],
+                "head_dim_v": kv_cache[0].shape[-1],
+                "actual_seq_lengths": attn_metadata.decode.query_cumlens,
+                "actual_seq_lengths_kv": attn_metadata.decode.seq_lens,
+                "batch_size": num_tokens,
+                "sparse_mode": 4,
+                "pre_tokens": window_size,
+                "next_tokens": 0,
+                "input_layout": "TND",
+                "input_layout_kv": "BnBsH",
+                "sink_num": self.sink_len,
+                "rope_head_dim": decode_q_pe.shape[-1],
+                "k_sink_num": 0,
+                "block_size": 128,
+            }
             if forward_context.capturing:
                 capture_kwargs = kwargs.copy()
                 capture_kwargs["actual_seq_qlen"] = attn_metadata.decode._query_cumlens_list
@@ -761,9 +779,12 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
                     num_tokens=num_tokens,
                     const_args=capture_kwargs,
                     layer_name=layer.layer_name,
+                    meta_data_const_args=meta_data_args,
                 )
                 o = attn_output.transpose(0, 1).contiguous()
             else:
+                meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+                kwargs["meta_data"] = meta_data
                 o = torch.ops.custom.npu_fused_infer_attention_sink(
                     **kwargs
                 )[0].transpose(0, 1).contiguous() # TND -> NTD

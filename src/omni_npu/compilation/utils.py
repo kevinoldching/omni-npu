@@ -114,6 +114,7 @@ def capture_multi_fia_sink_graph_size(
     const_args,
     layer_name,
     workspace_const_args=None,
+    meta_data_const_args=None,
 ):
     graph_params = get_graph_params()
     stream = torch_npu.npu.current_stream()
@@ -136,11 +137,23 @@ def capture_multi_fia_sink_graph_size(
         "attn_output": weak_ref_tensors(attn_output),
         "softmax_lse": weak_ref_tensors(softmax_lse),
     })
+    # Store non-tensor metadata args for replay reconstruction
+    if meta_data_const_args is not None:
+        meta_data_scalar_args = {
+            k: v for k, v in meta_data_const_args.items()
+            if not isinstance(v, torch.Tensor)
+        }
+        local_const_args["meta_data_scalar_args"] = meta_data_scalar_args
     
     adjust_fia_graph_params_ref(local_const_args)
     graph_params.attn_params[num_tokens][layer_name] = local_const_args
 
     torch.npu.graph_task_group_begin(stream)
+    if meta_data_const_args is not None:
+        meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
+            **meta_data_const_args
+        )
+        const_args = {**const_args, "meta_data": meta_data}
     torch.ops.custom.npu_fused_infer_attention_sink.out(
         **const_args, workspace=workspace, out=[attn_output, softmax_lse]
     )
