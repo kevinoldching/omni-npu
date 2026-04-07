@@ -171,7 +171,17 @@ class ACLGraphWrapper:
             # matches. This enables properly dispatching to the correct
             # CUDAGraphWrapper when nesting multiple instances with different
             # runtime modes.
-            return self.runnable(*args, **kwargs)
+            _result = self.runnable(*args, **kwargs)
+            # === DEBUG: eager mode model-level input/output ===
+            if torch.npu.current_device() == 0:
+                _in = args[0] if len(args) > 0 and isinstance(args[0], torch.Tensor) else None
+                if _in is not None:
+                    print(f"[MODEL-EAGER][R0] input[:6]={_in.flatten()[:6].tolist()}")
+                if isinstance(_result, torch.Tensor):
+                    print(f"[MODEL-EAGER][R0] output[:6]={_result.flatten()[:6].tolist()}")
+                elif isinstance(_result, (tuple, list)) and len(_result) > 0:
+                    print(f"[MODEL-EAGER][R0] output[:6]={_result[0].flatten()[:6].tolist()}")
+            return _result
 
         if batch_descriptor not in self.concrete_aclgraph_entries:
             # create a new entry for this batch descriptor
@@ -253,12 +263,21 @@ class ACLGraphWrapper:
 
         logger.debug(f"<<< Replaying aclgraph, {batch_descriptor=}, {aslkv=}")
 
+        # === DEBUG: graph mode model-level input ===
+        if torch.npu.current_device() == 0:
+            _in = args[0] if len(args) > 0 and isinstance(args[0], torch.Tensor) else None
+            if _in is not None:
+                print(f"[MODEL-GRAPH][R0] input[:6]={_in.flatten()[:6].tolist()}")
+
         entry.aclgraph.replay()
 
-        # === DEBUG: log model output after replay ===
-        _rank = torch.npu.current_device()
-        if entry.output is not None and hasattr(entry.output, 'flatten'):
-            print(f"[REPLAY][R{_rank}] output[:6]={entry.output.flatten()[:6].tolist()}")
+        # === DEBUG: graph mode model-level output ===
+        if torch.npu.current_device() == 0:
+            torch.npu.synchronize()
+            if isinstance(entry.output, torch.Tensor):
+                print(f"[MODEL-GRAPH][R0] output[:6]={entry.output.flatten()[:6].tolist()}")
+            elif isinstance(entry.output, (tuple, list)) and len(entry.output) > 0:
+                print(f"[MODEL-GRAPH][R0] output[:6]={entry.output[0].flatten()[:6].tolist()}")
 
         # Update graph CPU inputs (DeepSeek V4 approach):
         # cpu_update_input updates AICPU host inputs by parameter name.
@@ -277,8 +296,9 @@ class ACLGraphWrapper:
                     aslkv_for_update = aslkv_for_update.tolist()
                 asl_for_update = self._pad_list(asl_for_update, batch_descriptor.num_tokens)
                 aslkv_for_update = self._pad_list(aslkv_for_update, batch_descriptor.num_tokens, 0)
-                _rank = torch.npu.current_device()
-                print(f"[CPU-UPDATE][R{_rank}] asl={asl_for_update[:3]} aslkv={aslkv_for_update[:3]}")
+                # === DEBUG: cpu_update_input values ===
+                if torch.npu.current_device() == 0:
+                    print(f"[CPU-UPDATE][R0] asl={asl_for_update[:3]} aslkv={aslkv_for_update[:3]}")
                 entry.aclgraph.update(cpu_update_input=[{
                     "actual_seq_lengths": asl_for_update,
                     "actual_seq_lengths_kv": aslkv_for_update,
