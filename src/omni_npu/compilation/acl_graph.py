@@ -474,7 +474,7 @@ class ACLGraphWrapper:
                         out_extra_kwargs["workspace"] = workspace
 
                     torch.npu.graph_task_update_begin(update_stream, handle)
-                    result = torch.ops.custom.npu_fused_infer_attention_sink(
+                    torch.ops.custom.npu_fused_infer_attention_sink(
                         query=query,
                         key=key_cache,
                         value=value,
@@ -493,8 +493,6 @@ class ACLGraphWrapper:
                         block_size=block_size,
                         **out_extra_kwargs,
                     )
-                    attn_output.copy_(result[0])
-                    softmax_lse.copy_(result[1])
                     torch.npu.graph_task_update_end(update_stream)
                     event.record(update_stream)
                 else:
@@ -625,7 +623,7 @@ class ACLGraphWrapper:
 
                     workspace = graph_params.workspaces.get(runtime_shape)
                     torch.npu.graph_task_update_begin(update_stream, handle)
-                    result = torch.ops.custom.npu_fused_infer_attention_sink(
+                    torch.ops.custom.npu_fused_infer_attention_sink(
                         query=query,
                         key=key_cache,
                         value=value,
@@ -647,8 +645,6 @@ class ACLGraphWrapper:
                         **meta_data_kwargs,
                         **sink_kwargs,
                     )
-                    attn_output.copy_(result[0])
-                    softmax_lse.copy_(result[1])
                     torch.npu.graph_task_update_end(update_stream)
                     event.record(update_stream)
                 else:
