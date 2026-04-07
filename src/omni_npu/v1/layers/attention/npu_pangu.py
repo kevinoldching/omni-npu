@@ -1009,11 +1009,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             }
             forward_context = get_forward_context()
             if forward_context.capturing:
-                # Capture path: lists for seq lengths (avoids D2H sync during graph recording)
-                # Device tensors in kwargs are for eager path only
                 capture_kwargs = kwargs.copy()
-                capture_kwargs["actual_seq_qlen"] = attn_metadata.decode._query_cumlens_list
-                capture_kwargs["actual_seq_kvlen"] = attn_metadata.decode._seq_lens_list
                 capture_multi_fia_sink_graph_size(
                     attn_output=attn_output,
                     softmax_lse=softmax_lse,
