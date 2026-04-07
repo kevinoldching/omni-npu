@@ -255,6 +255,11 @@ class ACLGraphWrapper:
 
         entry.aclgraph.replay()
 
+        # === DEBUG: log model output after replay ===
+        _rank = torch.npu.current_device()
+        if entry.output is not None and hasattr(entry.output, 'flatten'):
+            print(f"[REPLAY][R{_rank}] output[:6]={entry.output.flatten()[:6].tolist()}")
+
         # Update graph CPU inputs (DeepSeek V4 approach):
         # cpu_update_input updates AICPU host inputs by parameter name.
         if self.vllm_config.model_config.use_mla:
@@ -272,6 +277,8 @@ class ACLGraphWrapper:
                     aslkv_for_update = aslkv_for_update.tolist()
                 asl_for_update = self._pad_list(asl_for_update, batch_descriptor.num_tokens)
                 aslkv_for_update = self._pad_list(aslkv_for_update, batch_descriptor.num_tokens, 0)
+                _rank = torch.npu.current_device()
+                print(f"[CPU-UPDATE][R{_rank}] asl={asl_for_update[:3]} aslkv={aslkv_for_update[:3]}")
                 entry.aclgraph.update(cpu_update_input=[{
                     "actual_seq_lengths": asl_for_update,
                     "actual_seq_lengths_kv": aslkv_for_update,

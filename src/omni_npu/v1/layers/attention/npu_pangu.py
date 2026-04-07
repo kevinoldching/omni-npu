@@ -1023,6 +1023,15 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
                 kwargs["meta_data"] = meta_data
                 attn_output[:, :num_actual_tokens] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
+                # === DEBUG: eager mode logging for first SWA layer ===
+                if "layers.1." in self.prefix:
+                    _rank = torch.npu.current_device()
+                    _qlen = kwargs["actual_seq_qlen"]
+                    _kvlen = kwargs["actual_seq_kvlen"]
+                    _qlen_v = _qlen.tolist() if isinstance(_qlen, torch.Tensor) else _qlen
+                    _kvlen_v = _kvlen.tolist() if isinstance(_kvlen, torch.Tensor) else _kvlen
+                    print(f"[EAGER][R{_rank}][L1] qlen={_qlen_v[:3]} kvlen={_kvlen_v[:3]}")
+                    print(f"[EAGER][R{_rank}][L1] attn_out[:4]={attn_output.flatten()[:4].tolist()}")
 
 
         attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank) 
