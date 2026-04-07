@@ -259,6 +259,21 @@ class ACLGraphWrapper:
 
         entry.aclgraph.replay()
 
+        # === DEBUG: POST-replay check - did the graph overwrite our persistent tensors? ===
+        if self.vllm_config.model_config.use_mla:
+            _gp = get_graph_params()
+            _rt = batch_descriptor.num_tokens
+            for _k, _p in _gp.attn_params.get(_rt, {}).items():
+                if "layers.1." in _k and "_persistent_seq_qlen" in _p:
+                    print(f"[GRAPH-POST][L1] qlen={_p['_persistent_seq_qlen'].tolist()}")
+                    print(f"[GRAPH-POST][L1] kvlen={_p['_persistent_seq_kvlen'].tolist()}")
+                    print(f"[GRAPH-POST][L1] meta[:8]={_p['_persistent_meta_data'].flatten()[:8].tolist()}")
+                    # Read attention output (weak ref)
+                    _ao = _p.get("attn_output")
+                    if _ao is not None and hasattr(_ao, 'flatten'):
+                        print(f"[GRAPH-POST][L1] attn_out[:4]={_ao.flatten()[:4].tolist()}")
+                    break
+
         # Update graph CPU inputs for next replay (like deepseek_v4 approach)
         if self.vllm_config.model_config.use_mla:
             first_metadata = None
@@ -343,6 +358,11 @@ class ACLGraphWrapper:
             # Update persistent input tensors in-place
             param["_persistent_seq_qlen"].copy_(actual_seq_len)
             param["_persistent_seq_kvlen"].copy_(actual_seq_len_kv)
+            # === DEBUG: graph mode PRE-replay logging ===
+            if "layers.1." in key:
+                _qlen_v = param["_persistent_seq_qlen"].tolist()
+                _kvlen_v = param["_persistent_seq_kvlen"].tolist()
+                print(f"[GRAPH-PRE][L1] qlen={_qlen_v} kvlen={_kvlen_v}")
             # Recompute metadata using PERSISTENT tensors so embedded device
             # addresses point to long-lived memory (not freed temporaries)
             meta_data_scalar_args = param.get("meta_data_scalar_args")
@@ -354,6 +374,9 @@ class ACLGraphWrapper:
                     **meta_data_args
                 )
                 param["_persistent_meta_data"].copy_(new_meta_data)
+                # === DEBUG: log metadata written to persistent tensor ===
+                if "layers.1." in key:
+                    print(f"[GRAPH-PRE][L1] meta_written[:8]={new_meta_data.flatten()[:8].tolist()}")
         torch.npu.current_stream().synchronize()
 
     def _update_fia_params(self, forward_context, key):
