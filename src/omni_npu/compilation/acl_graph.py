@@ -458,23 +458,22 @@ class ACLGraphWrapper:
                     if isinstance(actual_seq_len_kv, list):
                         actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
-                    # Rebuild metadata with updated seq lengths if captured with metadata
+                    # Rebuild metadata with updated seq lengths before update block
                     out_extra_kwargs = {}
                     meta_data_scalar_args = param.get("meta_data_scalar_args")
                     if meta_data_scalar_args is not None:
                         meta_data_args = meta_data_scalar_args.copy()
                         meta_data_args["actual_seq_lengths"] = actual_seq_len
                         meta_data_args["actual_seq_lengths_kv"] = actual_seq_len_kv
-
-                    torch.npu.graph_task_update_begin(update_stream, handle)
-                    if meta_data_scalar_args is not None:
                         meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
                             **meta_data_args
                         )
                         out_extra_kwargs["meta_data"] = meta_data
                     workspace = graph_params.workspaces.get(runtime_shape)
-                    if workspace is not None:
-                        out_extra_kwargs["workspace"] = workspace
+                    out_extra_kwargs["workspace"] = workspace if workspace is not None else torch.empty(
+                        0, dtype=torch.uint8, device=query.device)
+
+                    torch.npu.graph_task_update_begin(update_stream, handle)
                     torch.ops.custom.npu_fused_infer_attention_sink.out(
                         query,
                         key_cache,

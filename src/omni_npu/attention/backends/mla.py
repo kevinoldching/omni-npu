@@ -181,7 +181,7 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
         return NPUMLADecodeMetadata(
             block_table=block_table_tensor,
             seq_lens=seq_lens_device.to(torch.int64),
-            query_cumlens=query_start_loc_device[1:].to(torch.int64),
+            query_cumlens=query_start_loc_device[1:].to(torch.int64).clone(),
             _num_tokens=int(query_start_loc_cpu[-1]),
             _query_cumlens_list=query_start_loc_cpu[1:].tolist(),
             _seq_lens_list=seq_lens_device.cpu().tolist(),
@@ -206,12 +206,12 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
             metadata.decode._seq_lens_list = [self.sink_len if s == 0 else s for s in metadata.decode._seq_lens_list]
         if metadata.prefill is not None:
             metadata.prefill.query_start_loc_list = metadata.prefill.query_start_loc.tolist()
-            metadata.prefill.query_cumlens = metadata.prefill.query_start_loc[1:].to(torch.int64)
+            metadata.prefill.query_cumlens = metadata.prefill.query_start_loc[1:].to(torch.int64).clone()
             prefill_seq_lens = common_attn_metadata.seq_lens[
                 metadata.num_decodes : metadata.num_decodes + metadata.num_prefills
             ]
             if isinstance(prefill_seq_lens, torch.Tensor):
-                prefill_seq_lens = prefill_seq_lens.to(device=self.device, dtype=torch.int64)
+                prefill_seq_lens = prefill_seq_lens.to(device=self.device, dtype=torch.int64).clone()
             else:
                 prefill_seq_lens = torch.tensor(prefill_seq_lens, dtype=torch.int64, device=self.device)
             metadata.prefill.seq_lens = prefill_seq_lens
