@@ -253,29 +253,10 @@ class ACLGraphWrapper:
 
         logger.debug(f"<<< Replaying aclgraph, {batch_descriptor=}, {aslkv=}")
 
-        # Update persistent tensors for sink layers before replay
-        if self.vllm_config.model_config.use_mla:
-            self._pre_update_persistent_sink_params(forward_context, batch_descriptor.num_tokens)
-
         entry.aclgraph.replay()
 
-        # === DEBUG: POST-replay check - did the graph overwrite our persistent tensors? ===
-        if self.vllm_config.model_config.use_mla:
-            _rank = torch.npu.current_device()
-            _gp = get_graph_params()
-            _rt = batch_descriptor.num_tokens
-            for _k, _p in _gp.attn_params.get(_rt, {}).items():
-                if "layers.1." in _k and "_persistent_seq_qlen" in _p:
-                    print(f"[GRAPH-POST][R{_rank}][L1] qlen={_p['_persistent_seq_qlen'].tolist()}")
-                    print(f"[GRAPH-POST][R{_rank}][L1] kvlen={_p['_persistent_seq_kvlen'].tolist()}")
-                    print(f"[GRAPH-POST][R{_rank}][L1] meta[:8]={_p['_persistent_meta_data'].flatten()[:8].tolist()}")
-                    # Read attention output (weak ref)
-                    _ao = _p.get("attn_output")
-                    if _ao is not None and hasattr(_ao, 'flatten'):
-                        print(f"[GRAPH-POST][R{_rank}][L1] attn_out[:4]={_ao.flatten()[:4].tolist()}")
-                    break
-
-        # Update graph CPU inputs for next replay (like deepseek_v4 approach)
+        # Update graph CPU inputs (DeepSeek V4 approach):
+        # cpu_update_input updates AICPU host inputs by parameter name.
         if self.vllm_config.model_config.use_mla:
             first_metadata = None
             for metadata in forward_context.attn_metadata.values():
@@ -294,6 +275,8 @@ class ACLGraphWrapper:
                 entry.aclgraph.update(cpu_update_input=[{
                     "actual_seq_lengths": asl_for_update,
                     "actual_seq_lengths_kv": aslkv_for_update,
+                    "actual_seq_qlen": asl_for_update,
+                    "actual_seq_kvlen": aslkv_for_update,
                 }])
 
         # Updates after replay to improve performance, temporal ordering ensured via inter-stream events.
@@ -325,62 +308,6 @@ class ACLGraphWrapper:
             pad = torch.full((n - length,), v, dtype=t.dtype, device=t.device)
             return torch.cat([t, pad])
         return t[:n].clone()
-
-    def _pre_update_persistent_sink_params(self, forward_context, runtime_shape):
-        """Update persistent tensors for sink layers before graph replay.
-
-        Sink layers with the new operator package use persistent tensors
-        instead of task groups (no .out() available). We update their
-        seq_lens and metadata in-place on the default stream before
-        replay() so the graph operator reads current values.
-        """
-        if forward_context.attn_metadata is None:
-            return
-        attn_metadata = {
-            key: metadata
-            for key, metadata in forward_context.attn_metadata.items()
-            if hasattr(metadata, "decode") and metadata.decode
-                and hasattr(metadata.decode, "seq_lens") and metadata.decode.seq_lens is not None
-        }
-        graph_params = get_graph_params()
-        for key in attn_metadata:
-            if key not in graph_params.attn_params.get(runtime_shape, {}):
-                continue
-            param = graph_params.attn_params[runtime_shape][key]
-            if "_persistent_seq_qlen" not in param:
-                continue
-            actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
-            if actual_seq_len_kv is None:
-                continue
-            if isinstance(actual_seq_len, list):
-                actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device="npu")
-            if isinstance(actual_seq_len_kv, list):
-                actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device="npu")
-            # Update persistent input tensors in-place
-            param["_persistent_seq_qlen"].copy_(actual_seq_len)
-            param["_persistent_seq_kvlen"].copy_(actual_seq_len_kv)
-            # === DEBUG: graph mode PRE-replay logging ===
-            if "layers.1." in key:
-                _rank = torch.npu.current_device()
-                _qlen_v = param["_persistent_seq_qlen"].tolist()
-                _kvlen_v = param["_persistent_seq_kvlen"].tolist()
-                print(f"[GRAPH-PRE][R{_rank}][L1] qlen={_qlen_v} kvlen={_kvlen_v}")
-            # Recompute metadata using PERSISTENT tensors so embedded device
-            # addresses point to long-lived memory (not freed temporaries)
-            meta_data_scalar_args = param.get("meta_data_scalar_args")
-            if meta_data_scalar_args is not None:
-                meta_data_args = meta_data_scalar_args.copy()
-                meta_data_args["actual_seq_lengths"] = param["_persistent_seq_qlen"]
-                meta_data_args["actual_seq_lengths_kv"] = param["_persistent_seq_kvlen"]
-                new_meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
-                    **meta_data_args
-                )
-                param["_persistent_meta_data"].copy_(new_meta_data)
-                # === DEBUG: log metadata written to persistent tensor ===
-                if "layers.1." in key:
-                    _rank = torch.npu.current_device()
-                    print(f"[GRAPH-PRE][R{_rank}][L1] meta_written[:8]={new_meta_data.flatten()[:8].tolist()}")
-        torch.npu.current_stream().synchronize()
 
     def _update_fia_params(self, forward_context, key):
         sink_len = None
@@ -435,9 +362,6 @@ class ACLGraphWrapper:
         with torch.npu.stream(update_stream):
             for key in attn_keys:
                 param = graph_params.attn_params[runtime_shape][key]
-                # Skip persistent tensor layers (updated before replay, no task group)
-                if "_persistent_seq_qlen" in param:
-                    continue
                 handle = graph_params.handles[runtime_shape][key]
                 event = graph_params.events[runtime_shape][key]
                 op_name = param["op_name"]
@@ -534,9 +458,6 @@ class ACLGraphWrapper:
                     torch.npu.graph_task_update_end(update_stream)
                     event.record(update_stream)
                 elif op_name == "npu_fused_infer_attention_sink":
-                    # Skip persistent tensor layers (updated before replay)
-                    if "_persistent_seq_qlen" in param:
-                        continue
                     query = param["query"]
                     key_cache = param["key"]
                     value = param["value"]
@@ -621,9 +542,6 @@ class ACLGraphWrapper:
                 if key not in graph_params.attn_params.get(runtime_shape, {}):
                     continue  # DSA layers do not use FIA task groups
                 param = graph_params.attn_params[runtime_shape][key]
-                # Skip persistent tensor layers (updated before replay, no task group)
-                if "_persistent_seq_qlen" in param:
-                    continue
                 handle = graph_params.handles[runtime_shape][key]
                 event = graph_params.events[runtime_shape][key]
                 op_name = param["op_name"]
@@ -685,9 +603,6 @@ class ACLGraphWrapper:
                     torch.npu.graph_task_update_end(update_stream)
                     event.record(update_stream)
                 elif op_name == "npu_fused_infer_attention_sink":
-                    # Skip persistent tensor layers (updated before replay)
-                    if "_persistent_seq_qlen" in param:
-                        continue
                     query = param["query"]
                     key_cache = param["key"]
                     value = param["value"]
@@ -723,6 +638,17 @@ class ACLGraphWrapper:
                         actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
                     workspace = graph_params.workspaces.get(runtime_shape)
+                    meta_data_kwargs = {}
+                    meta_data_scalar_args = param.get("meta_data_scalar_args")
+                    if meta_data_scalar_args is not None:
+                        meta_data_args = meta_data_scalar_args.copy()
+                        meta_data_args["actual_seq_lengths"] = actual_seq_len
+                        meta_data_args["actual_seq_lengths_kv"] = actual_seq_len_kv
+                        meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
+                            **meta_data_args
+                        )
+                        meta_data_kwargs["meta_data"] = meta_data
+
                     torch.npu.graph_task_update_begin(update_stream, handle)
                     update_result = torch.ops.custom.npu_fused_infer_attention_sink(
                         query=query,

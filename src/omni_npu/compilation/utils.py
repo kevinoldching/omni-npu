@@ -120,52 +120,15 @@ def capture_multi_fia_sink_graph_size(
     stream = torch_npu.npu.current_stream()
 
     if meta_data_const_args is not None:
-        # New operator package: no .out() overload available.
-        # Use persistent tensors instead of task groups so the graph
-        # operator always reads from fixed addresses that we update
-        # in-place before each replay().
-
-        # Create persistent copies for dynamic inputs
-        persistent_seq_qlen = const_args["actual_seq_qlen"].clone()
-        persistent_seq_kvlen = const_args["actual_seq_kvlen"].clone()
-
-        # Compute metadata using PERSISTENT tensors so embedded device
-        # addresses point to long-lived memory (not temporaries)
-        capture_meta_args = dict(meta_data_const_args)
-        capture_meta_args["actual_seq_lengths"] = persistent_seq_qlen
-        capture_meta_args["actual_seq_lengths_kv"] = persistent_seq_kvlen
+        # DeepSeek V4 approach: call operators normally during capture.
+        # With auto_dispatch_capture=True on the graph, cpu_update_input
+        # after replay() updates AICPU host inputs by parameter name.
+        # No persistent tensors, no task groups needed.
         meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
-            **capture_meta_args
+            **meta_data_const_args
         )
-        persistent_meta_data = meta_data.clone()
-
-        # Build operator kwargs with persistent tensors
-        out_kwargs = dict(const_args)
-        out_kwargs["actual_seq_qlen"] = persistent_seq_qlen
-        out_kwargs["actual_seq_kvlen"] = persistent_seq_kvlen
-        out_kwargs["meta_data"] = persistent_meta_data
-
-        # Store params (adjust first, then add persistent refs to avoid weak-ref)
-        local_const_args = const_args.copy()
-        local_const_args.update({
-            "op_name": "npu_fused_infer_attention_sink",
-            "attn_output": weak_ref_tensors(attn_output),
-            "softmax_lse": weak_ref_tensors(softmax_lse),
-        })
-        meta_data_scalar_args = {
-            k: v for k, v in meta_data_const_args.items()
-            if not isinstance(v, torch.Tensor)
-        }
-        local_const_args["meta_data_scalar_args"] = meta_data_scalar_args
-        adjust_fia_graph_params_ref(local_const_args)
-        # Add persistent refs AFTER adjust so they won't be weak-reffed
-        local_const_args["_persistent_seq_qlen"] = persistent_seq_qlen
-        local_const_args["_persistent_seq_kvlen"] = persistent_seq_kvlen
-        local_const_args["_persistent_meta_data"] = persistent_meta_data
-        graph_params.attn_params[num_tokens][layer_name] = local_const_args
-
-        # Operator call captured in graph (no task group, no event)
-        result = torch.ops.custom.npu_fused_infer_attention_sink(**out_kwargs)
+        const_args["meta_data"] = meta_data
+        result = torch.ops.custom.npu_fused_infer_attention_sink(**const_args)
         attn_output.copy_(result[0])
 
     else:
