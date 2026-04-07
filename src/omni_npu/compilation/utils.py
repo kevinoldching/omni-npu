@@ -137,7 +137,7 @@ def capture_multi_fia_sink_graph_size(
         meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
             **capture_meta_args
         )
-        persistent_meta_data = meta_data
+        persistent_meta_data = meta_data.clone()
 
         # Build operator kwargs with persistent tensors
         out_kwargs = dict(const_args)
