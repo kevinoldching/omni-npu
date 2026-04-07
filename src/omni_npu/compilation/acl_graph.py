@@ -174,8 +174,11 @@ class ACLGraphWrapper:
             _result = self.runnable(*args, **kwargs)
             # === DEBUG: eager mode model-level input/output ===
             if torch.npu.current_device() == 0:
-                _in = args[0] if len(args) > 0 and isinstance(args[0], torch.Tensor) else None
-                if _in is not None:
+                _in = args[0] if len(args) > 0 and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states") if kwargs else None
+                if _in is None:
+                    _keys = list(kwargs.keys())[:3] if kwargs else []
+                    print(f"[DEBUG][R0] args_len={len(args)} kwargs_keys={_keys}")
+                if _in is not None and isinstance(_in, torch.Tensor):
                     print(f"[MODEL-EAGER][R0] input[:6]={_in.flatten()[:6].tolist()}")
                 if isinstance(_result, torch.Tensor):
                     print(f"[MODEL-EAGER][R0] output[:6]={_result.flatten()[:6].tolist()}")
@@ -265,8 +268,11 @@ class ACLGraphWrapper:
 
         # === DEBUG: graph mode model-level input ===
         if torch.npu.current_device() == 0:
-            _in = args[0] if len(args) > 0 and isinstance(args[0], torch.Tensor) else None
-            if _in is not None:
+            _in = args[0] if len(args) > 0 and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states") if kwargs else None
+            if _in is None:
+                _keys = list(kwargs.keys())[:3] if kwargs else []
+                print(f"[DEBUG][R0] args_len={len(args)} kwargs_keys={_keys}")
+            if _in is not None and isinstance(_in, torch.Tensor):
                 print(f"[MODEL-GRAPH][R0] input[:6]={_in.flatten()[:6].tolist()}")
 
         entry.aclgraph.replay()
