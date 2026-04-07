@@ -304,8 +304,9 @@ class EagleProposerPatch(VLLMPatch):
                 "Qwen2_5_VLForConditionalGeneration",
                 "Qwen3VLForConditionalGeneration",
                 #####patch start: for pangu72B-VL
-                "OpenPanguVLForConditionalGeneration"
+                "OpenPanguVLForConditionalGeneration",
                 #####patch end
+                "OpenPanguV2VLForConditionalGeneration"
             ]:
                 self.model.config.image_token_index = target_model.config.image_token_id
             elif self.get_model_name(target_model) == "PixtralForConditionalGeneration":
