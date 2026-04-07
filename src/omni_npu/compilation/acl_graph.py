@@ -323,7 +323,7 @@ class ACLGraphWrapper:
             meta_data_args["actual_seq_lengths"] = actual_seq_len
             meta_data_args["actual_seq_lengths_kv"] = actual_seq_len_kv
             meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
-            result[key] = meta_data
+            result[key] = {"meta_data": meta_data, "actual_seq_len": actual_seq_len, "actual_seq_len_kv": actual_seq_len_kv}
         return result
 
     def _update_fia_params(self, forward_context, key):
@@ -642,19 +642,21 @@ class ACLGraphWrapper:
                         sink_kwargs["value_sink"] = param["value_sink"]
                         sink_kwargs["key_rope_sink"] = param["key_rope_sink"]
 
-                    actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
-                    if actual_seq_len_kv is None:
-                        raise RuntimeError(f"kv length is None. {(forward_context.attn_metadata[key] is None)=}")
-                    # Convert list to tensor for graph mode (required for future tiling on AI_CPU)
-                    if isinstance(actual_seq_len, list):
-                        actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device=query.device)
-                    if isinstance(actual_seq_len_kv, list):
-                        actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
-
-                    # Use pre-computed metadata (AICPU cannot run during graph replay)
+                    # Use pre-computed seq_lens + metadata when available
+                    # (same tensor objects to keep metadata device address refs valid)
                     meta_data_kwargs = {}
                     if pre_computed_meta and key in pre_computed_meta:
-                        meta_data_kwargs["meta_data"] = pre_computed_meta[key]
+                        actual_seq_len = pre_computed_meta[key]["actual_seq_len"]
+                        actual_seq_len_kv = pre_computed_meta[key]["actual_seq_len_kv"]
+                        meta_data_kwargs["meta_data"] = pre_computed_meta[key]["meta_data"]
+                    else:
+                        actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
+                        if actual_seq_len_kv is None:
+                            raise RuntimeError(f"kv length is None. {(forward_context.attn_metadata[key] is None)=}")
+                        if isinstance(actual_seq_len, list):
+                            actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device=query.device)
+                        if isinstance(actual_seq_len_kv, list):
+                            actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
                     workspace = graph_params.workspaces.get(runtime_shape)
                     torch.npu.graph_task_update_begin(update_stream, handle)
