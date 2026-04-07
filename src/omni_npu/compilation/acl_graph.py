@@ -386,6 +386,9 @@ class ACLGraphWrapper:
         with torch.npu.stream(update_stream):
             for key in attn_keys:
                 param = graph_params.attn_params[runtime_shape][key]
+                # Skip persistent tensor layers (updated before replay, no task group)
+                if "_persistent_seq_qlen" in param:
+                    continue
                 handle = graph_params.handles[runtime_shape][key]
                 event = graph_params.events[runtime_shape][key]
                 op_name = param["op_name"]
@@ -569,6 +572,9 @@ class ACLGraphWrapper:
                 if key not in graph_params.attn_params.get(runtime_shape, {}):
                     continue  # DSA layers do not use FIA task groups
                 param = graph_params.attn_params[runtime_shape][key]
+                # Skip persistent tensor layers (updated before replay, no task group)
+                if "_persistent_seq_qlen" in param:
+                    continue
                 handle = graph_params.handles[runtime_shape][key]
                 event = graph_params.events[runtime_shape][key]
                 op_name = param["op_name"]
