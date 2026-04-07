@@ -258,6 +258,28 @@ class ACLGraphWrapper:
             self._pre_update_persistent_sink_params(forward_context, batch_descriptor.num_tokens)
 
         entry.aclgraph.replay()
+
+        # Update graph CPU inputs for next replay (like deepseek_v4 approach)
+        if self.vllm_config.model_config.use_mla:
+            first_metadata = None
+            for metadata in forward_context.attn_metadata.values():
+                if hasattr(metadata, "decode") and metadata.decode                         and hasattr(metadata.decode, "seq_lens") and metadata.decode.seq_lens is not None:
+                    first_metadata = metadata
+                    break
+            if first_metadata is not None:
+                asl_for_update = first_metadata.decode.query_cumlens
+                aslkv_for_update = first_metadata.decode.seq_lens
+                if isinstance(asl_for_update, torch.Tensor):
+                    asl_for_update = asl_for_update.tolist()
+                if isinstance(aslkv_for_update, torch.Tensor):
+                    aslkv_for_update = aslkv_for_update.tolist()
+                asl_for_update = self._pad_list(asl_for_update, batch_descriptor.num_tokens)
+                aslkv_for_update = self._pad_list(aslkv_for_update, batch_descriptor.num_tokens, 0)
+                entry.aclgraph.update(cpu_update_input=[{
+                    "actual_seq_lengths": asl_for_update,
+                    "actual_seq_lengths_kv": aslkv_for_update,
+                }])
+
         # Updates after replay to improve performance, temporal ordering ensured via inter-stream events.
         if self.vllm_config.model_config.use_mla:
             self._update_mla_attn_params(self.update_stream, forward_context,
