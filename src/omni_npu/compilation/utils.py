@@ -165,7 +165,6 @@ def capture_multi_fia_sink_graph_size(
     result = torch.ops.custom.npu_fused_infer_attention_sink(**out_kwargs)
     handle = torch.npu.graph_task_group_end(stream)
     # copy outside task group: during replay, event sync ensures
-    # task update completes before main stream reaches these copies
+    # task update completes before main stream reaches this copy
     attn_output.copy_(result[0])
-    softmax_lse.copy_(result[1])
     graph_params.handles[num_tokens][layer_name] = handle
