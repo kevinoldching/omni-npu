@@ -61,7 +61,7 @@ class SpeculativeConfigPatch(VLLMPatch):
             hf_config.update(
                 {"n_predict": n_predict, "architectures": ["OpenPanguVLMTPModel"]}
             )
-        if hf_config.model_type in ("openpangu_v2", "openpangu_v2_vl","openpangu_v2_omni_moe"):
+        if hf_config.model_type in ("openpangu_v2", "openpangu_v2_vl_moe","openpangu_v2_omni_moe"):
             hf_config.model_type = "openpangu_mtp"
         if hf_config.model_type == "openpangu_mtp":
             n_predict = getattr(hf_config, "num_nextn_predict_layers", None)
