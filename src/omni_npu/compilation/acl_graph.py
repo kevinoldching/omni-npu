@@ -306,18 +306,7 @@ class ACLGraphWrapper:
             else:
                 print(f"[MODEL-GRAPH][S{_s}][R0] input[:6]={_in.flatten()[:6].tolist()} kvlen={_kv}")
 
-        entry.aclgraph.replay()
-
-        # === DEBUG: graph mode output ===
-        if torch.npu.current_device() == 0:
-            torch.npu.synchronize()
-            if isinstance(entry.output, torch.Tensor):
-                print(f"[MODEL-GRAPH][S{_s}][R0] output[:6]={entry.output.flatten()[:6].tolist()}")
-            elif isinstance(entry.output, (tuple, list)) and len(entry.output) > 0 and isinstance(entry.output[0], torch.Tensor):
-                print(f"[MODEL-GRAPH][S{_s}][R0] output[:6]={entry.output[0].flatten()[:6].tolist()}")
-
-        # Update graph CPU inputs (DeepSeek V4 approach):
-        # cpu_update_input updates AICPU host inputs by parameter name.
+        # Update graph CPU inputs BEFORE replay (testing timing)
         if self.vllm_config.model_config.use_mla:
             first_metadata = None
             for metadata in forward_context.attn_metadata.values():
@@ -333,7 +322,6 @@ class ACLGraphWrapper:
                     aslkv_for_update = aslkv_for_update.tolist()
                 asl_for_update = self._pad_list(asl_for_update, batch_descriptor.num_tokens)
                 aslkv_for_update = self._pad_list(aslkv_for_update, batch_descriptor.num_tokens, 0)
-                # === DEBUG: cpu_update_input values ===
                 if torch.npu.current_device() == 0:
                     print(f"[CPU-UPDATE][S{self._debug_graph_step}][R0] asl={asl_for_update[:3]} aslkv={aslkv_for_update[:3]}")
                 entry.aclgraph.update(cpu_update_input=[{
@@ -342,6 +330,16 @@ class ACLGraphWrapper:
                     "actual_seq_qlen": asl_for_update,
                     "actual_seq_kvlen": aslkv_for_update,
                 }])
+
+        entry.aclgraph.replay()
+
+        # === DEBUG: graph mode output ===
+        if torch.npu.current_device() == 0:
+            torch.npu.synchronize()
+            if isinstance(entry.output, torch.Tensor):
+                print(f"[MODEL-GRAPH][S{_s}][R0] output[:6]={entry.output.flatten()[:6].tolist()}")
+            elif isinstance(entry.output, (tuple, list)) and len(entry.output) > 0 and isinstance(entry.output[0], torch.Tensor):
+                print(f"[MODEL-GRAPH][S{_s}][R0] output[:6]={entry.output[0].flatten()[:6].tolist()}")
 
         # Updates after replay to improve performance, temporal ordering ensured via inter-stream events.
         if self.vllm_config.model_config.use_mla:
