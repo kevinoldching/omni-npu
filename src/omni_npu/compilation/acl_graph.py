@@ -212,7 +212,7 @@ class ACLGraphWrapper:
                 # mind-exploding: carefully manage the reference and memory.
                 forward_context.capturing = True
                 logger.debug(f"<<< {asl=}, {aslkv=}")
-                with torch.npu.graph(aclgraph, pool=self.graph_pool):
+                with torch.npu.graph(aclgraph, pool=self.graph_pool, auto_dispatch_capture=True):
                     # `output` is managed by pytorch's aclgraph pool
                     output = self.runnable(*args, **kwargs)
                     if self.aclgraph_options.weak_ref_output:
