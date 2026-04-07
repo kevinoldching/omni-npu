@@ -257,6 +257,7 @@ class ACLGraphWrapper:
         pre_computed_meta = {}
         if self.vllm_config.model_config.use_mla:
             pre_computed_meta = self._pre_compute_mla_metadata(forward_context, batch_descriptor.num_tokens)
+            torch.npu.current_stream().synchronize()
 
         entry.aclgraph.replay()
         # Updates after replay to improve performance, temporal ordering ensured via inter-stream events.
@@ -516,7 +517,7 @@ class ACLGraphWrapper:
                         out_extra_kwargs["workspace"] = workspace
 
                     torch.npu.graph_task_update_begin(update_stream, handle)
-                    torch.ops.custom.npu_fused_infer_attention_sink(
+                    update_result = torch.ops.custom.npu_fused_infer_attention_sink(
                         query=query,
                         key=key_cache,
                         value=value,
@@ -536,6 +537,10 @@ class ACLGraphWrapper:
                         **out_extra_kwargs,
                     )
                     torch.npu.graph_task_update_end(update_stream)
+                    # Route updated output to captured graph-pool address
+                    captured_result_0 = param.get("_captured_result_0")
+                    if captured_result_0 is not None:
+                        captured_result_0.copy_(update_result[0])
                     event.record(update_stream)
                 else:
                     raise RuntimeError(f"Unsupported op name for attention: {(op_name)=}")
@@ -660,7 +665,7 @@ class ACLGraphWrapper:
 
                     workspace = graph_params.workspaces.get(runtime_shape)
                     torch.npu.graph_task_update_begin(update_stream, handle)
-                    torch.ops.custom.npu_fused_infer_attention_sink(
+                    update_result = torch.ops.custom.npu_fused_infer_attention_sink(
                         query=query,
                         key=key_cache,
                         value=value,
@@ -683,6 +688,10 @@ class ACLGraphWrapper:
                         **sink_kwargs,
                     )
                     torch.npu.graph_task_update_end(update_stream)
+                    # Route updated output to captured graph-pool address
+                    captured_result_0 = param.get("_captured_result_0")
+                    if captured_result_0 is not None:
+                        captured_result_0.copy_(update_result[0])
                     event.record(update_stream)
                 else:
                     raise RuntimeError(f"Unsupported op name for mla: {(op_name)=}")

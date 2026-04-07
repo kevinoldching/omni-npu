@@ -167,4 +167,7 @@ def capture_multi_fia_sink_graph_size(
     # copy outside task group: during replay, event sync ensures
     # task update completes before main stream reaches this copy
     attn_output.copy_(result[0])
+    # Save captured output tensor reference so replay can route updated
+    # results to the same graph-pool address (regular call, no .out())
+    local_const_args["_captured_result_0"] = result[0]
     graph_params.handles[num_tokens][layer_name] = handle
