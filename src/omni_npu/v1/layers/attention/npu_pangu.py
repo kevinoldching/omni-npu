@@ -1549,7 +1549,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 .reshape(-1, self.num_local_heads * self.v_head_dim)
         )
         # === DEBUG: DSA layer eager attention output ===
-        if torch.npu.current_device() == 0 and ("layers.0." in self.prefix or "layers.3." in self.prefix):
+        if torch.npu.current_device() == 0 and not get_forward_context().capturing and ("layers.0." in self.prefix or "layers.3." in self.prefix):
             print(f"[ATTN-EAGER][R0][{self.prefix}] attn[:4]={attn_output.flatten()[:4].tolist()}")
 
         return attn_output
