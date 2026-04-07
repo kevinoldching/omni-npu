@@ -121,6 +121,7 @@ class ACLGraphWrapper:
         # aclgraphs for.
         self.concrete_aclgraph_entries: dict[BatchDescriptor, ACLGraphEntry]\
                                                                         = {}
+        self._debug_step = 0
 
     def __getattr__(self, key: str):
         # allow accessing the attributes of the runnable.
@@ -138,6 +139,7 @@ class ACLGraphWrapper:
         forward_context = get_forward_context()
         batch_descriptor = forward_context.batch_descriptor
         aclgraph_runtime_mode = forward_context.cudagraph_runtime_mode
+        self._debug_step += 1
 
         attn_metadata =  get_forward_context().attn_metadata
         asl = None
@@ -177,13 +179,13 @@ class ACLGraphWrapper:
                 _in = args[0] if len(args) > 0 and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states") if kwargs else None
                 if _in is None:
                     _keys = list(kwargs.keys())[:3] if kwargs else []
-                    print(f"[DEBUG][R0] args_len={len(args)} kwargs_keys={_keys}")
+                    print(f"[DEBUG][S{self._debug_step}][R0] args_len={len(args)} kwargs_keys={_keys}")
                 if _in is not None and isinstance(_in, torch.Tensor):
-                    print(f"[MODEL-EAGER][R0] input[:6]={_in.flatten()[:6].tolist()}")
+                    print(f"[MODEL-EAGER][S{self._debug_step}][R0] input[:6]={_in.flatten()[:6].tolist()}")
                 if isinstance(_result, torch.Tensor):
-                    print(f"[MODEL-EAGER][R0] output[:6]={_result.flatten()[:6].tolist()}")
+                    print(f"[MODEL-EAGER][S{self._debug_step}][R0] output[:6]={_result.flatten()[:6].tolist()}")
                 elif isinstance(_result, (tuple, list)) and len(_result) > 0:
-                    print(f"[MODEL-EAGER][R0] output[:6]={_result[0].flatten()[:6].tolist()}")
+                    print(f"[MODEL-EAGER][S{self._debug_step}][R0] output[:6]={_result[0].flatten()[:6].tolist()}")
             return _result
 
         if batch_descriptor not in self.concrete_aclgraph_entries:
@@ -271,9 +273,9 @@ class ACLGraphWrapper:
             _in = args[0] if len(args) > 0 and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states") if kwargs else None
             if _in is None:
                 _keys = list(kwargs.keys())[:3] if kwargs else []
-                print(f"[DEBUG][R0] args_len={len(args)} kwargs_keys={_keys}")
+                print(f"[DEBUG][S{self._debug_step}][R0] args_len={len(args)} kwargs_keys={_keys}")
             if _in is not None and isinstance(_in, torch.Tensor):
-                print(f"[MODEL-GRAPH][R0] input[:6]={_in.flatten()[:6].tolist()}")
+                print(f"[MODEL-GRAPH][S{self._debug_step}][R0] input[:6]={_in.flatten()[:6].tolist()}")
 
         entry.aclgraph.replay()
 
@@ -281,9 +283,9 @@ class ACLGraphWrapper:
         if torch.npu.current_device() == 0:
             torch.npu.synchronize()
             if isinstance(entry.output, torch.Tensor):
-                print(f"[MODEL-GRAPH][R0] output[:6]={entry.output.flatten()[:6].tolist()}")
+                print(f"[MODEL-GRAPH][S{self._debug_step}][R0] output[:6]={entry.output.flatten()[:6].tolist()}")
             elif isinstance(entry.output, (tuple, list)) and len(entry.output) > 0:
-                print(f"[MODEL-GRAPH][R0] output[:6]={entry.output[0].flatten()[:6].tolist()}")
+                print(f"[MODEL-GRAPH][S{self._debug_step}][R0] output[:6]={entry.output[0].flatten()[:6].tolist()}")
 
         # Update graph CPU inputs (DeepSeek V4 approach):
         # cpu_update_input updates AICPU host inputs by parameter name.
@@ -304,7 +306,7 @@ class ACLGraphWrapper:
                 aslkv_for_update = self._pad_list(aslkv_for_update, batch_descriptor.num_tokens, 0)
                 # === DEBUG: cpu_update_input values ===
                 if torch.npu.current_device() == 0:
-                    print(f"[CPU-UPDATE][R0] asl={asl_for_update[:3]} aslkv={aslkv_for_update[:3]}")
+                    print(f"[CPU-UPDATE][S{self._debug_step}][R0] asl={asl_for_update[:3]} aslkv={aslkv_for_update[:3]}")
                 entry.aclgraph.update(cpu_update_input=[{
                     "actual_seq_lengths": asl_for_update,
                     "actual_seq_lengths_kv": aslkv_for_update,
