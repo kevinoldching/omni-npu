@@ -38,8 +38,6 @@ from omni_npu.layers.attention.npu_sparse_attentions import (
 
 from omni_npu.compilation.utils import capture_multi_fia_sink_graph_size
 
-_npu_pangu_debug_step = 0
-
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
@@ -872,9 +870,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
         attn_metadata: Optional[MLACommonMetadata] = None,
         mome_metadata: Optional[NPUMomeAttentionMetadata] = None,
     ) -> torch.Tensor:
-        global _npu_pangu_debug_step
-        if "layers.0." in self.prefix:
-            _npu_pangu_debug_step += 1
 
         q_nope, q_pe, kv_cache, topk_indices = self._mla_prolog(
             hidden_states,
@@ -1028,11 +1023,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
                 kwargs["meta_data"] = meta_data
                 attn_output[:, :num_actual_tokens] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
-                # === DEBUG: SWA layer eager attention output ===
-                if torch.npu.current_device() == 0 and ("layers.1." in self.prefix or "layers.2." in self.prefix):
-                    _kvlen = kwargs["actual_seq_kvlen"]
-                    _kvlen_v = _kvlen.tolist() if isinstance(_kvlen, torch.Tensor) else _kvlen
-                    print(f"[ATTN-EAGER][S{_npu_pangu_debug_step}][R0][{self.prefix}] kvlen={_kvlen_v[:3]} attn[:4]={attn_output.flatten()[:4].tolist()}")
 
 
         attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank) 
@@ -1563,10 +1553,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 .transpose(1, 0)
                 .reshape(-1, self.num_local_heads * self.v_head_dim)
         )
-        # === DEBUG: DSA layer eager attention output ===
-        if torch.npu.current_device() == 0 and not get_forward_context().capturing and ("layers.0." in self.prefix or "layers.3." in self.prefix):
-            print(f"[ATTN-EAGER][S{_npu_pangu_debug_step}][R0][{self.prefix}] attn[:4]={attn_output.flatten()[:4].tolist()}")
-
         return attn_output
 
 

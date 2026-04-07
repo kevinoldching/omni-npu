@@ -125,8 +125,6 @@ class ACLGraphWrapper:
         # aclgraphs for.
         self.concrete_aclgraph_entries: dict[BatchDescriptor, ACLGraphEntry]\
                                                                         = {}
-        self._debug_eager_step = 0
-        self._debug_graph_step = 0
 
     def __getattr__(self, key: str):
         # allow accessing the attributes of the runnable.
@@ -145,28 +143,6 @@ class ACLGraphWrapper:
         batch_descriptor = forward_context.batch_descriptor
         aclgraph_runtime_mode = forward_context.cudagraph_runtime_mode
 
-        attn_metadata =  get_forward_context().attn_metadata
-        asl = None
-        aslkv = None
-        if attn_metadata is not None:
-            for _, metadata in attn_metadata.items():
-                if hasattr(metadata, "num_accepted_tokens"):
-                    # NPUMomeAttentionMetadata
-                    continue
-                elif not hasattr(metadata, "decode"):
-                    # GQA
-                    if hasattr(metadata, "query_start_loc"):
-                        asl = metadata.query_start_loc[1:]
-                        aslkv = metadata.seq_lens
-                        break
-                elif metadata.decode:
-                    # MLA
-                    if isinstance(metadata.decode.query_cumlens, torch.Tensor):
-                        continue
-                    asl = metadata.decode.query_cumlens
-                    aslkv = metadata.decode.seq_lens
-                    break
-
         if (
             aclgraph_runtime_mode == CUDAGraphMode.NONE
             or aclgraph_runtime_mode != self.runtime_mode
@@ -177,35 +153,7 @@ class ACLGraphWrapper:
             # matches. This enables properly dispatching to the correct
             # CUDAGraphWrapper when nesting multiple instances with different
             # runtime modes.
-            _result = self.runnable(*args, **kwargs)
-            # === DEBUG: eager mode model-level input/output ===
-            if torch.npu.current_device() == 0:
-                self._debug_eager_step += 1
-                _s = self._debug_eager_step
-                # Find input tensor from args or kwargs
-                _in = None
-                for _a in args:
-                    if isinstance(_a, torch.Tensor) and _a.dim() >= 2:
-                        _in = _a
-                        break
-                if _in is None:
-                    for _v in (kwargs or {}).values():
-                        if isinstance(_v, torch.Tensor) and _v.dim() >= 2:
-                            _in = _v
-                            break
-                if _in is None:
-                    _arg_types = [type(a).__name__ for a in args[:3]]
-                    _kw_keys = list((kwargs or {}).keys())[:5]
-                    print(f"[DEBUG][S{_s}][R0] arg_types={_arg_types} kw_keys={_kw_keys}")
-                else:
-                    print(f"[MODEL-EAGER][S{_s}][R0] input[:6]={_in.flatten()[:6].tolist()}")
-                # Output
-                _kv = aslkv[:2] if aslkv is not None else "?"
-                if isinstance(_result, torch.Tensor):
-                    print(f"[MODEL-EAGER][S{_s}][R0] output[:6]={_result.flatten()[:6].tolist()} kvlen={_kv}")
-                elif isinstance(_result, (tuple, list)) and len(_result) > 0 and isinstance(_result[0], torch.Tensor):
-                    print(f"[MODEL-EAGER][S{_s}][R0] output[:6]={_result[0].flatten()[:6].tolist()} kvlen={_kv}")
-            return _result
+            return self.runnable(*args, **kwargs)
 
         if batch_descriptor not in self.concrete_aclgraph_entries:
             # create a new entry for this batch descriptor
@@ -245,8 +193,6 @@ class ACLGraphWrapper:
 
                 # mind-exploding: carefully manage the reference and memory.
                 forward_context.capturing = True
-                logger.debug(f"<<< {asl=}, {aslkv=}")
-
                 # Allocate persistent seq_lens BEFORE capture.
                 # Graph captures tensor memory addresses; .copy_() before
                 # replay updates contents so operators see new data.
@@ -313,31 +259,6 @@ class ACLGraphWrapper:
                 f"during replay. Expected {entry.input_addresses}, "
                 f"got {new_input_addresses}")
 
-        logger.debug(f"<<< Replaying aclgraph, {batch_descriptor=}, {aslkv=}")
-
-        # === DEBUG: graph mode model-level ===
-        if torch.npu.current_device() == 0:
-            self._debug_graph_step += 1
-            _s = self._debug_graph_step
-            _kv = aslkv[:2] if aslkv is not None else "?"
-            # Find input tensor
-            _in = None
-            for _a in args:
-                if isinstance(_a, torch.Tensor) and _a.dim() >= 2:
-                    _in = _a
-                    break
-            if _in is None:
-                for _v in (kwargs or {}).values():
-                    if isinstance(_v, torch.Tensor) and _v.dim() >= 2:
-                        _in = _v
-                        break
-            if _in is None:
-                _arg_types = [type(a).__name__ for a in args[:3]]
-                _kw_keys = list((kwargs or {}).keys())[:5]
-                print(f"[DEBUG-GRAPH][S{_s}][R0] arg_types={_arg_types} kw_keys={_kw_keys} kvlen={_kv}")
-            else:
-                print(f"[MODEL-GRAPH][S{_s}][R0] input[:6]={_in.flatten()[:6].tolist()} kvlen={_kv}")
-
         # Update persistent seq_lens tensors before replay.
         # .copy_() updates device memory at the same addresses that the
         # captured graph references, so replayed operators see new values.
@@ -362,18 +283,8 @@ class ACLGraphWrapper:
                 entry.persistent_seq_lens["aslkv_i64"].copy_(_new_aslkv)
                 entry.persistent_seq_lens["asl_i32"].copy_(_new_asl.to(torch.int32))
                 entry.persistent_seq_lens["aslkv_i32"].copy_(_new_aslkv.to(torch.int32))
-                if torch.npu.current_device() == 0:
-                    print(f"[PERSIST-UPDATE][S{self._debug_graph_step}][R0] asl={_new_asl[:3].tolist()} aslkv={_new_aslkv[:3].tolist()}")
 
         entry.aclgraph.replay()
-
-        # === DEBUG: graph mode output ===
-        if torch.npu.current_device() == 0:
-            torch.npu.synchronize()
-            if isinstance(entry.output, torch.Tensor):
-                print(f"[MODEL-GRAPH][S{_s}][R0] output[:6]={entry.output.flatten()[:6].tolist()}")
-            elif isinstance(entry.output, (tuple, list)) and len(entry.output) > 0 and isinstance(entry.output[0], torch.Tensor):
-                print(f"[MODEL-GRAPH][S{_s}][R0] output[:6]={entry.output[0].flatten()[:6].tolist()}")
 
         # Updates after replay to improve performance, temporal ordering ensured via inter-stream events.
         if self.vllm_config.model_config.use_mla:
