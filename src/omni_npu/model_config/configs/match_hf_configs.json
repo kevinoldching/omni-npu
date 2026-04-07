@@ -244,5 +244,16 @@
         "n_routed_experts": 256,
         "n_shared_experts": 1,
         "moe_intermediate_size": 1024
+    },
+    "minimax-m2.5": {
+        "model_type": "minimax_m2",
+        "hidden_size": 3072,
+        "num_attention_heads": 48,
+        "max_position_embeddings": 196608,
+        "vocab_size": 200064,
+        "intermediate_size": 1536,
+        "n_routed_experts": 256,
+        "n_shared_experts": null,
+        "moe_intermediate_size": 1536
     }
 }

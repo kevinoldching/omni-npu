@@ -47,6 +47,9 @@ def register_models():
     ModelRegistry.register_model(
         "GlmMoeDsaForCausalLM",
         "omni_npu.v1.models.deepseek.deepseek_v3:DeepseekV3ForCausalLM")
+    ModelRegistry.register_model(
+        "MiniMaxM2ForCausalLM",
+        "omni_npu.v1.models.minimax.minimax_m2:MiniMaxM2ForCausalLM")
     import os
 
     if (
