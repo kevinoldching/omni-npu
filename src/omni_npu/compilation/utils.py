@@ -125,15 +125,19 @@ def capture_multi_fia_sink_graph_size(
         # operator always reads from fixed addresses that we update
         # in-place before each replay().
 
-        # Compute metadata
-        meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
-            **meta_data_const_args
-        )
-
         # Create persistent copies for dynamic inputs
         persistent_seq_qlen = const_args["actual_seq_qlen"].clone()
         persistent_seq_kvlen = const_args["actual_seq_kvlen"].clone()
-        persistent_meta_data = meta_data.clone()
+
+        # Compute metadata using PERSISTENT tensors so embedded device
+        # addresses point to long-lived memory (not temporaries)
+        capture_meta_args = dict(meta_data_const_args)
+        capture_meta_args["actual_seq_lengths"] = persistent_seq_qlen
+        capture_meta_args["actual_seq_lengths_kv"] = persistent_seq_kvlen
+        meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
+            **capture_meta_args
+        )
+        persistent_meta_data = meta_data
 
         # Build operator kwargs with persistent tensors
         out_kwargs = dict(const_args)

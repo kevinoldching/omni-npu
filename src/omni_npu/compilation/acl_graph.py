@@ -321,12 +321,13 @@ class ACLGraphWrapper:
             # Update persistent input tensors in-place
             param["_persistent_seq_qlen"].copy_(actual_seq_len)
             param["_persistent_seq_kvlen"].copy_(actual_seq_len_kv)
-            # Recompute and update persistent metadata
+            # Recompute metadata using PERSISTENT tensors so embedded device
+            # addresses point to long-lived memory (not freed temporaries)
             meta_data_scalar_args = param.get("meta_data_scalar_args")
             if meta_data_scalar_args is not None:
                 meta_data_args = meta_data_scalar_args.copy()
-                meta_data_args["actual_seq_lengths"] = actual_seq_len
-                meta_data_args["actual_seq_lengths_kv"] = actual_seq_len_kv
+                meta_data_args["actual_seq_lengths"] = param["_persistent_seq_qlen"]
+                meta_data_args["actual_seq_lengths_kv"] = param["_persistent_seq_kvlen"]
                 new_meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
                     **meta_data_args
                 )
