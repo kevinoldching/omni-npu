@@ -158,12 +158,12 @@ def capture_multi_fia_sink_graph_size(
             **meta_data_const_args
         )
         out_kwargs["meta_data"] = meta_data
-    out_kwargs["workspace"] = workspace if workspace is not None else torch.empty(
-        0, dtype=torch.uint8, device=attn_output.device)
+    if workspace is not None:
+        out_kwargs["workspace"] = workspace
 
     torch.npu.graph_task_group_begin(stream)
-    torch.ops.custom.npu_fused_infer_attention_sink.out(
-        **out_kwargs, out=[attn_output, softmax_lse]
-    )
+    result = torch.ops.custom.npu_fused_infer_attention_sink(**out_kwargs)
+    attn_output.copy_(result[0])
+    softmax_lse.copy_(result[1])
     handle = torch.npu.graph_task_group_end(stream)
     graph_params.handles[num_tokens][layer_name] = handle
