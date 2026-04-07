@@ -472,6 +472,9 @@ class ACLGraphWrapper:
                             **meta_data_args
                         )
                         out_extra_kwargs["meta_data"] = meta_data
+                    workspace = graph_params.workspaces.get(runtime_shape)
+                    if workspace is not None:
+                        out_extra_kwargs["workspace"] = workspace
                     torch.ops.custom.npu_fused_infer_attention_sink.out(
                         query,
                         key_cache,
@@ -489,7 +492,6 @@ class ACLGraphWrapper:
                         atten_mask=attn_mask,
                         block_table=block_tables,
                         block_size=block_size,
-                        workspace=graph_params.workspaces.get(runtime_shape),
                         **out_extra_kwargs,
                         out=[attn_output, softmax_lse],
                     )

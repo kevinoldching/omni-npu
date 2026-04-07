@@ -123,14 +123,17 @@ def capture_multi_fia_sink_graph_size(
     event.reset(stream)
     graph_params.events[num_tokens][layer_name] = event
 
-    workspace = graph_params.workspaces.get(num_tokens)
-    if workspace is None:
-        ws_args = workspace_const_args if workspace_const_args is not None else const_args
-        workspace = torch.ops.custom._npu_fused_infer_attention_sink_get_max_workspace(
-            **ws_args
-        )
-        update_graph_params_workspaces(num_tokens, workspace)
-            
+    workspace = None
+    if meta_data_const_args is None:
+        # Legacy path: host-side workspace allocation (old operator package)
+        workspace = graph_params.workspaces.get(num_tokens)
+        if workspace is None:
+            ws_args = workspace_const_args if workspace_const_args is not None else const_args
+            workspace = torch.ops.custom._npu_fused_infer_attention_sink_get_max_workspace(
+                **ws_args
+            )
+            update_graph_params_workspaces(num_tokens, workspace)
+
     local_const_args = const_args.copy()
     local_const_args.update({
         "op_name": "npu_fused_infer_attention_sink",
@@ -149,13 +152,16 @@ def capture_multi_fia_sink_graph_size(
     graph_params.attn_params[num_tokens][layer_name] = local_const_args
 
     torch.npu.graph_task_group_begin(stream)
+    out_kwargs = dict(const_args)
     if meta_data_const_args is not None:
         meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
             **meta_data_const_args
         )
-        const_args = {**const_args, "meta_data": meta_data}
+        out_kwargs["meta_data"] = meta_data
+    if workspace is not None:
+        out_kwargs["workspace"] = workspace
     torch.ops.custom.npu_fused_infer_attention_sink.out(
-        **const_args, workspace=workspace, out=[attn_output, softmax_lse]
+        **out_kwargs, out=[attn_output, softmax_lse]
     )
     handle = torch.npu.graph_task_group_end(stream)
     graph_params.handles[num_tokens][layer_name] = handle
