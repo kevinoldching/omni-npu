@@ -616,9 +616,15 @@ class ACLGraphWrapper:
                         meta_data_args = meta_data_scalar_args.copy()
                         meta_data_args["actual_seq_lengths"] = actual_seq_len
                         meta_data_args["actual_seq_lengths_kv"] = actual_seq_len_kv
-                        meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
-                            **meta_data_args
-                        )
+                        # AICPU metadata op cannot run on update_stream;
+                        # use a separate stream to avoid error 507018
+                        update_stream.synchronize()
+                        meta_stream = torch.npu.Stream()
+                        with torch.npu.stream(meta_stream):
+                            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
+                                **meta_data_args
+                            )
+                        meta_stream.synchronize()
                         meta_data_kwargs["meta_data"] = meta_data
 
                     workspace = graph_params.workspaces.get(runtime_shape)
