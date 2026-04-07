@@ -1526,6 +1526,16 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 value_dtype=torch_npu.hifloat8,
             )
         else:
+            # Use persistent int32 tensors during capture so graph replay
+            # can update them via .copy_() before replay.
+            _fctx = get_forward_context()
+            _persistent = getattr(_fctx, 'persistent_seq_lens', None)
+            if _persistent is not None and _fctx.capturing:
+                _asl_q = _persistent["asl_i32"]
+                _asl_kv = _persistent["aslkv_i32"]
+            else:
+                _asl_q = metadata.query_cumlens.to(torch.int32)
+                _asl_kv = metadata.seq_lens.to(torch.int32)
             attn_output = torch.ops.custom.npu_ai_infra_sparse_flash_attention_pioneer(
                 query=q,
                 key=kv_cache[0].unsqueeze(2),
@@ -1534,8 +1544,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 scale_value=self.scaling,
                 sparse_block_size=1,
                 block_table=metadata.block_table,
-                actual_seq_lengths_query=metadata.query_cumlens.to(torch.int32),
-                actual_seq_lengths_kv=metadata.seq_lens.to(torch.int32),
+                actual_seq_lengths_query=_asl_q,
+                actual_seq_lengths_kv=_asl_kv,
                 pre_tokens=(1<<63)-1,
                 next_tokens=(1<<63)-1,
                 attention_mode=2,

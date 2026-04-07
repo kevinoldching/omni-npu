@@ -65,6 +65,10 @@ class ACLGraphEntry:
     # during capture, and check if they are the same during replay
     input_addresses: Optional[list[int]] = None
 
+    # Persistent tensors for seq_lens: allocated BEFORE capture,
+    # passed to operators during capture, updated via .copy_() before replay.
+    persistent_seq_lens: Optional[dict] = None
+
 
 class ACLGraphWrapper:
     """Wraps a runnable to add acl graph capturing and replaying ability. And
@@ -242,6 +246,34 @@ class ACLGraphWrapper:
                 # mind-exploding: carefully manage the reference and memory.
                 forward_context.capturing = True
                 logger.debug(f"<<< {asl=}, {aslkv=}")
+
+                # Allocate persistent seq_lens BEFORE capture.
+                # Graph captures tensor memory addresses; .copy_() before
+                # replay updates contents so operators see new data.
+                if self.vllm_config.model_config.use_mla:
+                    _p_md = None
+                    for _md in forward_context.attn_metadata.values():
+                        if hasattr(_md, "decode") and _md.decode \
+                                and hasattr(_md.decode, "seq_lens") and _md.decode.seq_lens is not None:
+                            _p_md = _md
+                            break
+                    if _p_md is not None:
+                        _dev = _p_md.decode.seq_lens.device
+                        _raw_asl = _p_md.decode.query_cumlens
+                        _raw_aslkv = _p_md.decode.seq_lens
+                        if isinstance(_raw_asl, list):
+                            _raw_asl = torch.tensor(_raw_asl, dtype=torch.int64, device=_dev)
+                        if isinstance(_raw_aslkv, list):
+                            _raw_aslkv = torch.tensor(_raw_aslkv, dtype=torch.int64, device=_dev)
+                        _persist = {
+                            "asl_i64": _raw_asl.to(torch.int64).clone(),
+                            "aslkv_i64": _raw_aslkv.to(torch.int64).clone(),
+                            "asl_i32": _raw_asl.to(torch.int32).clone(),
+                            "aslkv_i32": _raw_aslkv.to(torch.int32).clone(),
+                        }
+                        entry.persistent_seq_lens = _persist
+                        forward_context.persistent_seq_lens = _persist
+
                 with torch.npu.graph(aclgraph, pool=self.graph_pool, auto_dispatch_capture=True):
                     # `output` is managed by pytorch's aclgraph pool
                     output = self.runnable(*args, **kwargs)
@@ -306,30 +338,32 @@ class ACLGraphWrapper:
             else:
                 print(f"[MODEL-GRAPH][S{_s}][R0] input[:6]={_in.flatten()[:6].tolist()} kvlen={_kv}")
 
-        # Update graph CPU inputs BEFORE replay (testing timing)
-        if self.vllm_config.model_config.use_mla:
-            first_metadata = None
-            for metadata in forward_context.attn_metadata.values():
-                if hasattr(metadata, "decode") and metadata.decode                         and hasattr(metadata.decode, "seq_lens") and metadata.decode.seq_lens is not None:
-                    first_metadata = metadata
+        # Update persistent seq_lens tensors before replay.
+        # .copy_() updates device memory at the same addresses that the
+        # captured graph references, so replayed operators see new values.
+        if entry.persistent_seq_lens is not None:
+            _p_md = None
+            for _md in forward_context.attn_metadata.values():
+                if hasattr(_md, "decode") and _md.decode                         and hasattr(_md.decode, "seq_lens") and _md.decode.seq_lens is not None:
+                    _p_md = _md
                     break
-            if first_metadata is not None:
-                asl_for_update = first_metadata.decode.query_cumlens
-                aslkv_for_update = first_metadata.decode.seq_lens
-                if isinstance(asl_for_update, torch.Tensor):
-                    asl_for_update = asl_for_update.tolist()
-                if isinstance(aslkv_for_update, torch.Tensor):
-                    aslkv_for_update = aslkv_for_update.tolist()
-                asl_for_update = self._pad_list(asl_for_update, batch_descriptor.num_tokens)
-                aslkv_for_update = self._pad_list(aslkv_for_update, batch_descriptor.num_tokens, 0)
+            if _p_md is not None:
+                _new_asl = _p_md.decode.query_cumlens
+                _new_aslkv = _p_md.decode.seq_lens
+                _dev = entry.persistent_seq_lens["asl_i64"].device
+                if isinstance(_new_asl, list):
+                    _new_asl = torch.tensor(_new_asl, dtype=torch.int64, device=_dev)
+                if isinstance(_new_aslkv, list):
+                    _new_aslkv = torch.tensor(_new_aslkv, dtype=torch.int64, device=_dev)
+                _tgt = entry.persistent_seq_lens["asl_i64"].shape[0]
+                _new_asl = self._pad_tensor(_new_asl.to(torch.int64), _tgt)
+                _new_aslkv = self._pad_tensor(_new_aslkv.to(torch.int64), _tgt, 0)
+                entry.persistent_seq_lens["asl_i64"].copy_(_new_asl)
+                entry.persistent_seq_lens["aslkv_i64"].copy_(_new_aslkv)
+                entry.persistent_seq_lens["asl_i32"].copy_(_new_asl.to(torch.int32))
+                entry.persistent_seq_lens["aslkv_i32"].copy_(_new_aslkv.to(torch.int32))
                 if torch.npu.current_device() == 0:
-                    print(f"[CPU-UPDATE][S{self._debug_graph_step}][R0] asl={asl_for_update[:3]} aslkv={aslkv_for_update[:3]}")
-                entry.aclgraph.update(cpu_update_input=[{
-                    "actual_seq_lengths": asl_for_update,
-                    "actual_seq_lengths_kv": aslkv_for_update,
-                    "actual_seq_qlen": asl_for_update,
-                    "actual_seq_kvlen": aslkv_for_update,
-                }])
+                    print(f"[PERSIST-UPDATE][S{self._debug_graph_step}][R0] asl={_new_asl[:3].tolist()} aslkv={_new_aslkv[:3].tolist()}")
 
         entry.aclgraph.replay()
 

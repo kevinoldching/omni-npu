@@ -6,6 +6,7 @@ from omni_npu.compilation.acl_graph import (
     update_graph_params_workspaces,
     weak_ref_tensors,
 )
+from vllm.forward_context import get_forward_context
 
 import torch
 import torch_npu
@@ -120,10 +121,17 @@ def capture_multi_fia_sink_graph_size(
     stream = torch_npu.npu.current_stream()
 
     if meta_data_const_args is not None:
-        # DeepSeek V4 approach: call operators normally during capture.
-        # With auto_dispatch_capture=True on the graph, cpu_update_input
-        # after replay() updates AICPU host inputs by parameter name.
-        # No persistent tensors, no task groups needed.
+        # Persistent tensor approach: use pre-allocated tensors whose
+        # contents are updated via .copy_() before each replay.
+        _persistent = getattr(get_forward_context(), 'persistent_seq_lens', None)
+        if _persistent is not None:
+            # Replace tensor seq_lens with persistent tensors (same memory
+            # addresses across replays, contents updated via .copy_())
+            meta_data_const_args = dict(meta_data_const_args)
+            meta_data_const_args["actual_seq_lengths"] = _persistent["asl_i64"]
+            meta_data_const_args["actual_seq_lengths_kv"] = _persistent["aslkv_i64"]
+            const_args["actual_seq_qlen"] = _persistent["asl_i64"]
+            const_args["actual_seq_kvlen"] = _persistent["aslkv_i64"]
         meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
             **meta_data_const_args
         )
