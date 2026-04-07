@@ -253,11 +253,16 @@ class ACLGraphWrapper:
 
         logger.debug(f"<<< Replaying aclgraph, {batch_descriptor=}, {aslkv=}")
 
+        # Pre-compute AICPU metadata before replay (AICPU cannot run during graph replay)
+        pre_computed_meta = {}
+        if self.vllm_config.model_config.use_mla:
+            pre_computed_meta = self._pre_compute_mla_metadata(forward_context, batch_descriptor.num_tokens)
+
         entry.aclgraph.replay()
         # Updates after replay to improve performance, temporal ordering ensured via inter-stream events.
         if self.vllm_config.model_config.use_mla:
             self._update_mla_attn_params(self.update_stream, forward_context,
-                                   batch_descriptor.num_tokens)
+                                   batch_descriptor.num_tokens, pre_computed_meta)
         else:
             self._update_attn_fia_params(self.update_stream, forward_context,
                                     batch_descriptor.num_tokens)
@@ -283,6 +288,43 @@ class ACLGraphWrapper:
             pad = torch.full((n - length,), v, dtype=t.dtype, device=t.device)
             return torch.cat([t, pad])
         return t[:n].clone()
+
+    def _pre_compute_mla_metadata(self, forward_context, runtime_shape):
+        # Pre-compute AICPU metadata before graph replay.
+        # The metadata kernel cannot execute while a graph is replaying
+        # (error 507018/22007). Compute on default stream before replay().
+        result = {}
+        if forward_context.attn_metadata is None:
+            return result
+        attn_metadata = {
+            key: metadata
+            for key, metadata in forward_context.attn_metadata.items()
+            if hasattr(metadata, "decode") and metadata.decode
+                and hasattr(metadata.decode, "seq_lens") and metadata.decode.seq_lens is not None
+        }
+        graph_params = get_graph_params()
+        for key in attn_metadata:
+            if key not in graph_params.attn_params.get(runtime_shape, {}):
+                continue
+            param = graph_params.attn_params[runtime_shape][key]
+            if param.get("op_name") != "npu_fused_infer_attention_sink":
+                continue
+            meta_data_scalar_args = param.get("meta_data_scalar_args")
+            if meta_data_scalar_args is None:
+                continue
+            actual_seq_len, actual_seq_len_kv = self._update_fia_params(forward_context, key)
+            if actual_seq_len_kv is None:
+                continue
+            if isinstance(actual_seq_len, list):
+                actual_seq_len = torch.tensor(actual_seq_len, dtype=torch.int64, device="npu")
+            if isinstance(actual_seq_len_kv, list):
+                actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device="npu")
+            meta_data_args = meta_data_scalar_args.copy()
+            meta_data_args["actual_seq_lengths"] = actual_seq_len
+            meta_data_args["actual_seq_lengths_kv"] = actual_seq_len_kv
+            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+            result[key] = meta_data
+        return result
 
     def _update_fia_params(self, forward_context, key):
         sink_len = None
@@ -498,7 +540,7 @@ class ACLGraphWrapper:
                 else:
                     raise RuntimeError(f"Unsupported op name for attention: {(op_name)=}")
 
-    def _update_mla_attn_params(self, update_stream, forward_context, runtime_shape):
+    def _update_mla_attn_params(self, update_stream, forward_context, runtime_shape, pre_computed_meta=None):
         if forward_context.attn_metadata is None:
             raise RuntimeError(f"attn_metadata is None")
         attn_metadata = {
@@ -609,23 +651,10 @@ class ACLGraphWrapper:
                     if isinstance(actual_seq_len_kv, list):
                         actual_seq_len_kv = torch.tensor(actual_seq_len_kv, dtype=torch.int64, device=query.device)
 
-                    # Rebuild metadata with updated seq lengths
+                    # Use pre-computed metadata (AICPU cannot run during graph replay)
                     meta_data_kwargs = {}
-                    meta_data_scalar_args = param.get("meta_data_scalar_args")
-                    if meta_data_scalar_args is not None:
-                        meta_data_args = meta_data_scalar_args.copy()
-                        meta_data_args["actual_seq_lengths"] = actual_seq_len
-                        meta_data_args["actual_seq_lengths_kv"] = actual_seq_len_kv
-                        # AICPU metadata op cannot run on update_stream;
-                        # use a separate stream to avoid error 507018
-                        update_stream.synchronize()
-                        meta_stream = torch.npu.Stream()
-                        with torch.npu.stream(meta_stream):
-                            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
-                                **meta_data_args
-                            )
-                        meta_stream.synchronize()
-                        meta_data_kwargs["meta_data"] = meta_data
+                    if pre_computed_meta and key in pre_computed_meta:
+                        meta_data_kwargs["meta_data"] = pre_computed_meta[key]
 
                     workspace = graph_params.workspaces.get(runtime_shape)
                     torch.npu.graph_task_update_begin(update_stream, handle)
