@@ -184,6 +184,72 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         self.assertTrue(torch.equal(out.prefill.seq_lens, torch.tensor([2, 3], dtype=torch.long)))
         self.assertTrue(torch.equal(out.prefill.query_cumlens, torch.tensor([2, 5], dtype=torch.long)))
 
+    def test_build_decode_aligns_slot_mapping_with_max_num_seqs(self):
+        b = self._new_builder_minimal()
+        b.vllm_config.kv_transfer_config = object()
+        b.vllm_config.scheduler_config.max_num_seqs = 16
+
+        class _Decode:
+            def __init__(self):
+                self.mc2_mask = None
+
+        class _Meta:
+            def __init__(self):
+                self.decode = _Decode()
+                self.prefill = None
+                self.num_actual_tokens = 12
+                self.num_reqs = 4
+                self.slot_mapping = torch.tensor([1, 2, 3], dtype=torch.long)
+
+        fake_meta = _Meta()
+        orig_slot_mapping = fake_meta.slot_mapping.clone()
+        fake_common_attn_metadata = SimpleNamespace(
+            seq_lens=torch.tensor([], dtype=torch.long)
+        )
+
+        fake_mask = torch.tensor(
+            [True] * 12 + [False] * 4,
+            dtype=torch.bool,
+        )
+        aligned_slot_mapping = torch.tensor(
+            [1, 2, 3] + [999] * 13,
+            dtype=torch.long,
+        )
+
+        with patch.object(
+            mla_mod.MLACommonMetadataBuilder,
+            "build",
+            return_value=fake_meta,
+        ) as mock_super_build, \
+            patch.object(
+                b,
+                "_generate_activate_mask",
+                return_value=fake_mask,
+            ) as mock_gen_mask, \
+            patch.object(
+                b,
+                "_align_slot_mapping",
+                return_value=aligned_slot_mapping,
+            ) as mock_align:
+
+            out = b.build(
+                common_prefix_len=0,
+                common_attn_metadata=fake_common_attn_metadata,
+                fast_build=False,
+            )       
+
+        self.assertIs(out, fake_meta)
+        mock_super_build.assert_called_once()
+        mock_gen_mask.assert_called_once_with(12)
+
+        mock_align.assert_called_once()
+        args, kwargs = mock_align.call_args
+        self.assertEqual(kwargs, {})
+        self.assertEqual(args[1], 16)
+        self.assertTrue(torch.equal(args[0], orig_slot_mapping))
+
+        self.assertIs(fake_meta.decode.mc2_mask, fake_mask)
+        self.assertTrue(torch.equal(fake_meta.slot_mapping, aligned_slot_mapping))
 
 class TestNPUDSAImplInit(unittest.TestCase):
     def test_init_raises_for_unsupported_features(self):
