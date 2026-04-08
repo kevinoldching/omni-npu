@@ -961,7 +961,7 @@ class TestNPUModelRunner:
         wrapped_model = SimpleNamespace(unwrap=lambda: self.runner.model)
         monkeypatch.setattr(
             "omni_npu.worker.npu_model_runner.ACLGraphWrapper",
-            lambda model, vllm_config, runtime_mode, update_stream: wrapped_model,
+            lambda model, vllm_config, runtime_mode, update_stream, attn_layer_names: wrapped_model,
         )
         monkeypatch.setattr(
             "omni_npu.worker.npu_model_runner.set_graph_params",
@@ -2120,6 +2120,66 @@ class TestNPUModelRunner:
         assert mock_static_sink_module.populate_sink_kv_called is True
         mock_builder.reinit_block_table_with_sink.assert_called_once()
 
+    def test_calc_spec_decode_metadata(self, monkeypatch):
+        """Test _calc_spec_decode_metadata method."""
+        import numpy as np
+        import torch
+        from unittest.mock import MagicMock
+        from types import SimpleNamespace
+        from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
+
+        max_num_tokens = 2048
+        max_num_reqs = 16
+        self.runner.cu_num_draft_tokens = self.runner._make_buffer(max_num_reqs, dtype=torch.int32)
+        self.runner.cu_num_sampled_tokens = self.runner._make_buffer(max_num_reqs, dtype=torch.int32)
+        self.runner.logits_indices = self.runner._make_buffer(max_num_tokens, dtype=torch.int32)
+        self.runner.target_logits_indices = self.runner._make_buffer(max_num_tokens, dtype=torch.int32)
+        self.runner.bonus_logits_indices = self.runner._make_buffer(max_num_tokens, dtype=torch.int32)
+
+        # Test input data based on docstring example
+        # cu_num_scheduled_tokens:  [  4, 104, 107, 207, 209]
+        # num_draft_tokens:         [  3,   0,   2,   0,   1]
+        num_draft_tokens = np.array([3, 0, 2, 0, 1], dtype=np.int32)
+        cu_num_scheduled_tokens = np.array([4, 104, 107, 207, 209], dtype=np.int32)
+
+        # Call the method
+        result = self.runner._calc_spec_decode_metadata(
+            num_draft_tokens=num_draft_tokens,
+            cu_num_scheduled_tokens=cu_num_scheduled_tokens,
+        )
+
+        # Verify result is SpecDecodeMetadata instance
+        assert isinstance(result, SpecDecodeMetadata)
+
+        # Verify the metadata fields exist
+        assert hasattr(result, 'draft_token_ids')
+        assert hasattr(result, 'num_draft_tokens')
+        assert hasattr(result, 'cu_num_draft_tokens')
+        assert hasattr(result, 'cu_num_sampled_tokens')
+        assert hasattr(result, 'target_logits_indices')
+        assert hasattr(result, 'bonus_logits_indices')
+        assert hasattr(result, 'logits_indices')
+
+        # Verify num_draft_tokens matches input
+        assert result.num_draft_tokens == num_draft_tokens.tolist()
+
+        # Verify expected calculations based on docstring
+        # Expected outputs from docstring:
+        # cu_num_draft_tokens:      [  3,   3,   5,   5,   6]
+        # logits_indices:           [  0,   1,   2,   3, 103, 104, 105, 106, 206, 207, 208]
+        # target_logits_indices:    [  0,   1,   2,   5,   6,   9]
+        # bonus_logits_indices:     [  3,   4,   7,   8,  10]
+
+        # Check cu_num_draft_tokens shape
+        assert result.cu_num_draft_tokens.shape == (5,)
+        # Check cu_num_sampled_tokens shape (should be same as cu_num_draft_tokens)
+        assert result.cu_num_sampled_tokens.shape == (5,)
+        # Check logits_indices shape (sum of num_sampled_tokens = sum(num_draft_tokens + 1) = (3+0+2+0+1)+5 = 11)
+        assert result.logits_indices.shape == (11,)
+        # Check target_logits_indices shape (sum of num_draft_tokens = 3+0+2+0+1 = 6)
+        assert result.target_logits_indices.shape == (6,)
+        # Check bonus_logits_indices shape (num_draft_tokens length = 5)
+        assert result.bonus_logits_indices.shape == (5,)
 
 class TestUnregisterAndReregisterKVCaches:
     """Tests for unregister_kv_caches and reregister_kv_caches methods."""

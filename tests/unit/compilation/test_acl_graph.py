@@ -406,7 +406,8 @@ class TestACLGraphWrapperUpdateMethods:
                 runnable=MagicMock(),
                 vllm_config=vllm_config,
                 runtime_mode=CUDAGraphMode.PIECEWISE,
-                update_stream=mock_stream_instance
+                update_stream=mock_stream_instance,
+                attn_layer_names=[0],
             )
             wrapper._forward_context = mock_context
 
