@@ -1271,6 +1271,114 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         return self._mla_epilog(attn_output, attn_metadata, mome_metadata)
 
+    def _forward_prefill_FC2(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_metadata: Optional[MLACommonMetadata] = None,
+        mome_metadata: Optional[NPUMomeAttentionMetadata] = None,
+    ) -> torch.Tensor:
+        """FlashComm2.0 prefill path: MLA prolog -> SWA attention -> FC2 epilog."""
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        num_decode_tokens = attn_metadata.num_decode_tokens
+
+        prefill_hidden = hidden_states[num_decode_tokens:num_actual_tokens]
+        prefill_cos = cos[num_decode_tokens:num_actual_tokens]
+        prefill_sin = sin[num_decode_tokens:num_actual_tokens]
+
+        # get KV cache for this layer
+        kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
+
+        ### Q stream begins ###
+        q_lora = self.q_a_proj(prefill_hidden)
+        if self.use_mome:
+            q_lora = self._apply_MOME(
+                q_lora,
+                self.qa_conv,
+                0,
+                attn_metadata,
+                mome_metadata,
+            )
+        q_lora = self.q_a_layernorm(q_lora)
+        q = self.q_b_proj(q_lora)
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(
+            q,
+            [self.qk_nope_head_dim, self.qk_rope_head_dim],
+            dim=-1,
+        )
+        # FC2 is non-DSA prefill-only: no W_UK_T absorption needed
+
+        q_pe = torch_npu.npu_rotary_mul(
+            q_pe.view(-1, 1, self.num_local_heads, self.qk_rope_head_dim),
+            prefill_cos.view(-1, 1, 1, self.qk_rope_head_dim),
+            prefill_sin.view(-1, 1, 1, self.qk_rope_head_dim),
+            rotary_mode="half" if not self.rope_interleaved else "interleave",
+        ).squeeze(1)
+        q_nope = q_nope.contiguous()
+        q_pe = q_pe.contiguous()
+        ### Q stream ends ###
+
+        ### KV stream begins ###
+        kv = self.kv_a_proj_with_mqa(prefill_hidden)
+        k_nope, k_pe = torch.split(
+            kv,
+            [self.kv_lora_rank, self.qk_rope_head_dim],
+            dim=-1,
+        )
+        if self.use_mome:
+            k_nope = self._apply_MOME(
+                k_nope,
+                self.compresskv_conv,
+                1,
+                attn_metadata,
+                mome_metadata,
+            )
+
+        k_up_nope, k_pe, v_up = self._npu_kvrmsnorm_rope_cache(
+            k_nope,
+            k_pe,
+            kv_cache,
+            prefill_cos,
+            prefill_sin,
+            attn_metadata,
+            None,
+        )
+        ### KV stream ends ###
+
+        # --- SWA Attention ---
+        attn_output = self._apply_SWA_attention_prefill(
+            q_nope,
+            q_pe,
+            k_up_nope,
+            k_pe,
+            v_up,
+            attn_metadata,
+        )
+
+        # --- FC2 MLA Epilog ---
+        if self.use_mome:
+            attn_output = self._apply_MOME(
+                attn_output,
+                self.o_conv,
+                2,
+                attn_metadata,
+                mome_metadata,
+            )
+
+        # Write raw attn [num_prefill, local_heads*v_dim] into full N_total buffer
+        # so all_to_all distributes tokens matching _maybe_padding_and_slice.
+        attn_buf = torch.zeros(
+            hidden_states.shape[0], attn_output.shape[-1],
+            device=hidden_states.device, dtype=hidden_states.dtype)
+        attn_buf[num_decode_tokens:num_actual_tokens] = attn_output
+        # all_to_all: [tp_size, N_local, local_dim] -> [N_local, num_heads*v_dim]
+        attn_buf = attn_buf.view(self.tp_size, -1, attn_output.shape[-1])
+        output = torch.empty_like(attn_buf)
+        torch.distributed.all_to_all_single(output.flatten(), attn_buf.flatten(), group=get_tp_group().device_group)
+        attn_output = output.transpose(0, 1).reshape(-1, self.num_heads * self.v_head_dim)
+        return self.o_proj(attn_output)
 
     def _apply_SWA_attention_prefill(
         self,
@@ -1709,23 +1817,17 @@ class NPUPanguSparseAttention(torch.nn.Module):
         attn_metadata: Optional[MLACommonMetadata] = None,
         mome_metadata: Optional[NPUMomeAttentionMetadata] = None,
     ) -> torch.Tensor:
-        
-        enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer
 
         if self.use_mome:
             attn_output = self._apply_MOME(
                 attn_output,
                 self.o_conv,
-                2, 
+                2,
                 attn_metadata,
                 mome_metadata,
             )
-        if (attn_metadata.prefill is not None) and enable_flashcomm2:
-            # FlashComm2.0 prefill: return raw attn_output;
-            # all_to_all + o_proj done in npu_pangu_forward on full N_total buffer.
-            return attn_output
 
-        if enable_flashcomm2:
+        if self.enable_flashcomm2 and not self.is_dsa_layer:
             # Decode / mixed batch path: o_proj has disable_tp=True (full weight
             # [HS, num_heads*v_dim]), but attn_output has local heads only.
             # Zero-pad input to full heads dim so we can use self.o_proj directly
@@ -1816,26 +1918,13 @@ def npu_pangu_forward(
                     mome_metadata,
                 )
             elif enable_flashcomm2:
-                # FlashComm2.0 pure prefill: AllGather → Attention → AllToAll → o_proj(full)
-                attn_output = self._forward_prefill(
-                    hidden_states[num_decode_tokens:num_actual_tokens],
-                    cos[num_decode_tokens:num_actual_tokens],
-                    sin[num_decode_tokens:num_actual_tokens],
+                return self._forward_prefill_FC2(
+                    hidden_states,
+                    cos,
+                    sin,
                     attn_metadata,
                     mome_metadata,
                 )
-                # Write raw attn [num_prefill, local_heads*v_dim] into full N_total buffer
-                # so all_to_all distributes tokens matching _maybe_padding_and_slice.
-                attn_buf = torch.zeros(
-                    hidden_states.shape[0], attn_output.shape[-1],
-                    device=hidden_states.device, dtype=hidden_states.dtype)
-                attn_buf[num_decode_tokens:num_actual_tokens] = attn_output
-                # all_to_all: [tp_size, N_local, local_dim] → [N_local, num_heads*v_dim]
-                attn_buf = attn_buf.view(self.tp_size, -1, attn_output.shape[-1])
-                output = torch.empty_like(attn_buf)
-                torch.distributed.all_to_all_single(output.flatten(), attn_buf.flatten(), group=get_tp_group().device_group)
-                attn_output = output.transpose(0, 1).reshape(-1, self.num_heads * self.v_head_dim)
-                return self.o_proj(attn_output)
             else:
                 hidden_states[num_decode_tokens:num_actual_tokens] = self._forward_prefill(
                     hidden_states[num_decode_tokens:num_actual_tokens],
