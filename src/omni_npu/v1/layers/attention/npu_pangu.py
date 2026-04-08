@@ -1019,8 +1019,13 @@ class NPUPanguSparseAttention(torch.nn.Module):
                     meta_data_const_args=meta_data_args,
                 )
             else:
-                # Eager path: generate metadata then call operator
-                meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+                # Eager path: compute metadata once per step, cache for all SWA layers
+                _cached = getattr(forward_context, '_cached_sink_metadata_decode', None)
+                if _cached is None:
+                    meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+                    forward_context._cached_sink_metadata_decode = meta_data
+                else:
+                    meta_data = _cached
                 kwargs["meta_data"] = meta_data
                 attn_output[:, :num_actual_tokens] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
 
@@ -1466,7 +1471,14 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "k_sink_num": sink_k_nope.shape[0],
                 "block_size": self.block_size,
             }
-            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+            forward_context = get_forward_context()
+            # Compute metadata once per prefill step, cache for all SWA layers
+            _cached = getattr(forward_context, '_cached_sink_metadata_prefill', None)
+            if _cached is None:
+                meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+                forward_context._cached_sink_metadata_prefill = meta_data
+            else:
+                meta_data = _cached
             kwargs["meta_data"] = meta_data
             attn_output = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
 

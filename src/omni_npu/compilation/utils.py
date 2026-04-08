@@ -132,9 +132,16 @@ def capture_multi_fia_sink_graph_size(
             meta_data_const_args["actual_seq_lengths_kv"] = _persistent["aslkv_i64"]
             const_args["actual_seq_qlen"] = _persistent["asl_i64"]
             const_args["actual_seq_kvlen"] = _persistent["aslkv_i64"]
-        meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
-            **meta_data_const_args
-        )
+        # Compute metadata once during capture, cache for all SWA layers
+        _fctx = get_forward_context()
+        _cached = getattr(_fctx, '_cached_sink_metadata_capture', None)
+        if _cached is None:
+            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(
+                **meta_data_const_args
+            )
+            _fctx._cached_sink_metadata_capture = meta_data
+        else:
+            meta_data = _cached
         const_args["meta_data"] = meta_data
         result = torch.ops.custom.npu_fused_infer_attention_sink(**const_args)
         attn_output.copy_(result[0])
