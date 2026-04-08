@@ -469,6 +469,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         self.param_sink_number = param_sink_number
         self.on_ascend950 = on_ascend950()
         assert model_extra_config.operator_opt_config.use_noncontiguous_kv
+        self.enable_flashcomm2 = model_extra_config.parall_config.enable_flashcomm2
         self.dummy_value_cache = torch.zeros(
             (1, cache_config.block_size, 1, self.kv_lora_rank),
             device='npu',
@@ -543,7 +544,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             reduce_results=False,
             prefix=f"{self.layer_name}.o_proj",
             return_bias=False,
-            disable_tp=True if self.is_dsa_layer and model_extra_config.parall_config.ena_context_parallel else False,
+            disable_tp=True if (self.is_dsa_layer and model_extra_config.parall_config.ena_context_parallel) or (self.enable_flashcomm2 and not self.is_dsa_layer) else False,
         )
 
     def _init_rotary_emb(self):
@@ -853,12 +854,23 @@ class NPUPanguSparseAttention(torch.nn.Module):
             dtype=hidden_states.dtype,
         )
 
+        if self.enable_flashcomm2 and not self.is_dsa_layer:
+            # FlashComm2.0 dummy: simulate all_to_all + full o_proj
+            x = attn_output.view(self.tp_size, -1, attn_output.shape[-1])
+            output = torch.empty_like(x)
+            torch.distributed.all_to_all_single(output.flatten(), x.flatten(), group=get_tp_group().device_group)
+            attn_output = output.transpose(0, 1).reshape(attn_output.shape[0] // self.tp_size, -1)
+
         hidden_states = self.o_proj(attn_output)
+
         if self.tp_size > 1:
-            if self.all2all_backend == "naive":
+            if self.enable_flashcomm2 and not self.is_dsa_layer:
+                pass  # all_to_all + full o_proj already complete
+            elif self.all2all_backend == "naive":
                 hidden_states = get_tp_group().all_reduce(hidden_states)
             else:
                 hidden_states = get_tp_group().reduce_scatter(hidden_states, dim=0)
+
         return hidden_states
 
     def _forward_decode(
@@ -1697,6 +1709,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
         attn_metadata: Optional[MLACommonMetadata] = None,
         mome_metadata: Optional[NPUMomeAttentionMetadata] = None,
     ) -> torch.Tensor:
+        
+        enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer
 
         if self.use_mome:
             attn_output = self._apply_MOME(
@@ -1706,6 +1720,24 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 attn_metadata,
                 mome_metadata,
             )
+        if (attn_metadata.prefill is not None) and enable_flashcomm2:
+            # FlashComm2.0 prefill: return raw attn_output;
+            # all_to_all + o_proj done in npu_pangu_forward on full N_total buffer.
+            return attn_output
+
+        if enable_flashcomm2:
+            # Decode / mixed batch path: o_proj has disable_tp=True (full weight
+            # [HS, num_heads*v_dim]), but attn_output has local heads only.
+            # Zero-pad input to full heads dim so we can use self.o_proj directly
+            # (supports INT8 quantized weights). Only local heads are non-zero,
+            # so the result is a partial contribution — reduce_scatter sums all ranks.
+            tp_rank = get_tp_group().rank_in_group
+            local_dim = self.num_local_heads * self.v_head_dim
+            full_input = torch.zeros(
+                attn_output.shape[0], self.num_heads * self.v_head_dim,
+                device=attn_output.device, dtype=attn_output.dtype)
+            full_input[:, tp_rank * local_dim : (tp_rank + 1) * local_dim] = attn_output
+            return self.o_proj(full_input)
 
         hidden_states = self.o_proj(attn_output)
 
@@ -1739,6 +1771,8 @@ def npu_pangu_forward(
 
         enable_cp = model_extra_config.parall_config.ena_context_parallel and self.is_dsa_layer \
                     and not has_decode and num_actual_tokens > attn_metadata.num_prefills * self.tp_size * 2
+        enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer
+
         if self.tp_size > 1:
             if not self.all2all_backend == "naive" and not enable_cp:
                 hidden_states = get_tp_group().all_gather(hidden_states, dim=0)
@@ -1781,6 +1815,27 @@ def npu_pangu_forward(
                     attn_metadata,
                     mome_metadata,
                 )
+            elif enable_flashcomm2:
+                # FlashComm2.0 pure prefill: AllGather → Attention → AllToAll → o_proj(full)
+                attn_output = self._forward_prefill(
+                    hidden_states[num_decode_tokens:num_actual_tokens],
+                    cos[num_decode_tokens:num_actual_tokens],
+                    sin[num_decode_tokens:num_actual_tokens],
+                    attn_metadata,
+                    mome_metadata,
+                )
+                # Write raw attn [num_prefill, local_heads*v_dim] into full N_total buffer
+                # so all_to_all distributes tokens matching _maybe_padding_and_slice.
+                attn_buf = torch.zeros(
+                    hidden_states.shape[0], attn_output.shape[-1],
+                    device=hidden_states.device, dtype=hidden_states.dtype)
+                attn_buf[num_decode_tokens:num_actual_tokens] = attn_output
+                # all_to_all: [tp_size, N_local, local_dim] → [N_local, num_heads*v_dim]
+                attn_buf = attn_buf.view(self.tp_size, -1, attn_output.shape[-1])
+                output = torch.empty_like(attn_buf)
+                torch.distributed.all_to_all_single(output.flatten(), attn_buf.flatten(), group=get_tp_group().device_group)
+                attn_output = output.transpose(0, 1).reshape(-1, self.num_heads * self.v_head_dim)
+                return self.o_proj(attn_output)
             else:
                 hidden_states[num_decode_tokens:num_actual_tokens] = self._forward_prefill(
                     hidden_states[num_decode_tokens:num_actual_tokens],
