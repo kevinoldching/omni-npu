@@ -38,6 +38,7 @@ def prepare_module(monkeypatch):
         rank_in_group=1,
         device_group=DummyDeviceGroup(),
         all_gather=lambda tensor, dim=0: torch.cat([tensor, tensor], dim=dim),
+        reduce_scatter=lambda tensor, dim=0: tensor,
     )
     context_holder = SimpleNamespace(attn_metadata=None)
     monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
@@ -129,6 +130,48 @@ def test_all2all_prepare_permute_no_quant(prepare_module):
     assert result.output_splits == [1, 1]
     assert result.expert_tokens.equal(tokens_per_local_expert)
     assert stubs.torch_npu.npu_moe_init_routing_v2.call_args.kwargs["quant_mode"] == -1
+
+
+def test_agrs_prepare_permute_no_quant_all_gathers_before_routing(prepare_module):
+    """AGRS non-quant path all_gather(x) and all_gather(topk_ids) before npu_moe_init_routing_v2."""
+    module, stubs = prepare_module
+    layer = SimpleNamespace(
+        global_num_experts=4,
+        local_num_experts=2,
+        ep_size=stubs.ep_group.world_size,
+        quant_config=None,
+        quant_method=SimpleNamespace(
+            moe_quant_config=None,
+            num_of_redundant_experts=0,
+        ),
+        w13_weight=torch.zeros(2, 1, 1),
+    )
+    x_local = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
+    topk_local = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+    expanded_x = torch.ones(4, 3)
+    expanded_row_idx = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    expert_tokens = torch.tensor([1, 1, 1, 1], dtype=torch.int32)
+    stubs.torch_npu.npu_moe_init_routing_v2.return_value = (
+        expanded_x,
+        expanded_row_idx,
+        expert_tokens,
+        None,
+    )
+
+    handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    result = handler.prepare_permute(layer=layer, x=x_local, topk_ids=topk_local)
+
+    expected_gathered_x = stubs.ep_group.all_gather(x_local, dim=0)
+    expected_gathered_topk = stubs.ep_group.all_gather(topk_local, dim=0)
+    args, kwargs = stubs.torch_npu.npu_moe_init_routing_v2.call_args
+    assert torch.equal(args[0], expected_gathered_x)
+    assert torch.equal(args[1], expected_gathered_topk)
+    assert kwargs["active_expert_range"] == [2, 4]
+    assert kwargs["row_idx_type"] == 0
+    assert kwargs["quant_mode"] == -1
+    assert result.dynamic_scale is None
+    assert torch.equal(result.hidden_states_sorted_by_experts, expanded_x)
+    assert result.dtype == x_local.dtype
 
 
 def test_agrs_prepare_permute_with_quant(prepare_module):
@@ -329,13 +372,14 @@ def test_agrs_unpermute_finalize_quant_masks_out_of_range_experts(prepare_module
     )
     stubs.torch_npu.npu_moe_finalize_routing.return_value = torch.ones(2, 2, dtype=torch.float32)
     handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    # all_gather concatenates local topk along dim=0; ids must match gathered weights shape.
     prepare_result = module.AGRSPreparePermuteResult(
         hidden_states_sorted_by_experts=torch.zeros(2, 2),
         expert_tokens=torch.tensor([1, 1], dtype=torch.int32),
         dynamic_scale=torch.ones(2),
         expert_range=[2, 4],
         expanded_row_idx=torch.tensor([0, 1], dtype=torch.int32),
-        gathered_topk_ids=torch.tensor([[0], [3]], dtype=torch.int32),
+        gathered_topk_ids=torch.tensor([[0], [3], [0], [3]], dtype=torch.int32),
         dtype=torch.float16,
     )
     topk_weights = torch.ones(2, 1, dtype=torch.float32)
@@ -351,7 +395,9 @@ def test_agrs_unpermute_finalize_quant_masks_out_of_range_experts(prepare_module
 
     assert y.dtype == torch.float16
     scales = stubs.torch_npu.npu_moe_finalize_routing.call_args.kwargs["scales"]
-    assert torch.equal(scales, torch.tensor([[0.0], [1.0]], dtype=torch.float32))
+    assert torch.equal(
+        scales, torch.tensor([[0.0], [1.0], [0.0], [1.0]], dtype=torch.float32)
+    )
 
 
 def test_agrs_unpermute_finalize_quant_row_idx_type_1_uses_grouped_finalize(
@@ -408,7 +454,7 @@ def test_agrs_unpermute_finalize_quant_row_idx_type_1_uses_grouped_finalize(
     kwargs = stubs.torch_npu.npu_grouped_matmul_finalize_routing.call_args.kwargs
     assert torch.allclose(kwargs["logit"], torch.tensor([0.2, 0.8, 0.3, 0.3]))
     assert torch.equal(kwargs["row_index"], torch.tensor([0, 0, 1, 1], dtype=torch.int64))
-    assert kwargs["output_bs"] == 2
+    assert kwargs["output_bs"] == handler.batch_size * stubs.ep_group.world_size
     assert kwargs["group_list_type"] == 1
     assert kwargs["bias"] is layer.w2_bias
     assert kwargs["shared_input"] is None

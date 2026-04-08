@@ -83,7 +83,6 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
         is_need_slice = (
             not model_extra_config.parall_config.ena_seq_parallel
             and self.tp_size > 1 and not is_sequence_parallel
-            and strategy in ["all2all", "dispatch_combine"]
         )
         x_slice = hidden_states
         if is_need_slice:

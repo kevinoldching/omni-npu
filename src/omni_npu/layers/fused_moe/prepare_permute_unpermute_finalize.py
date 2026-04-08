@@ -193,8 +193,8 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         expert_range = [experts_start_idx, experts_end_idx]
         row_idx_type = 0
         if layer.quant_config is None:
-            gathered_x = get_dp_group().all_gather(x, dim=0)
-            gathered_topk_ids = get_dp_group().all_gather(topk_ids, dim=0)
+            gathered_x = get_ep_group().all_gather(x, dim=0)
+            gathered_topk_ids = get_ep_group().all_gather(topk_ids, dim=0)
             expanded_x, expanded_row_idx, expert_tokens, _ = torch_npu.npu_moe_init_routing_v2(
                 gathered_x,
                 gathered_topk_ids,
@@ -215,9 +215,9 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
             if self.is_a2_device and not is_prefill:
                 row_idx_type = 1
             x_int8, x_scale = torch_npu.npu_dynamic_quant(x)
-            x_int8 = get_dp_group().all_gather(x_int8, dim=0)
-            x_scale = get_dp_group().all_gather(x_scale, dim=0)
-            gathered_topk_ids = get_dp_group().all_gather(topk_ids, dim=0)
+            x_int8 = get_ep_group().all_gather(x_int8, dim=0)
+            x_scale = get_ep_group().all_gather(x_scale, dim=0)
+            gathered_topk_ids = get_ep_group().all_gather(topk_ids, dim=0)
             expanded_x, expanded_row_idx, expert_tokens, dynamic_scale = torch_npu.npu_moe_init_routing_v2(
                 x_int8,
                 gathered_topk_ids,
@@ -260,12 +260,12 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         row_idx_type = agrs_prepare_permute_result.row_idx_type
         expert_tokens = agrs_prepare_permute_result.expert_tokens
 
-        gathered_topk_weights = get_dp_group().all_gather(topk_weights, dim=0)
+        gathered_topk_weights = get_ep_group().all_gather(topk_weights, dim=0)
 
         if layer.quant_config is not None:
             if row_idx_type == 1:
                 x, pertoken_scale = hidden_states
-                batch_size = self.batch_size * get_dp_group().world_size
+                batch_size = self.batch_size * get_ep_group().world_size
                 range1 = torch.arange(0, expanded_row_idx.shape[0], dtype=torch.int32, device="npu")
                 range2 = range1 * GROUPED_FINALIZE_ROW_INDEX_STRIDE
                 mask = (range1 >= torch.sum(expert_tokens)).to(torch.int32)
@@ -325,8 +325,8 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
                 export_for_source_row=gathered_topk_ids,
                 drop_pad_mode=3,
             )
-        y = get_dp_group().reduce_scatter(y, dim=0)
-        return get_tp_group().all_reduce(y)
+        y = get_ep_group().reduce_scatter(y, dim=0)
+        return y
 
 
 class DispatchCombinePrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
