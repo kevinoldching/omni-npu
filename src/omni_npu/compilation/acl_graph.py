@@ -284,7 +284,13 @@ class ACLGraphWrapper:
                 entry.persistent_seq_lens["asl_i32"].copy_(_new_asl.to(torch.int32))
                 entry.persistent_seq_lens["aslkv_i32"].copy_(_new_aslkv.to(torch.int32))
 
+        # Set core limit for replay: sink operators need aic=9/aiv=18
+        _replay_stream = torch_npu.npu.current_stream()
+        if entry.persistent_seq_lens is not None:
+            torch.npu.set_stream_limit(_replay_stream, 9, 18)
         entry.aclgraph.replay()
+        if entry.persistent_seq_lens is not None:
+            torch.npu.reset_stream_limit(_replay_stream)
 
         # Updates after replay to improve performance, temporal ordering ensured via inter-stream events.
         if self.vllm_config.model_config.use_mla:

@@ -1006,6 +1006,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "rope_head_dim": q_pe.shape[-1],
                 "k_sink_num": sink_k_nope.shape[0],
                 "block_size": self.block_size,
+                "aic_core_num": 9,
+                "aiv_core_num": 18,
             }
             forward_context = get_forward_context()
             if forward_context.capturing:
@@ -1027,7 +1029,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 else:
                     meta_data = _cached
                 kwargs["meta_data"] = meta_data
+                _stream = torch_npu.npu.current_stream()
+                torch.npu.set_stream_limit(_stream, 9, 18)
                 attn_output[:, :num_actual_tokens] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
+                torch.npu.reset_stream_limit(_stream)
 
 
         attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank) 
@@ -1470,6 +1475,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "rope_head_dim": q_pe.shape[-1],
                 "k_sink_num": sink_k_nope.shape[0],
                 "block_size": self.block_size,
+                "aic_core_num": 9,
+                "aiv_core_num": 18,
             }
             forward_context = get_forward_context()
             # Compute metadata once per prefill step, cache for all SWA layers
@@ -1480,7 +1487,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
             else:
                 meta_data = _cached
             kwargs["meta_data"] = meta_data
+            _stream = torch_npu.npu.current_stream()
+            torch.npu.set_stream_limit(_stream, 9, 18)
             attn_output = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
+            torch.npu.reset_stream_limit(_stream)
 
         return attn_output.view(-1, self.num_local_heads * self.v_head_dim)
 
