@@ -124,16 +124,18 @@ def _mock_torch_npu():
             k_nope = latent_kv.new_zeros(T, 1, 1, D - R)
         return rope_cache, nope_cache, k_pe, k_nope
 
-    with patch.multiple(
-        "torch_npu",
-        npu_lightning_indexer=MagicMock(side_effect=lightning_indexer),
-        npu_mla_prolog_v3=MagicMock(side_effect=mla_prolog_v3),
-        npu_scatter_nd_update_=MagicMock(side_effect=scatter_nd_update_),
-        npu_rotary_mul=MagicMock(side_effect=rotary_mul),
-        npu_interleave_rope=MagicMock(side_effect=interleave_rope),
-        npu_transpose_batchmatmul=MagicMock(side_effect=transpose_batchmatmul),
-        npu_sparse_flash_attention=MagicMock(side_effect=sparse_flash_attention),
-        npu_kv_rmsnorm_rope_cache=MagicMock(side_effect=kv_rmsnorm_rope_cache),
+    with ( 
+        patch.multiple(
+            "torch_npu",
+            npu_lightning_indexer=MagicMock(side_effect=lightning_indexer),
+            npu_mla_prolog_v3=MagicMock(side_effect=mla_prolog_v3),
+            npu_scatter_nd_update_=MagicMock(side_effect=scatter_nd_update_),
+            npu_rotary_mul=MagicMock(side_effect=rotary_mul),
+            npu_interleave_rope=MagicMock(side_effect=interleave_rope),
+            npu_transpose_batchmatmul=MagicMock(side_effect=transpose_batchmatmul),
+            npu_kv_rmsnorm_rope_cache=MagicMock(side_effect=kv_rmsnorm_rope_cache),
+        ),
+        patch("torch.ops.custom", npu_sparse_flash_attention_enhance=MagicMock(side_effect=sparse_flash_attention))
     ):
         yield
 

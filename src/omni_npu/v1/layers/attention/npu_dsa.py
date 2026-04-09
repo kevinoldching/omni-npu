@@ -628,7 +628,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
     ) -> torch.Tensor: # [T, N, L]
         if None in [q_cumlens, kv_lens, block_table, topk_idx]:
             return torch.zeros_like(q_nope) # dummy
-        return torch_npu.npu_sparse_flash_attention(
+        return torch.ops.custom.npu_sparse_flash_attention_enhance(
             query=q_nope,            # [T, N, L]
             key=k_nope,              # [*, pg, 1, L]
             value=k_nope,            # [*, pg, 1, L]
