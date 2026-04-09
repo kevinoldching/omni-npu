@@ -1016,6 +1016,14 @@ class NPUModelRunner(GPUModelRunner):
     @init_config_decorator
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         super().initialize_kv_cache(kv_cache_config)
+
+    def initialize_kv_cache_tensors(
+        self, kv_cache_config: KVCacheConfig, kernel_block_sizes: list[int]
+    ) -> dict[str, torch.Tensor]:
+        kv_caches = super().initialize_kv_cache_tensors(kv_cache_config, kernel_block_sizes)
+        if has_kv_transfer_group():
+            self.kv_caches_dict = kv_caches
+        return kv_caches
     
     def kv_cache_after_wake_up(self) -> None:
         attn_layers = self.compilation_config.static_forward_context
@@ -1059,4 +1067,4 @@ class NPUModelRunner(GPUModelRunner):
         if self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.kv_connector == "LLMDataDistConnector":
             if has_kv_transfer_group():
                 logger.info(f"reregister_kv_caches")
-                get_kv_transfer_group().register_kv_caches(self.kv_caches)
+                get_kv_transfer_group().register_kv_caches(self.kv_caches_dict)
