@@ -25,47 +25,35 @@ def create_plugin_decorator(entry_point_group: str, pre_method: str, post_method
     """
     def decorator(func):
         """Decorator that applies plugin pre/post hooks."""
-
         if entry_point_group not in _cached_eps:
             _cached_eps[entry_point_group] = entry_points(group=entry_point_group)
+        
         eps = _cached_eps[entry_point_group]
+        
+        _plugin_classes = []
+        for ep in eps:
+            try:
+                cls = ep.load()
+                _plugin_classes.append(cls)
+                logger.info(f"Pre-loaded plugin class: {cls.__name__}")
+            except Exception as e:
+                logger.warning(f"Failed to pre-load plugin {ep.name}: {e}")
 
         def wrapper(*args, **kwargs):
-            # Load plugin classes from entry points
-
-            plugin_list = []
-            for ep in eps:
-                try:
-                    plugin_class = ep.load()
-                    plugin_list.append(plugin_class())
-                except Exception as e:
-                    logger.warning(f'Failed to load plugin {ep.name}: {e}')
-
-            # Pre-hooks: loop through all plugins
+            plugin_list = [cls() for cls in _plugin_classes]
+            
+            # Pre-hooks
             for plugin in plugin_list:
                 if hasattr(plugin, pre_method):
-                    try:
-                        getattr(plugin, pre_method)(*args, **kwargs)
-                    except Exception as e:
-                        logger.exception(f"Plugin {plugin.__class__.__name__}.{pre_method} failed: {e}")
-                        raise
-                else:
-                    logger.warning(f'Plugin {plugin.__class__.__name__} missing method: {pre_method}')
-
-            # Execute original function
+                    getattr(plugin, pre_method)(*args, **kwargs)
+            
             ret = func(*args, **kwargs)
-
-            # Post-hooks: loop through all plugins
+            
+            # Post-hooks
             for plugin in plugin_list:
                 if hasattr(plugin, post_method):
-                    try:
-                        getattr(plugin, post_method)(*args, **kwargs)
-                    except Exception as e:
-                        logger.exception(f"Plugin {plugin.__class__.__name__}.{post_method} failed: {e}")
-                        raise
-                else:
-                    logger.warning(f'Plugin {plugin.__class__.__name__} missing method: {post_method}')
-
+                    getattr(plugin, post_method)(*args, **kwargs)
+            
             return ret
         return wrapper
     return decorator

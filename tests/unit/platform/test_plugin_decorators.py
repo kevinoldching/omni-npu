@@ -162,7 +162,7 @@ class TestCreatePluginDecorator:
             test_func()
 
     def test_plugin_decorator_plugin_missing_pre_method(self, monkeypatch):
-        """Test warning when plugin missing pre_method (covers line 53)."""
+        """Test that plugin missing pre_method is silently skipped (no warning logged)."""
         mock_plugin = Mock(spec=[])  # No pre_method attribute
         mock_plugin.post_method = Mock()
 
@@ -193,14 +193,18 @@ class TestCreatePluginDecorator:
         def test_func():
             return "done"
 
-        test_func()
+        result = test_func()
 
-        # Verify warning was logged for missing pre_method
+        # Function should still execute and return correct result
+        assert result == "done"
+        # Post-hook should still be called
+        mock_plugin.post_method.assert_called_once()
+        # No warning should be logged for missing pre_method (silently skipped)
         warning_calls = [call for call in mock_logger.warning.call_args_list]
-        assert any("missing method: pre_method" in str(call) for call in warning_calls)
+        assert not any("missing method: pre_method" in str(call) for call in warning_calls)
 
     def test_plugin_decorator_plugin_missing_post_method(self, monkeypatch):
-        """Test warning when plugin missing post_method (covers line 67)."""
+        """Test that plugin missing post_method is silently skipped (no warning logged)."""
         mock_plugin = Mock(spec=["pre_method"])
         mock_plugin.pre_method = Mock()
 
@@ -231,11 +235,15 @@ class TestCreatePluginDecorator:
         def test_func():
             return "done"
 
-        test_func()
+        result = test_func()
 
-        # Verify warning was logged for missing post_method
+        # Function should still execute and return correct result
+        assert result == "done"
+        # Pre-hook should still be called
+        mock_plugin.pre_method.assert_called_once()
+        # No warning should be logged for missing post_method (silently skipped)
         warning_calls = [call for call in mock_logger.warning.call_args_list]
-        assert any("missing method: post_method" in str(call) for call in warning_calls)
+        assert not any("missing method: post_method" in str(call) for call in warning_calls)
 
     def test_plugin_decorator_failed_to_load_plugin(self, monkeypatch):
         """Test handling of failed plugin loading (covers lines 38-42)."""
@@ -270,9 +278,9 @@ class TestCreatePluginDecorator:
 
         # Function should still execute
         assert result == "done"
-        # Warning should be logged
+        # Warning should be logged (now "Failed to pre-load plugin" instead of "Failed to load plugin")
         mock_logger.warning.assert_called()
-        assert "Failed to load plugin" in mock_logger.warning.call_args[0][0]
+        assert "Failed to pre-load plugin" in mock_logger.warning.call_args[0][0]
 
     def test_plugin_decorator_no_plugins(self, monkeypatch):
         """Test decorator with no plugins registered."""
