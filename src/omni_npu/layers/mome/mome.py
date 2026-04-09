@@ -34,6 +34,7 @@ class NPUAggregateConv(AggregateConv):
             cache_idx_offset = 0
 
         decode_token_num = self.spec_token_num + 1
+        num_accepted_tokens = forward_context.num_accepted_tokens
 
         if (attn_metadata.num_prefills > 0 or not batch_descriptor.uniform or short_prefill) and not force_decode:
             batch_size = len(query_start_loc) - 1
@@ -42,7 +43,8 @@ class NPUAggregateConv(AggregateConv):
                 s = query_start_loc[i]
                 e = query_start_loc[i + 1]
                 local_input = hidden_states[s: e]
-                conv_input = torch.cat([self.cache_states[cache_slot_id[i], :self.cache_length].contiguous(), local_input], dim=0)
+                offset = max(num_accepted_tokens[i] - 1, 0)
+                conv_input = torch.cat([self.cache_states[cache_slot_id[i], offset: self.cache_length + offset].contiguous(), local_input], dim=0)
                 conv_input_transpose = conv_input.unsqueeze(dim=1)
                 weight = self.merge_conv.weight.squeeze(1).transpose(0, 1)
                 conv_output = torch.ops.custom.npu_aggregate_hidden(
@@ -62,9 +64,14 @@ class NPUAggregateConv(AggregateConv):
             conv_output =  torch.cat(conv_output_list, dim=0)
         else:
             batch_size = hidden_states.shape[0] // (self.spec_token_num + 1)
-            current_state = hidden_states.view(batch_size, decode_token_num, -1)
-            conv_input = torch.cat([self.cache_states[cache_slot_id[:batch_size], :self.cache_length], current_state], dim=1)
+            conv_cache = self.cache_states[cache_slot_id[:batch_size]]
+            if self.spec_token_num > 0:
+                shift_idx = self.base_idx + num_accepted_tokens[:batch_size].unsqueeze(1) - 1
+                gather_idx = shift_idx.unsqueeze(-1).expand(-1, -1, self.hidden_size)
+                conv_cache = torch.gather(conv_cache, dim=1, index=gather_idx)
 
+            current_state = hidden_states.view(batch_size, decode_token_num, -1)
+            conv_input = torch.cat([conv_cache, current_state], dim=1)
             conv_input_transpose = conv_input.permute(0, 2, 1)
             conv_output = self.merge_conv(conv_input_transpose).permute(0, 2, 1).reshape(-1, self.hidden_size)
 

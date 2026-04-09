@@ -66,6 +66,7 @@ class MoMEPatch(VLLMPatch):
             self.cache_capacity = self.cache_length + spec_token_num
             self.spec_token_num = spec_token_num
             self.cache_states = torch.zeros((self.max_num_seqs + 1, self.cache_capacity, hidden_size), device='npu')
+            self.base_idx = torch.arange(self.cache_length, device='npu').unsqueeze(0)
 
         def cache_lmove(self, cache_slot_id: torch.Tensor, target_indices: torch.Tensor):
             tmp = torch.gather(self.cache_states[1:], 1, target_indices.unsqueeze(-1).expand(-1, -1, self.hidden_size))
@@ -94,6 +95,7 @@ class MoMEPatch(VLLMPatch):
                 query_start_loc = attn_metadata.query_start_loc
                 cache_slot_id = forward_context.cache_slot_id
                 cache_idx_offset = 0
+            num_accepted_tokens = forward_context.num_accepted_tokens
             if (attn_metadata.num_prefills > 0 or batch_descriptor.num_tokens > attn_metadata.num_decodes or short_prefill) and not force_decode:
                 batch_size = len(query_start_loc) - 1
                 conv_output_list = []
@@ -101,7 +103,8 @@ class MoMEPatch(VLLMPatch):
                     s = query_start_loc[i]
                     e = query_start_loc[i + 1]
                     local_input = hidden_states[s: e]
-                    conv_input = torch.cat([self.cache_states[cache_slot_id[i], :self.cache_length], local_input], dim=0)
+                    offset = max(num_accepted_tokens[i] - 1, 0)
+                    conv_input = torch.cat([self.cache_states[cache_slot_id[i], offset: self.cache_length + offset], local_input], dim=0)
                     conv_input_transpose = conv_input.transpose(1, 0)
                     conv_output = self.merge_conv(conv_input_transpose).transpose(1, 0)
                     if not self.padding and cache_slot_id[i] == 0:
@@ -115,7 +118,12 @@ class MoMEPatch(VLLMPatch):
                 conv_output =  torch.cat(conv_output_list, dim=0)
             else:
                 num_tokens = hidden_states.shape[0]
-                conv_input = torch.cat([self.cache_states[cache_slot_id[:num_tokens], :self.cache_length], hidden_states.unsqueeze(1)], dim=1)
+                conv_cache = self.cache_states[cache_slot_id[:num_tokens]]
+                if self.spec_token_num > 0:
+                    shift_idx = self.base_idx + num_accepted_tokens[:num_tokens].unsqueeze(1) - 1
+                    gather_idx = shift_idx.unsqueeze(-1).expand(-1, -1, self.hidden_size)
+                    conv_cache = torch.gather(conv_cache, dim=1, index=gather_idx)
+                conv_input = torch.cat([conv_cache, current_state], dim=1)
                 conv_input_transpose = conv_input.permute(0, 2, 1)
                 conv_output = self.merge_conv(conv_input_transpose).permute(0, 2, 1).view(-1, self.hidden_size)
                 # idx 0 for new requests padding 0

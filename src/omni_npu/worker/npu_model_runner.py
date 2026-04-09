@@ -143,6 +143,10 @@ class NPUModelRunner(GPUModelRunner):
             self.req_cache_map = {self.max_num_reqs + 1: 0}
             self.cache_slot_id = torch.zeros(self.max_num_reqs, 
                                     dtype=torch.long, device=self.device)
+            self.cpu_cache_slot_id = torch.zeros(self.max_num_reqs,
+                                                 dtype=torch.long,
+                                                 device="cpu",
+                                                 pin_memory=True)
             self.cache_length = self.router_sliding_window - 1
             spec_token_num = 0
             if self.speculative_config:
@@ -154,52 +158,58 @@ class NPUModelRunner(GPUModelRunner):
         if getattr(hf_config, "use_mhc", False) and hasattr(hf_config, "vision_config"):
             self.inputs_embeds.gpu=self.inputs_embeds.gpu.repeat(1,hf_config.mhc_num_stream)
 
-    def _bookkeeping_sync(
-        self,
-        scheduler_output: "SchedulerOutput",
-        sampler_output: SamplerOutput,
-        logits: torch.Tensor | None,
-        hidden_states: torch.Tensor,
-        num_scheduled_tokens: int,
-        spec_decode_metadata: SpecDecodeMetadata | None,
-    ) -> tuple[
-        dict[str, int],
-        LogprobsLists | None,
-        list[list[int]],
-        dict[str, LogprobsTensors | None],
-        list[str],
-        dict[str, int],
-        list[int],
-    ]:
-        ret = super()._bookkeeping_sync(scheduler_output, sampler_output, logits, hidden_states, num_scheduled_tokens, spec_decode_metadata)
+    def _update_states_after_model_execute(
+        self, output_token_ids: torch.Tensor
+    ) -> None:
+        """Update the cached states after model execution.
 
-        if spec_decode_metadata and self.router_sliding_window > 0:
-            num_accepted_tokens = (sampler_output.sampled_token_ids != -1).sum(dim=-1)
-            num_reqs = self.input_batch.num_reqs
-            spec_shifts = num_accepted_tokens - 1
-            indices_to_copy = ((self.cache_range.unsqueeze(0) + spec_shifts.unsqueeze(1)) % self.cache_capacity)
-            self.target_indices[:num_reqs].copy_(indices_to_copy)
-            self.model.model.layer_cache_lmove(
-                self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
-            self.drafter.model.model.layer_cache_lmove(
-                self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
-        return ret
+        This is used for MTP/EAGLE for hybrid models, as in linear attention,
+        only the last token's state is kept. In MTP/EAGLE, for draft tokens
+        the state are kept util we decide how many tokens are accepted for
+        each sequence, and a shifting is done during the next iteration
+        based on the number of accepted tokens.
+        """
+        # Find the number of accepted tokens for each sequence.
+        num_accepted_tokens = (
+            (
+                torch.cat(
+                    [
+                        output_token_ids,
+                        torch.full(
+                            (output_token_ids.size(0), 1),
+                            -1,
+                            device=output_token_ids.device,
+                        ),
+                    ],
+                    dim=1,
+                )
+                == -1
+            )
+            .int()
+            .argmax(-1)
+            .cpu()
+            .numpy()
+        )
+        for i, num_tokens in enumerate(num_accepted_tokens):
+            self.input_batch.num_accepted_tokens_cpu[i] = num_tokens
 
     def _build_conv_context(self, dummy:bool = False):
         forward_context = get_forward_context()
         if not dummy:
-            keys_to_remove = [k for k in self.req_cache_map if k not in self.input_batch.req_ids]
-            for k in keys_to_remove:
-                del self.req_cache_map[k]
-            for idx, req_id in enumerate(self.input_batch.req_ids):
-                if req_id in self.req_cache_map:
-                    cache_id = self.req_cache_map[req_id]
-                    self.cache_slot_id[idx] = cache_id
-                else:
-                    self.cache_slot_id[idx] = 0
-                self.req_cache_map[req_id] = idx + 1
-            self.cache_slot_id[self.input_batch.num_reqs:] = 0
+            req_ids = self.input_batch.req_ids
+            num_reqs = self.input_batch.num_reqs
+            new_cache_map = {}
+            cpu_slots_view = self.cpu_cache_slot_id.numpy()
+            for idx, req_id in enumerate(req_ids):
+                cpu_slots_view[idx] = self.req_cache_map.get(req_id, 0)
+                new_cache_map[req_id] = idx + 1
+            if num_reqs < self.max_num_reqs:
+                cpu_slots_view[num_reqs:] = 0
+            self.req_cache_map = new_cache_map
+            self.cache_slot_id.copy_(self.cpu_cache_slot_id, non_blocking=True)
+
         forward_context.cache_slot_id = self.cache_slot_id
+        forward_context.num_accepted_tokens = self.num_accepted_tokens.gpu
 
     def _model_forward(
         self,
