@@ -143,7 +143,7 @@ class NPUDSADecodeMetadata(MLACommonDecodeMetadata):
 
 @dataclass
 class NPUDSAMetadata(MLACommonMetadata[NPUDSADecodeMetadata]):
-    pass
+    slot_indices: Optional[torch.Tensor] = None
 
 
 class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
@@ -207,6 +207,12 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
             metadata.decode.mc2_mask = self._generate_activate_mask(metadata.num_actual_tokens)
             metadata.slot_mapping = self._align_slot_mapping(metadata.slot_mapping, metadata.num_reqs)
 
+        block_size = self.kv_cache_spec.block_size
+        metadata.slot_indices = torch.stack([
+            metadata.slot_mapping // block_size,
+            metadata.slot_mapping % block_size,
+        ], dim=1)
+        
         if metadata.prefill is not None:
             metadata.prefill.query_cumlens = torch.cumsum(metadata.prefill.query_start_loc[1:] - metadata.prefill.query_start_loc[:-1], dim=0, dtype=torch.int32)
             metadata.prefill.seq_lens = common_attn_metadata.seq_lens[-metadata.prefill.query_cumlens.shape[0]:]

@@ -191,15 +191,10 @@ class NPUPanguIndexer(torch.nn.Module):
     def _update_indexer_cache_unquant(
         self,
         k: torch.Tensor,
-        slot_mapping: torch.Tensor,
+        slot_indices: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor],
     ) -> bool:
 
-        slot_indices = torch.stack([
-            slot_mapping // self.block_size,
-            slot_mapping % self.block_size,
-            ], dim=1,
-        )
         # TODO: need fix
         torch.ops.custom.npu_ai_infra_scatter_block_update_(
             kv_cache[1],
@@ -211,7 +206,7 @@ class NPUPanguIndexer(torch.nn.Module):
     def _update_indexer_cache_quant(
         self,
         k: torch.Tensor,
-        slot_mapping: torch.Tensor,
+        slot_indices: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor],
     ) -> bool:
 
@@ -220,11 +215,6 @@ class NPUPanguIndexer(torch.nn.Module):
                 (k.shape[0], 1), dtype=torch.float32, device=k.device,
             )
             k_hif8 = torch_npu.npu_dtype_cast(k, torch_npu.hifloat8)
-            slot_indices = torch.stack([
-                slot_mapping // self.block_size,
-                slot_mapping % self.block_size,
-                ], dim=1,
-            )
             torch_npu.npu_scatter_nd_update_(
                 kv_cache[1].view(torch.int8),
                 slot_indices,
@@ -300,7 +290,7 @@ class NPUPanguIndexer(torch.nn.Module):
 
         self._update_indexer_cache(
             k,
-            attn_metadata.slot_mapping,
+            attn_metadata.slot_indices,
             kv_cache,
         )
 
@@ -378,9 +368,13 @@ class NPUPanguIndexer(torch.nn.Module):
         k = sp_manager.ag_tokens(k)
 
         weights = self.weights_proj(cp_x)
+        cp_slot_indices = torch.stack([
+            sp_manager.cp_slot_mapping // self.block_size,
+            sp_manager.cp_slot_mapping % self.block_size,
+        ], dim=1)
         self._update_indexer_cache(
             k,
-            sp_manager.cp_slot_mapping,
+            cp_slot_indices,
             kv_cache,
         )
 
