@@ -314,7 +314,7 @@ class ACLGraphWrapper:
             return
         with torch.npu.stream(update_stream):
             for key in attn_keys:
-                if key not in self.attn_layer_names and key not in graph_params.events:
+                if key not in self.attn_layer_names or key not in graph_params.events[runtime_shape]:
                     continue
                 param = graph_params.attn_params[runtime_shape][key]
                 handle = graph_params.handles[runtime_shape][key]
@@ -460,7 +460,7 @@ class ACLGraphWrapper:
         graph_params = get_graph_params()
         with torch.npu.stream(update_stream):
             for key in attn_metadata:
-                if key not in self.attn_layer_names and key not in graph_params.events:
+                if key not in self.attn_layer_names or key not in graph_params.events[runtime_shape]:
                     continue
                 param = graph_params.attn_params[runtime_shape][key]
                 handle = graph_params.handles[runtime_shape][key]

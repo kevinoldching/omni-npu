@@ -557,9 +557,9 @@ class TestACLGraphWrapperUpdateMethods:
             else:
                 mock_attn_param.update({"sink_number": 0})
 
-        mock_graph_params.attn_params = {1: [mock_attn_param]}
-        mock_graph_params.handles = {1: [MagicMock()]}
-        mock_graph_params.events = {1: [MagicMock()]}
+        mock_graph_params.attn_params = {1: {0: mock_attn_param}}
+        mock_graph_params.handles = {1: {0: MagicMock()}}
+        mock_graph_params.events = {1: {0: MagicMock()}}
         mock_graph_params.workspaces = {1: MagicMock()}
         return mock_graph_params
 
@@ -640,9 +640,9 @@ class TestACLGraphWrapperUpdateMethods:
             "block_table": MagicMock(),
             "block_size": 16,
         }
-        mock_graph_params.attn_params = {1: [mock_attn_param]}
-        mock_graph_params.handles = {1: [MagicMock()]}
-        mock_graph_params.events = {1: [MagicMock()]}
+        mock_graph_params.attn_params = {1: {0: mock_attn_param}}
+        mock_graph_params.handles = {1: {0: MagicMock()}}
+        mock_graph_params.events = {1: {0: MagicMock()}}
         mock_graph_params.workspaces = {1: MagicMock()}
 
         # Setup metadata
@@ -686,9 +686,9 @@ class TestACLGraphWrapperUpdateMethods:
             "key": MagicMock(),
             "value": MagicMock(),
         }
-        mock_graph_params.attn_params = {1: [mock_attn_param]}
-        mock_graph_params.handles = {1: [MagicMock()]}
-        mock_graph_params.events = {1: [MagicMock()]}
+        mock_graph_params.attn_params = {1: {0: mock_attn_param}}
+        mock_graph_params.handles = {1: {0: MagicMock()}}
+        mock_graph_params.events = {1: {0: MagicMock()}}
         mock_graph_params.workspaces = {1: MagicMock()}
 
         # Setup metadata
@@ -787,9 +787,9 @@ class TestACLGraphWrapperUpdateMethods:
             "next_tokens": 20,
             "learnable_sink": MagicMock()
         }
-        mock_graph_params.attn_params = {1: [mock_attn_param]}
-        mock_graph_params.handles = {1: [MagicMock()]}
-        mock_graph_params.events = {1: [MagicMock()]}
+        mock_graph_params.attn_params = {1: {0: mock_attn_param}}
+        mock_graph_params.handles = {1: {0: MagicMock()}}
+        mock_graph_params.events = {1: {0: MagicMock()}}
         mock_graph_params.workspaces = {1: MagicMock()}
 
         mock_get_graph_params.return_value = mock_graph_params
