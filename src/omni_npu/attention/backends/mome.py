@@ -262,6 +262,13 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     num_accepted_tokens, non_blocking=True
                 )
                 num_accepted_tokens = self.num_accepted_tokens[:num_decodes]
+                
+            self.num_computed_tokens[:num_decodes].copy_(
+                num_computed_tokens, non_blocking=True
+            )
+            num_computed_tokens = self.num_computed_tokens[
+                :num_decodes  # NOTE: slice to num_decodes instead of num_decode_tokens
+            ]
 
             if self.vllm_config.cache_config.enable_prefix_caching:
                 self.block_idx_last_computed_token[:num_decodes].copy_(
@@ -282,13 +289,6 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     block_idx_last_scheduled_token, non_blocking=True
                 )
                 block_idx_last_scheduled_token = self.block_idx_last_scheduled_token[
-                    :num_decodes  # NOTE: slice to num_decodes instead of num_decode_tokens
-                ]
-
-                self.num_computed_tokens[:num_decodes].copy_(
-                    num_computed_tokens, non_blocking=True
-                )
-                num_computed_tokens = self.num_computed_tokens[
                     :num_decodes  # NOTE: slice to num_decodes instead of num_decode_tokens
                 ]
 
