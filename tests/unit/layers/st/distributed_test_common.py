@@ -22,7 +22,8 @@ def parse_ascend_devices():
 
 def _persistent_worker_loop(device: int, rank: int, world_size: int, temp_file_path: str, 
                             task_queue: mp.Queue, result_queue: mp.Queue, master_port: int,
-                            layer_parallel_config: Dict):
+                            layer_parallel_config: Dict,
+                            runtime_config: Dict):
     try:
         # 1. Apply Patches Immediately
         # from omni_npu.adaptors.vllm.patches.model_patch import patch_all
@@ -53,32 +54,44 @@ def _persistent_worker_loop(device: int, rank: int, world_size: int, temp_file_p
             "MASTER_PORT": str(master_port), # <--- Use the dynamic port
         })
 
-        vllm_dist.init_distributed_environment(
-            distributed_init_method=f"file://{temp_file_path}",
-            rank=rank,
-            local_rank=rank,
-            world_size=world_size,
-            backend="hccl",
-        )
-        
-        vllm_dist.initialize_model_parallel(tensor_model_parallel_size=world_size)
+        tp_size = runtime_config.get("tp_size", world_size)
+        dp_size = runtime_config.get("dp_size", 1)
+        enable_expert_parallel = runtime_config.get("enable_expert_parallel", False)
 
-        vllm_config = Mock()
-        vllm_config.parallel_config = Mock(local_rank=rank)
+        vllm_config = VllmConfig()
+        vllm_config.parallel_config.tensor_parallel_size = tp_size
+        vllm_config.parallel_config.data_parallel_size = dp_size
+        vllm_config.parallel_config.enable_expert_parallel = enable_expert_parallel
+        vllm_config.parallel_config.distributed_executor_backend = "external_launcher"
+        setattr(vllm_config.parallel_config, "local_rank", rank)
 
-        with patch(
-            "omni_npu.v1.distributed.parallel_state_ext._load_layer_parallel_config_from_model_extra_config",
-            return_value={"layer_parallel_config": layer_parallel_config},
-        ),patch(
-            "omni_npu.v1.distributed.parallel_state_ext.get_current_vllm_config",
-            return_value=vllm_config,
-        ):
-            ensure_layer_parallel_initialized(backend="hccl")
+        with set_current_vllm_config(vllm_config):
+            vllm_dist.init_distributed_environment(
+                distributed_init_method=f"file://{temp_file_path}",
+                rank=rank,
+                local_rank=rank,
+                world_size=world_size,
+                backend="hccl",
+            )
+            
+            vllm_dist.initialize_model_parallel(tensor_model_parallel_size=tp_size)
+
+            with patch(
+                "omni_npu.v1.distributed.parallel_state_ext._load_layer_parallel_config_from_model_extra_config",
+                return_value={"layer_parallel_config": layer_parallel_config},
+            ),patch(
+                "omni_npu.v1.distributed.parallel_state_ext.get_current_vllm_config",
+                return_value=vllm_config,
+            ):
+                ensure_layer_parallel_initialized(backend="hccl")
         
         # Verify TP Size
         current_tp = vllm_dist.parallel_state.get_tensor_model_parallel_world_size()
-        if current_tp != world_size:
-            raise RuntimeError(f"Distributed Init Failed: Expected TP={world_size}, got {current_tp}")
+        current_dp = vllm_dist.parallel_state.get_dp_group().world_size
+        if current_tp != tp_size:
+            raise RuntimeError(f"Distributed Init Failed: Expected TP={tp_size}, got {current_tp}")
+        if current_dp != dp_size:
+            raise RuntimeError(f"Distributed Init Failed: Expected DP={dp_size}, got {current_dp}")
 
         # 5. Signal Ready
         result_queue.put("READY")
@@ -92,7 +105,7 @@ def _persistent_worker_loop(device: int, rank: int, world_size: int, temp_file_p
             
             try:
                 torch.manual_seed(TEST_SEED)
-                with set_current_vllm_config(VllmConfig()):
+                with set_current_vllm_config(vllm_config):
                     func(device, rank, world_size, *args, **kwargs)
                 result_queue.put(None) 
             except Exception:
@@ -111,10 +124,19 @@ def _persistent_worker_loop(device: int, rank: int, world_size: int, temp_file_p
 
 @pytest.fixture(scope="function")
 def distributed_worker_pool():
-    world_size = 2
     ctx = mp.get_context('spawn') # Use spawn context
 
-    def run_task(func, *args, config=None, **kwargs):
+    def run_task(func, *args, config=None, runtime_config=None, **kwargs):
+        runtime_config = runtime_config or {}
+        startup_timeout_s = 30
+        world_size = runtime_config.get("world_size", 2)
+        tp_size = runtime_config.get("tp_size", world_size)
+        dp_size = runtime_config.get("dp_size", 1)
+        if tp_size * dp_size != world_size:
+            raise ValueError(
+                f"Expected tp_size * dp_size == world_size, got "
+                f"{tp_size} * {dp_size} != {world_size}"
+            )
 
         task_queues = [ctx.Queue() for _ in range(world_size)]
         result_queues = [ctx.Queue() for _ in range(world_size)]
@@ -138,14 +160,14 @@ def distributed_worker_pool():
                 target=_persistent_worker_loop,
                 # Pass master_port to the worker
                 args=(device, rank, world_size, temp_file_path, task_queues[rank], result_queues[rank], master_port,
-                      layer_parallel_config)
+                      layer_parallel_config, runtime_config)
             )
             p.start()
             processes.append(p)
 
         try:
             for i, q in enumerate(result_queues):
-                res = q.get(timeout=30)
+                res = q.get(timeout=startup_timeout_s)
                 if res != "READY":
                     raise RuntimeError(f"Worker {i} failed to start: {res}")
         except Exception as e:
