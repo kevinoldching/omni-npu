@@ -350,7 +350,7 @@ class StaticSinkAttentionClassPatch(VLLMPatch):
             num_heads=num_heads,
             head_size=head_size,
             scale=scale,
-            sink_len = sink_len
+            sink_len=sink_len,
             cache_config=cache_config,
             attn_backend=attn_backend,
             **kwargs,
