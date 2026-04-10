@@ -18,6 +18,7 @@ from .patch_single_type_kv_cache_manager import (
 )
 from .patch_kv_cache_utils import OverrideGroupSizePatch
 from .patch_worker_utils import WorkerUtilsPatch
+from .patch_gpu_model_runner import GPUModelRunnerPrefillAcceptPatch
 
 __all__ = [
     "PanguNewKVCacheSpecsPatch",
@@ -25,4 +26,5 @@ __all__ = [
     "SingleTypeKVCacheManagerPatch",
     "OverrideGroupSizePatch",
     "WorkerUtilsPatch",
+    "GPUModelRunnerPrefillAcceptPatch",
 ]
