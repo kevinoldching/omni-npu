@@ -35,7 +35,6 @@ from omni_npu.layers.utils import named_stream
 from omni_npu.attention.backends.utils import (
     SPManager,
     DummySPManager,
-    lazy_init_cos_sin,
 )
 from omni_npu.v1.layers.utils import yarn_get_mscale
 from omni_npu.v1.layers.linear import (
@@ -695,7 +694,8 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         ) if seq_parallel else None
 
         if sp_manager:
-            lazy_init_cos_sin(sp_manager, cos, sin)
+            sp_cos = sp_manager.slice_tokens(cos, cached="cos")
+            sp_sin = sp_manager.slice_tokens(sin, cached="sin")
 
         if sp_manager:
             cur_stream = torch.npu.current_stream()
@@ -732,8 +732,8 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
 
         wi, qi, ki = self.indexer._li_prolog(
             x, q_lora,
-            cos=sp_manager.sp_cos if sp_manager else cos,
-            sin=sp_manager.sp_sin if sp_manager else sin,
+            cos=sp_cos if sp_manager else cos,
+            sin=sp_sin if sp_manager else sin,
         )
         if sp_manager:
             com_stream.wait_stream(cur_stream)
@@ -810,10 +810,10 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         cur_stream = torch.npu.current_stream()
         sub_stream = named_stream("sub_stream")
 
-        lazy_init_cos_sin(sp_manager, cos, sin, init_zigzag=True)
-
-        sp_cos_sin = (sp_manager.sp_cos, sp_manager.sp_sin)
-        cp_cos_sin = (sp_manager.cp_cos, sp_manager.cp_sin)
+        sp_cos_sin = (sp_manager.slice_tokens(cos, cached="cos"),
+                      sp_manager.slice_tokens(sin, cached="sin"))
+        cp_cos_sin = (sp_manager.cp_slice(cos, cached="cos"),
+                      sp_manager.cp_slice(sin, cached="sin"))
         q_lora = self.q_a_proj(x)[0]     # TD, cp
 
         sub_stream.wait_stream(cur_stream)

@@ -12,6 +12,7 @@ from transformers import PretrainedConfig
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import SharedFusedMoE
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -36,6 +37,8 @@ from .deepseek_v3 import (
     get_spec_layer_idx_from_weight_name,
 )
 
+from omni_npu.attention.backends.utils import SPManager
+from omni_npu.model_config.config_loader.loader import model_extra_config
 
 logger = init_logger(__name__)
 
@@ -58,7 +61,6 @@ class SharedHead(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.norm(hidden_states)
-
 
 class DeepSeekMultiTokenPredictorLayer(nn.Module):
     def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
@@ -90,6 +92,11 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         spec_step_index: int = 0,
     ) -> torch.Tensor:
         assert inputs_embeds is not None
+
+        if model_extra_config.parall_config.ena_seq_parallel:
+            sp_manager = SPManager.init_sp(get_tp_group(), previous_hidden_states.size(0))
+            previous_hidden_states = sp_manager.slice_tokens(previous_hidden_states)
+
         inputs_embeds = self.enorm(inputs_embeds)
         previous_hidden_states = self.hnorm(previous_hidden_states)
 
@@ -101,6 +108,9 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
             hidden_states, cos, sin, residual=None
         )
         hidden_states = residual + hidden_states
+
+        if model_extra_config.parall_config.ena_seq_parallel:
+            hidden_states = sp_manager.ag_tokens(hidden_states)
         return hidden_states
 
 

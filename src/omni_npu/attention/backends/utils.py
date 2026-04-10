@@ -3,6 +3,7 @@
 
 import torch
 import numpy as np
+from functools import wraps
 from importlib.metadata import entry_points
 
 from vllm.utils.math_utils import cdiv
@@ -52,6 +53,45 @@ def get_available_backends() -> list[str]:
     return list(NPU_ATTENTION_BACKEND.keys())
 
 
+def lazy_init(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        if not hasattr(self, "_registered_lazy_init"):
+            self._registered_lazy_init = {}
+        def initializer():
+            func(self, *args, **kwargs)
+        self._registered_lazy_init[func.__name__] = initializer
+    return wrapper
+
+def depends_on(init_method):
+    def decorator(func):
+        @wraps(func)
+        def wrapper(self, *args, **kwargs):
+            if hasattr(self, "_registered_lazy_init"):
+                initializer = self._registered_lazy_init.pop(
+                    init_method.__name__, lambda: None)
+                initializer()
+            return func(self, *args, **kwargs)
+        return wrapper
+    return decorator
+
+def support_cache(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        name: str = kwargs.pop("cached", None)
+        if name:
+            cache_name = f"{func.__name__}.{name}"
+            if not hasattr(self, "_cached_list"):
+                self._cached_list = {}
+            if cache_name in self._cached_list: # no checking input
+                return self._cached_list[cache_name]
+        y = func(self, *args, **kwargs)
+        if name:
+            self._cached_list[cache_name] = y
+        return y
+    return wrapper
+
+
 class SPManager:
     """
     This module handles sequence parallelism (SP).
@@ -61,52 +101,53 @@ class SPManager:
 
     CP refers to zigzag-form SP splitting, aimed at adjusting query distribution to
     balance attention computation across ranks.
-
-    Module initialization defaults to standard SP operations; CP-related operations
-    require explicit init_zigzag flag.
     """
 
-    def __init__(
-        self,
-        sp_group: GroupCoordinator,
-        blk_table_ref: torch.Tensor,   # ref only
-        cumlens: torch.Tensor,         # [B + 1]
-        cumlens_np: np.ndarray = None, # [B + 1]
-        init_zigzag: bool = False,
-        pg: int = 128,                 # page size
-    ):
+    def __init__(self, sp_group: GroupCoordinator):
         self.sp_group = sp_group
         self.sp_size = sp_group.world_size
         self.sp_rank = sp_group.rank_in_group
         self.sp_comm = sp_group.device_group
         assert self.sp_size > 0
 
+    @staticmethod
+    def init_sp(sp_group: GroupCoordinator, tok: int):
+        sp_manager = SPManager(sp_group)
+        sp_manager._scheme_sp_ctrl(tok)
+        return sp_manager
+
+    @staticmethod
+    def init_cp(
+        sp_group: GroupCoordinator,
+        cumlens: torch.Tensor,         # [B + 1]
+        cumlens_np: np.ndarray = None, # [B + 1]
+        page_size: int = 128,
+        table_size: int = 128,
+    ):
         if cumlens_np is None:
             cumlens_np = np.array(cumlens.tolist(), dtype=np.int32)
         assert cumlens.dim() == 1 and cumlens_np.ndim == 1
         assert cumlens_np.size == cumlens.size(0)
         assert cumlens.size(0) > 1 # at least 2 elements in a valid batch, [B + 1]
 
-        assert blk_table_ref.dim() == 2
-        self.table_size = blk_table_ref.size(1)
-        self.pg = pg
-        self.init_zigzag = init_zigzag
-
-        self._scheme_sp_ctrl(cumlens_np)
-        if init_zigzag:
-            self._scheme_cp_attn(cumlens)
-            self._scheme_cp_slice(cumlens_np)
-            self._scheme_cp_reorg(cumlens_np)
+        sp_manager = SPManager(sp_group)
+        sp_manager._scheme_sp_ctrl(cumlens_np[-1])
+        sp_manager._scheme_cp_attn(cumlens, page_size, table_size)
+        sp_manager._scheme_cp_slice(cumlens_np)
+        sp_manager._scheme_cp_reorg(cumlens_np)
+        return sp_manager
 
 
-    def _scheme_sp_ctrl(self, cumlens: np.ndarray):
-        self.tok = int(cumlens[-1])
+    @lazy_init
+    def _scheme_sp_ctrl(self, tok: int):
+        self.tok = int(tok)
         self.sp_len = cdiv(self.tok, self.sp_size)
         self.sp_align = self.sp_len * self.sp_size
         a = min(self.tok, self.sp_rank * self.sp_len)
         b = min(self.tok, a + self.sp_len)
         self.slice_domain = (a, b)
 
+    @depends_on(_scheme_sp_ctrl)
     def align_tokens(self, x: torch.Tensor) -> torch.Tensor:
         assert x.size(0) == self.tok
         if self.tok == self.sp_align:
@@ -115,6 +156,8 @@ class SPManager:
         y[:self.tok] = x
         return y
 
+    @depends_on(_scheme_sp_ctrl)
+    @support_cache
     def slice_tokens(self, x: torch.Tensor) -> torch.Tensor:
         assert x.size(0) >= self.tok
         a, b = self.slice_domain
@@ -125,11 +168,13 @@ class SPManager:
             y[:b - a] = x[a:b]
         return y
 
+    @depends_on(_scheme_sp_ctrl)
     def ag_tokens(self, x: torch.Tensor) -> torch.Tensor:
         assert x.size(0) == self.sp_len
         return self.sp_group.all_gather(x, dim=0)[:self.tok]
 
 
+    @lazy_init
     def _scheme_cp_reorg(self, cumlens: np.ndarray): # [B + 1]
         frag_num = self.sp_size * 2
         frag_lens = cdiv(np.diff(cumlens), frag_num)
@@ -137,7 +182,8 @@ class SPManager:
         ends = cumlens[1:].repeat(2)
         frags = frag_lens.repeat(2)
         frags_base = frags.cumsum() - frags
-        sp_len, cp_len = self.sp_len, int(frags.sum())
+        sp_len = int(cdiv(cumlens[-1], self.sp_size))
+        cp_len = int(frags.sum())
 
         class slicer:
             def __init__(self, src, dst, cp, raw):
@@ -187,8 +233,9 @@ class SPManager:
 
         self.cp_reorg_metadata = (sends, sp_split, cp_split, sp_len, cp_len)
 
+    @depends_on(_scheme_cp_reorg)
+    @support_cache
     def sp_to_cp(self, sp: torch.Tensor) -> torch.Tensor:
-        assert self.init_zigzag
         sends, sp_split, cp_split, sp_len, cp_len = self.cp_reorg_metadata
         assert sp.size(0) == sp_len
         tmp = sp.new_zeros(sum(sp_split), *sp.shape[1:])
@@ -201,8 +248,9 @@ class SPManager:
             group=self.sp_comm)
         return cp # output zigzag
 
+    @depends_on(_scheme_cp_reorg)
+    @support_cache
     def cp_to_sp(self, cp: torch.Tensor) -> torch.Tensor:
-        assert self.init_zigzag
         sends, sp_split, cp_split, sp_len, cp_len = self.cp_reorg_metadata
         assert cp.size(0) == cp_len
         tmp = cp.new_empty(sum(sp_split), *cp.shape[1:])
@@ -216,6 +264,7 @@ class SPManager:
         return sp
 
 
+    @lazy_init
     def _scheme_cp_slice(self, cumlens: np.ndarray):
         frag_num = self.sp_size * 2
         frag_lens = cdiv(np.diff(cumlens), frag_num)
@@ -232,25 +281,27 @@ class SPManager:
 
         sects = [(dst, src, end - src) for dst, src, end
             in zip(frags_base, left, right) if src < end]
-        cp_len = int(frags.sum())
-        self.cp_slice_metadata = (sects, cp_len)
+        cp_len, tok = int(frags.sum()), int(cumlens[-1])
+        self.cp_slice_metadata = (sects, cp_len, tok)
 
+    @depends_on(_scheme_cp_slice)
+    @support_cache
     def cp_slice(self, x: torch.Tensor) -> torch.Tensor:
-        assert self.init_zigzag
-        assert x.size(0) >= self.tok
-        sects, cp_len = self.cp_slice_metadata
+        sects, cp_len, tok = self.cp_slice_metadata
+        assert x.size(0) >= tok
         y = x.new_zeros(cp_len, *x.shape[1:])
         for dst, src, n in sects:
             y[dst : dst + n] = x[src : src + n]
         return y
 
 
-    def _scheme_cp_attn(self, cumlens: torch.Tensor):
+    @lazy_init
+    def _scheme_cp_attn(self, cumlens: torch.Tensor, pg: int, tab: int):
         frag_num = self.sp_size * 2
         cumlens = cumlens.to(torch.int32)    # [B + 1]
         seq_lens = cumlens.diff()            # [B]
         frag_lens = cdiv(seq_lens, frag_num) # [B]
-        seq_blks = cdiv(seq_lens, self.pg)   # [B]
+        seq_blks = cdiv(seq_lens, pg)   # [B]
 
         kv_lens_1 = frag_lens * (self.sp_rank + 1)                # [B]
         kv_lens_2 = frag_lens * (frag_num - self.sp_rank)         # [B]
@@ -263,34 +314,33 @@ class SPManager:
         kv_lens = kv_lens.transpose(0, 1).flatten()         # [2B]
 
         blk_base = seq_blks.cumsum(dim=0, dtype=torch.int32) - seq_blks
-        table0 = torch.arange(self.table_size, dtype=torch.int32, device=cumlens.device)
+        table0 = torch.arange(tab, dtype=torch.int32, device=cumlens.device)
         blk_table = (table0.view(1, -1) + blk_base.repeat_interleave(2, dim=0).view(-1, 1))
         self.cp_attn_metadata = (q_cumlens, kv_lens, blk_table)
 
+        tok = int(cumlens[-1])
         seq_lens = seq_lens.tolist()
-        align_lens = (seq_blks * self.pg).tolist()
-        self.blk_align_metadata = (seq_lens, align_lens)
+        align_lens = (seq_blks * pg).tolist()
+        self.blk_align_metadata = (seq_lens, align_lens, pg, tok)
 
-    def cp_attn_meta(self) -> tuple:
-        # FA once:
-        #
-        assert self.init_zigzag
+    @depends_on(_scheme_cp_attn)
+    def cp_attn_meta(self) -> tuple: # FA once:
         return self.cp_attn_metadata # q_cumlens, kv_lens, blk_table
 
+    @depends_on(_scheme_cp_attn)
     def cp_attn_meta_2(self) -> tuple:
-        assert self.init_zigzag
         # return q_cumlens_1, q_cumlens_2, kv_lens_1, kv_lens_2
         return self.cp_attn_metadata_half
 
+    @depends_on(_scheme_cp_attn)
     def page_align(self, x: torch.Tensor) -> torch.Tensor:
-        assert self.init_zigzag
-        seq_lens, align_lens = self.blk_align_metadata
-        assert x.size(0) == self.tok
+        seq_lens, align_lens, pg, tok = self.blk_align_metadata
+        assert x.size(0) == tok
         y = x.new_empty(sum(align_lens), *x.shape[1:])
         torch.split_with_sizes_copy(x, seq_lens,
             out=[it[:n] for it, n in
                 zip(y.split(align_lens), seq_lens)])
-        return y.view(-1, self.pg, 1, x.size(-1))
+        return y.view(-1, pg, 1, x.size(-1))
 
 
 class DummySPManager:
@@ -299,38 +349,23 @@ class DummySPManager:
         self.sp_size = sp_group.world_size
         # in dummy_run, we assert token_num divisible by sp_size
 
-    def sp_to_cp(self, x: torch.Tensor):
+    def sp_to_cp(self, x: torch.Tensor, cached=None):
         return x
-    def cp_to_sp(self, x: torch.Tensor):
+    def cp_to_sp(self, x: torch.Tensor, cached=None):
         return x
     def align_tokens(self, x: torch.Tensor):
         return x
     def page_align(self, x: torch.Tensor):
         return x
 
-    def slice_tokens(self, x: torch.Tensor):
+    def slice_tokens(self, x: torch.Tensor, cached=None):
         return x[: x.size(0) // self.sp_size].clone()
-    def cp_slice(self, x: torch.Tensor):
+    def cp_slice(self, x: torch.Tensor, cached=None):
         return x[: x.size(0) // self.sp_size].clone()
     def ag_tokens(self, x: torch.Tensor):
         return torch.cat([x] * self.sp_size)
     def cp_attn_meta(self) -> tuple:
         return None, None, None
-
-
-def lazy_init_cos_sin(
-    sp_manager: SPManager | DummySPManager,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    init_zigzag: bool = False,
-):
-    if hasattr(sp_manager, "sp_cos"):
-        return
-    if init_zigzag:
-        sp_manager.cp_cos = sp_manager.cp_slice(cos)
-        sp_manager.cp_sin = sp_manager.cp_slice(sin)
-    sp_manager.sp_cos = sp_manager.slice_tokens(cos)
-    sp_manager.sp_sin = sp_manager.slice_tokens(sin)
 
 
 def paged_scatter(

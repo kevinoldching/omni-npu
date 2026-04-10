@@ -498,11 +498,10 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True, pd_mixed: bool =
         from omni_npu.attention.backends.utils import paged_cache
         if model_extra_config.parall_config.ena_seq_parallel:
             metadata = ctx.attn_metadata.prefill
-            metadata.sp_manager = SPManager(
-                get_tp_group(),
-                metadata.block_table,
-                metadata.query_cumlens,
-                init_zigzag=model_extra_config.parall_config.ena_context_parallel,
+            metadata.sp_manager = SPManager.init_cp(
+                sp_group=get_tp_group(),
+                cumlens=metadata.query_cumlens,
+                table_size=metadata.block_table.size(1),
             )
             metadata.cache_fn = paged_cache(
                 ctx.attn_metadata.slot_mapping,

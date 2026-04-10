@@ -168,11 +168,10 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
 
             if model_extra_config.parall_config.ena_seq_parallel:
                 prefill = metadata.prefill
-                prefill.sp_manager = SPManager(
-                    get_tp_group(),
-                    prefill.block_table,
-                    prefill.query_start_loc, # [B + 1]
-                    init_zigzag=model_extra_config.parall_config.ena_context_parallel,
+                prefill.sp_manager = SPManager.init_cp(
+                    sp_group=get_tp_group(),
+                    cumlens=prefill.query_start_loc, # [B + 1]
+                    table_size=prefill.block_table.size(1),
                 )
                 prefill.cache_fn = paged_cache(
                     metadata.slot_mapping,
