@@ -14,6 +14,7 @@ from .patch_manager import PatchManager
 
 logger = logging.getLogger(__name__)
 
+
 def get_model_type_from_args():
     try:
         idx = sys.argv.index('--model') + 1 if '--model' in sys.argv else 2
@@ -23,6 +24,7 @@ def get_model_type_from_args():
         return model_type
     except IndexError:
         raise ValueError("Model type not provided. Please ensure sys.argv[2] is passed")
+
 
 def import_patches_from_dir(root: Path, base_pkg: str):
     """
@@ -64,64 +66,99 @@ def get_model_type_from_config(model_path: Path) -> str:
     return model_type
 
 
-def _find_patch_dir_exact(model_type: str, models_root: Path):
+def _find_patch_dir_exact(model_type: str, models_root: Path) -> list[Path]:
     """
     Exact matching: Strictly match the lowercase model type with lowercase subdirectory name.
     Applicable: User manually sets OMNI_NPU_PATCHES_DIR environment variable.
+
+    Supports comma-separated multiple directories (e.g., "pangu_v2_base,pangu_sink_swa_mla").
+
+    Returns:
+        List of Path objects to patch directories (may be empty)
     """
-    model_type_lower = model_type.lower()
-    for subdir in models_root.iterdir():
-        if not subdir.is_dir():
+    patch_dirs = []
+
+    patch_dir_names = _get_patch_dir_names(model_type)
+    expanded_model_type = ",".join(patch_dir_names) if patch_dir_names else model_type
+
+    for dir_name in expanded_model_type.split(","):
+        dir_name = dir_name.strip()
+        if not dir_name:
             continue
 
-        subdir_name_lower = subdir.name.lower()
-        if subdir_name_lower == model_type_lower:
-            logger.info(f"Exact match succeeded:'{model_type}'->'{subdir.name}'")
-            return subdir
+        model_type_lower = dir_name.lower()
+        for subdir in models_root.iterdir():
+            if not subdir.is_dir():
+                continue
 
-    logger.warning(f"Exact match failed: No directory for '{model_type}' in {models_root}")
-    return None
+            subdir_name_lower = subdir.name.lower()
+            if subdir_name_lower == model_type_lower:
+                logger.info(f"Exact match succeeded:'{dir_name}'->'{subdir.name}'")
+                patch_dirs.append(subdir)
+                break
+
+    if not patch_dirs:
+        logger.warning(f"Exact match failed: No directory for '{model_type}' in {models_root}")
+
+    return patch_dirs
 
 
-def _find_patch_dir_fuzzy(model_type: str, models_root: Path) -> Path:
-    """
-    Map to the specific directory under patches/models based on model_type.
-    Supports:
-    - Mapping table
-    - Prefix matching
-    - containment match
-    """
-    MODEL_PATCH_MAP = {
+def _split_patch_dir_names(patch_dir_names: str) -> list[str]:
+    return [dir_name.strip() for dir_name in patch_dir_names.split(",") if dir_name.strip()]
+
+
+def _get_patch_dir_names(model_type: str) -> list[str]:
+    patch_dir_map = {
         "deepseek_v3": "deepseek",
         "deepseek_v32": "deepseek",
         "qwen3": "qwen",
         "pangupromoe": "openpangu_vl",
-        "openpangu_v2": "pangu_sink_swa_mla",
+        "openpangu_v2": "pangu_v2_base,pangu_sink_swa_mla",
+        "openpangu_ultra_omni": "pangu_v2_base,openpangu_ultra_omni",
+        "pangu_sink_swa_mla": "pangu_v2_base,pangu_sink_swa_mla",
         "kimi_k25": "kimi",
     }
+    return _split_patch_dir_names(patch_dir_map.get(model_type.lower(), ""))
 
-    patch_dir_name = MODEL_PATCH_MAP.get(model_type.lower())
-    if patch_dir_name:
-        candidate = models_root / patch_dir_name
-        if candidate.exists():
-            return candidate
 
-    model_type_lower = model_type.lower()
-    for subdir in models_root.iterdir():
-        # Skip files, only process directories
-        if not subdir.is_dir():
-            continue
+def _find_patch_dir_fuzzy(model_type: str, models_root: Path) -> list[Path]:
+    """
+    Map to the specific directory under patches/models based on model_type.
+    Supports:
+    - Mapping table (can map to multiple directories, comma-separated)
+    - Prefix matching
+    - containment match
 
-        subdir_name_lower = subdir.name.lower()
-        logger.info(f"model_type is: {model_type}, subdir name is: {subdir_name_lower}")
-        if (model_type_lower.startswith(subdir_name_lower)
-                or subdir_name_lower in model_type_lower):
-            return subdir
+    Returns:
+        List of Path objects to patch directories (may be empty)
+    """
+    patch_dirs = []
 
-    logger.warning(
-        f"No patch directory found for model_type '{model_type}' in {models_root}."
-    )
-    return None
+    patch_dir_names = _get_patch_dir_names(model_type)
+    if patch_dir_names:
+        for dir_name in patch_dir_names:
+            candidate = models_root / dir_name
+            if candidate.exists():
+                patch_dirs.append(candidate)
+
+    if not patch_dirs:
+        model_type_lower = model_type.lower()
+        for subdir in models_root.iterdir():
+            if not subdir.is_dir():
+                continue
+
+            subdir_name_lower = subdir.name.lower()
+            logger.info(f"model_type is: {model_type}, subdir name is: {subdir_name_lower}")
+            if (model_type_lower.startswith(subdir_name_lower)
+                    or subdir_name_lower in model_type_lower):
+                patch_dirs.append(subdir)
+
+    if not patch_dirs:
+        logger.warning(
+            f"No patch directory found for model_type '{model_type}' in {models_root}."
+        )
+
+    return patch_dirs
 
 
 def auto_import_patches():
@@ -148,26 +185,28 @@ def auto_import_patches():
     model_type = current_env_value
 
     if not model_type:
-        # Case 1: No env var → Get from config & set env for subsequent calls
+        # Case 1: No env var -> Get from config & set env for subsequent calls
         model_path = Path(get_model_type_from_args())
         model_type = get_model_type_from_config(model_path)
         os.environ[env_var_name] = model_type  # Auto-set for recursive calls
     else:
-        # Case 2: Env var exists → It's user-manual (not set by current process)
+        # Case 2: Env var exists -> It's user-manual (not set by current process)
         is_user_manual_env = True
 
-    # 4. Find model directory (Direct branch call, NO strategy assignment)
-    model_dir = None
+    # 4. Find model directories (Support multi-directory mapping)
+    model_dirs = []
     if is_user_manual_env:
-        # User manual env → Call exact match directly
-        model_dir = _find_patch_dir_exact(model_type, models_root)
+        # User manual env -> Call exact match directly
+        model_dirs = _find_patch_dir_exact(model_type, models_root)
     else:
-        # Auto-set / no env → Call fuzzy match directly
-        model_dir = _find_patch_dir_fuzzy(model_type, models_root)
+        # Auto-set / no env -> Call fuzzy match directly
+        model_dirs = _find_patch_dir_fuzzy(model_type, models_root)
 
-    if model_dir and model_dir.exists():
-        import_patches_from_dir(model_dir, f"{base_pkg}.models.{model_dir.name}")
-        logger.info(f"execute---> :{base_pkg}.models.{model_dir.name}")
+    # Load patches from all matched directories
+    for model_dir in model_dirs:
+        if model_dir and model_dir.exists():
+            import_patches_from_dir(model_dir, f"{base_pkg}.models.{model_dir.name}")
+            logger.info(f"execute---> :{base_pkg}.models.{model_dir.name}")
 
 
 manager = PatchManager()

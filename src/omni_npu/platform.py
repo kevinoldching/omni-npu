@@ -45,7 +45,6 @@ class ConfigUpdater:
             logger.warning("Graph mode unsupported due to low torch version. Disabling.")
             vllm_config.npu_compilation_config.use_gegraph = False
 
-
 class NPUPlatform(Platform):
     try:
         # In case vllm already defined HUAWEI_NPU platform
@@ -146,10 +145,10 @@ class NPUPlatform(Platform):
         vllm_config.compilation_config.pass_config.fuse_norm_quant = False
         vllm_config.compilation_config.pass_config.fuse_act_quant = False
         vllm_config.compilation_config.pass_config.fuse_attn_quant = False
-        
+
         from vllm.config.compilation import CUDAGraphMode
-        
-        if (vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY or 
+
+        if (vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY or
            vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL):
             logger.info("using only ACL Graph Mode")
             vllm_config.compilation_config.splitting_ops = []
@@ -208,7 +207,7 @@ class NPUPlatform(Platform):
         Get the pass manager class for the current platform.
         """
         return "omni_npu.compilation.pass_manager.GraphPassManager"
-
+        
     @classmethod
     def get_compile_backend(cls) -> str:
         """
@@ -225,7 +224,7 @@ class NPUPlatform(Platform):
         Returns if the sleep mode is available for the current platform.
         """
         return True
-
+    
     @classmethod
     def opaque_attention_op(cls) -> bool:
         return True

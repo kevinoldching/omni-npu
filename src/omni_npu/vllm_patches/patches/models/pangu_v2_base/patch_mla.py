@@ -1,3 +1,14 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Pangu V2 Model Family - Common MLA Patch
+#
+# This patch is shared between:
+# - openpangu_v2 (pangu_sink_swa_mla)
+# - openpangu_ultra_omni
+# - Other Pangu V2 variants
+#
+# The patch provides StaticSinkMultiHeadLatentAttentionWrapper support for MLA models.
+
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import CustomOp
@@ -10,6 +21,11 @@ from vllm.model_executor.layers.mla import (
 )
 
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
+
+try:
+    from vllm.model_executor.layers.rotary_embedding import MRotaryEmbeddingInterleaved
+except ImportError:
+    MRotaryEmbeddingInterleaved = None
 
 
 @register_patch("mlaPatch", mla)
@@ -68,8 +84,10 @@ class mlaPatch(VLLMPatch):
                 assert hasattr(self.indexer, "topk_tokens")
                 self.topk_tokens = self.indexer.topk_tokens
                 self.topk_indices_buffer = mla_modules.topk_indices_buffer
-                
+
+            # Unified import for vLLM versions >= 0.14.0
             from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkMLAAttention
+
             self.mla_attn = StaticSinkMLAAttention(
                 num_heads=self.num_heads,
                 scale=scale,
@@ -139,6 +157,16 @@ class mlaPatch(VLLMPatch):
                 q_pe, k_pe = self.rotary_emb(
                     positions, q[..., self.qk_nope_head_dim :], k_pe
                 )
+
+                # Detect if using MRotaryEmbeddingInterleaved (openpangu_ultra_omni)
+                # Only apply special reshape for MRotaryEmbeddingInterleaved models
+                if (
+                    MRotaryEmbeddingInterleaved is not None
+                    and isinstance(self.rotary_emb, MRotaryEmbeddingInterleaved)
+                ):
+                    q_pe = q_pe.view(-1, self.num_heads, self.qk_rope_head_dim)
+                    k_pe = k_pe.unsqueeze(1)
+
                 q[..., self.qk_nope_head_dim :], k_pe = q_pe, k_pe
 
             if self.indexer and self.is_sparse:

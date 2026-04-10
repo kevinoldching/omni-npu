@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+.DS_Store
 .pytest_cache/
 
 # Test coverage reports

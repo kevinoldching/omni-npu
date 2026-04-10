@@ -64,8 +64,10 @@ class PatchManager:
             self.apply_patch(patch_name)
 
     def apply_patches(self):
-        apply_all_env = os.environ.get('OMNI_NPU_VLLM_PATCHES', '')
-        if apply_all_env == 'ALL':
+        apply_all_env = os.environ.get('OMNI_NPU_VLLM_PATCHES', '').strip()
+
+        # New logic: apply all patches when unset, empty, or 'ALL'
+        if not apply_all_env or apply_all_env == 'ALL':
             self.apply_all_patches()
         else:
             self.apply_patches_from_env()
