@@ -225,7 +225,7 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             )
         )
 
-        num_computed_tokens = None
+        num_computed_tokens = common_attn_metadata.compute_num_computed_tokens()
         block_idx_last_computed_token = None
         block_idx_first_scheduled_token = None
         block_idx_last_scheduled_token = None
@@ -234,8 +234,6 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         apc_enabled = self.vllm_config.cache_config.enable_prefix_caching
         if apc_enabled:
             cache_indices = common_attn_metadata.block_table_tensor
-            num_computed_tokens = common_attn_metadata.compute_num_computed_tokens()
-            # TODO: need num_computed_tokens even if apc disabled
 
             (
                 block_idx_last_computed_token,
@@ -330,7 +328,7 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 max_query_len=max_query_len, 
                 pad_slot_id=PAD_SLOT_ID, 
                 B_size=self.mome_block_size, 
-                num_accepted_tokens=num_accepted_tokens[num_decodes:] if num_accepted_tokens is not None else None, 
+                num_accepted_tokens=None, 
                 num_computed_tokens=num_computed_tokens[num_decodes:] if apc_enabled else None, 
                 block_idx_last_computed_token=block_idx_last_computed_token[num_decodes:] if apc_enabled else None, 
                 block_idx_first_scheduled_token=block_idx_first_scheduled_token[num_decodes:] if apc_enabled else None, 
