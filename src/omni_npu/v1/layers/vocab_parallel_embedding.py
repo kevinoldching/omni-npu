@@ -159,10 +159,8 @@ class NPUVocabParallelEmbedding(VocabParallelEmbedding):
             weight_loader=self.weight_loader,
         )
 
-    def forward(self, input_):
-        ena_seq_parallel = model_extra_config.parall_config.ena_seq_parallel
-
-        if ena_seq_parallel: # global sequence parallel
+    def forward(self, input_, enable_scatter: bool = False):
+        if enable_scatter: # global sequence parallel
             # pad because RS only support same size across ranks
             ceil = -(-input_.size(0) // self.tp_size) * self.tp_size
             if ceil > input_.size(0):
@@ -191,7 +189,7 @@ class NPUVocabParallelEmbedding(VocabParallelEmbedding):
         if self.tp_size > 1: # adapter for faster
             output_parallel *= ~input_mask.unsqueeze(-1)
 
-        if ena_seq_parallel: # RS, global sequence parallel
+        if enable_scatter: # RS, global sequence parallel
             if self.local_parallel:
                 return reduce_scatter_local(output_parallel)
             else:

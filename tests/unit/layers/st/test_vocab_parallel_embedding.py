@@ -44,8 +44,6 @@ def _logic_vocab_parallel_embedding_parallel(device, local_rank, world_size, dty
     assert torch.allclose(output, expected, atol=1e-5, rtol=1e-5)
 
 
-flash_comm_1_cfg = "omni_npu.v1.layers.vocab_parallel_embedding.model_extra_config.parall_config.ena_seq_parallel"
-@patch(flash_comm_1_cfg, True)
 def _logic_vocab_parallel_embedding_reduce_scatter_padding(
     device, local_rank, world_size, dtype
 ):
@@ -96,7 +94,7 @@ def _logic_vocab_parallel_embedding_reduce_scatter_padding(
 
     input_full = torch.tensor([0, 1, 8, 9], device=device, dtype=torch.long)
 
-    output = layer.forward(input_full)
+    output = layer.forward(input_full, enable_scatter=True)
 
     full_vocab_weight = torch.cat([base_weight, added_weight], dim=0)
     full_out = F.embedding(input_full, full_vocab_weight)

@@ -18,6 +18,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
@@ -45,6 +46,7 @@ from vllm.model_executor.models.utils import (
 
 from omni_npu.v1.layers.fused_mlp.layer import FusedMLP
 from omni_npu.layers.fused_moe.layer import NPUSharedFusedMoE
+from omni_npu.attention.backends.utils  import SPManager
 from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
 from omni_npu.v1.layers.attention.npu_dsa import NPUDeepseekSparseAttention
 from omni_npu.v1.layers.vocab_parallel_embedding import (
@@ -346,8 +348,13 @@ class DeepseekV2Model(nn.Module):
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+                # inputs_embeds bypasses NPUVocabParallelEmbedding which does RS internally.
+                # In SP mode, we need to split tokens across ranks manually.
+                if model_extra_config.parall_config.ena_seq_parallel:
+                    sp_manager = SPManager.init_sp(sp_group=get_tp_group(), tok=hidden_states.size(0))
+                    hidden_states = sp_manager.slice_tokens(hidden_states)
             else:
-                hidden_states = self.embed_input_ids(input_ids)
+                hidden_states = self.embed_tokens(input_ids, enable_scatter=model_extra_config.parall_config.ena_seq_parallel)
             residual = None
         else:
             assert intermediate_tensors is not None

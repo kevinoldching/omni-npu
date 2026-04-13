@@ -438,11 +438,14 @@ class CommunicationStrategySelector:
             if model_extra_config.operator_opt_config.decode_moe_dispatch_combine:
                 # tokens per rank
                 if model_extra_config.parall_config.ena_seq_parallel:
-                    local_num_tokens = num_tokens
+                    local_num_tokens = num_tokens  # SP: already per-rank
                 else:
                     local_num_tokens = cdiv(num_tokens, self.tp_size)
                 if local_num_tokens > self.max_dispatch_combine_threshold:
-                    strategy = "all2all"
+                    if model_extra_config.parall_config.ena_seq_parallel:
+                        strategy = "agrs"
+                    else:
+                        strategy = "all2all"
                 else:
                     strategy = "dispatch_combine"
             else:

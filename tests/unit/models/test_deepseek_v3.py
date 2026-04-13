@@ -390,7 +390,7 @@ class _FakeEmbedding(nn.Module):
         self.hidden_size = hidden_size
         self.prefix = prefix
 
-    def forward(self, input_ids):
+    def forward(self, input_ids, enable_scatter=False):
         return torch.zeros((input_ids.shape[0], self.hidden_size))
 
 
