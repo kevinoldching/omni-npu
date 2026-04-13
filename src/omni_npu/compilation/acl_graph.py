@@ -308,7 +308,7 @@ class ACLGraphWrapper:
             raise RuntimeError(f"attn_metadata is None")
         graph_params = get_graph_params()
         attn_metadata = forward_context.attn_metadata
-        attn_keys = list(attn_metadata.keys())
+        attn_keys = [key for key in attn_metadata.keys() if "linear_attn" not in str(key)]
         num_layers = len(attn_keys)
         if num_layers == 0:
             return

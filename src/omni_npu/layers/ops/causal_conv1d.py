@@ -6,6 +6,35 @@ import torch_npu
 import torch.nn.functional as F
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+def custom_depthwise_conv1d(x_t: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
+    """
+    A PyTorch-native 1D depthwise convolution that bypasses the AI_CORE.
+    x_t: [batch, seqlen, dim] (Optimized contiguous layout)
+    weight: [dim, width] or [dim, 1, width]
+    bias: [dim] or None
+
+    Returns: [batch, seqlen - width + 1, dim]
+    """
+    batch, seqlen, dim = x_t.shape
+    width = weight.shape[-1]
+    out_len = seqlen - width + 1
+
+    # 1. Reshape weight to [width, dim] for native broadcasting
+    w = weight.view(dim, width).transpose(0, 1).contiguous()
+    x_t = x_t.contiguous()
+
+    # 2. Unroll the sliding window (Vector Core MACs)
+    out_t = x_t[:, 0:out_len, :] * w[0]
+    for i in range(1, width):
+        out_t += x_t[:, i : i + out_len, :] * w[i]
+
+    # 3. Add bias if present
+    if bias is not None:
+        out_t += bias
+
+    # Return in [batch, out_len, dim] layout to avoid redundant transposes downstream
+    return out_t
+
 def causal_conv1d_ref(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -15,165 +44,49 @@ def causal_conv1d_ref(
     final_states_out: torch.Tensor | None = None,
     activation: str | None = "silu",
 ):
-    """
-    x: (batch, dim, seqlen) or (dim, seqlen)
-    weight: (dim, width)
-    bias: (dim,)
-    initial_states: (batch, dim, width - 1 + num_spec) or (dim, width - 1 + num_spec)
-    final_states_out: (batch, width - 1 + num_spec, dim)
-    out: (batch, dim, seqlen)
-    """
-    torch.npu.config.allow_internal_format = False
     if activation not in [None, "silu", "swish"]:
         raise NotImplementedError("activation must be None, silu, or swish")
+
     dtype_in = x.dtype
     x = x.to(weight.dtype)
-    seqlen = x.shape[-1]
-    dim, width = weight.shape
 
+    # 1. Auto-align x to [seqlen, dim] natively
+    if x.shape[0] == weight.shape[-2]: 
+        x = x.transpose(0, 1)
+        
+    x_for_cat = x.unsqueeze(0) # [1, seqlen, dim]
+    batch, seqlen, dim = x_for_cat.shape
+    width = weight.shape[-1]
+
+    # 2. Auto-align initial states to [1, state_len, dim]
     if initial_states is None:
-        out = F.conv1d(x,
-                       weight.unsqueeze(1),
-                       bias,
-                       padding=width - 1,
-                       groups=dim)
+        pad_tensor = torch.zeros((1, width - 1, dim), dtype=x.dtype, device=x.device)
+        x_padded_native = torch.cat([pad_tensor, x_for_cat], dim=1)
     else:
-        unsqueeze = x.dim() ==2
-        if unsqueeze:
-            x = x.unsqueeze(0)
-        x = torch.cat([initial_states, x], dim=-1)
-        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=0, groups=dim)
-        if unsqueeze:
-            out = out.squeeze(0)
-    out = out[..., :seqlen]
-    if return_final_states:
-        final_states = F.pad(x, (width - 1 - x.shape[-1], 0)).to(
-                dtype_in)  # (batch, dim, seqlen + padding_size)
-        if final_states_out is not None:
-            final_states_out.copy_(final_states)
+        # Check if state arrived as [1, dim, state_len] instead of [1, state_len, dim]
+        if initial_states.shape[1] == dim:
+            initial_t = initial_states.transpose(1, 2)
         else:
-            final_states_out = final_states
+            initial_t = initial_states
+        x_padded_native = torch.cat([initial_t, x_for_cat], dim=1)
+
+    # 3. Forward to our optimized layout-native kernel
+    out_t = custom_depthwise_conv1d(x_padded_native, weight, bias) # [1, seqlen, dim]
+
+    # 4. Auto-align cache write-back
+    if return_final_states:
+        final_states = x_padded_native[:, -(width - 1):, :].to(dtype_in)
+        if final_states_out is not None:
+            # If destination buffer expects [1, dim, state_len]
+            if final_states_out.shape[1] == dim:
+                final_states_out.copy_(final_states.transpose(1, 2))
+            else:
+                final_states_out.copy_(final_states)
+
+    out = out_t.squeeze(0) # [seqlen, dim]
     out = (out if activation is None else F.silu(out)).to(dtype=dtype_in)
     return (out, None) if not return_final_states else (out, final_states_out)
 
-
-def causal_conv1d_update_ref(
-    x,
-    conv_state,
-    weight,
-    bias=None,
-    activation=None,
-    cache_seqlens=None,
-    conv_state_indices=None,
-    num_accepted_tokens=None,
-    num_spec_tokens=0,
-):
-    """
-    x: (batch, dim) or (batch, dim, seqlen)
-    conv_state: (batch, dim, state_len), where state_len >= width - 1
-    weight: (dim, width)
-    bias: (dim,)
-    cache_seqlens: (batch,), dtype int32.
-        If not None, the conv_state is treated as a circular buffer.
-        The conv_state will be updated by copying x to the
-        conv_state starting at the index
-        @cache_seqlens % state_len before performing the convolution.
-    num_accepted_tokens: (batch,), dtype int32, optional
-        If provided, used to offset where conv_state is read from.
-        For spec decoding: conv_state_token_offset = num_accepted_tokens
-    num_spec_tokens: int, optional
-        Number of speculative tokens. Used for speculative decoding.
-
-    out: (batch, dim) or (batch, dim, seqlen)
-    """
-    torch.npu.config.allow_internal_format = False
-    if activation not in [None, "silu", "swish"]:
-        raise NotImplementedError("activation must be None, silu, or swish")
-    dtype_in = x.dtype
-    unsqueeze = x.dim() == 2
-    if unsqueeze:
-        x = x.unsqueeze(-1)
-    batch, dim, seqlen = x.shape
-    width = weight.shape[1]
-    state_len = conv_state.shape[-1]
-    assert weight.shape == (dim, width)
-    if cache_seqlens is None:
-        if num_accepted_tokens is not None:
-            # Create indices for gathering conv_state slices
-            batch_indices = torch.clamp(conv_state_indices, 0)  # (batch,)
-            conv_state_batch = conv_state[batch_indices]
-            conv_state_to_select = [0] * (num_spec_tokens + 1)
-            for i in range(num_spec_tokens + 1):
-                conv_state_to_select[i] = conv_state_batch[...,
-                                                           i:i + width - 1]
-            conv_state_selected = torch.zeros_like(conv_state_to_select[0])
-            for i in range(num_spec_tokens + 1):
-                select_mask = (num_accepted_tokens == i).to(
-                    conv_state_selected.dtype)
-                conv_state_selected += conv_state_to_select[
-                    i] * select_mask.unsqueeze(-1).unsqueeze(-1)
-            x_new = torch.cat([conv_state_selected, x],
-                              dim=-1).to(weight.dtype)
-        else:
-            x_new = torch.cat(
-                [conv_state[torch.clamp(conv_state_indices, 0)], x],
-                dim=-1).to(weight.dtype)
-        torch_npu.npu_scatter_nd_update_(conv_state,
-                                         conv_state_indices.unsqueeze(1),
-                                         x_new[:, :, -state_len:])
-
-    out = F.conv1d(x_new, weight.unsqueeze(1), bias, padding=0,
-                   groups=dim)[:, :, -seqlen:]
-    if unsqueeze:
-        out = out.squeeze(-1)
-    return (out if activation is None else F.silu(out)).to(dtype=dtype_in)
-
-def causal_conv1d_fn(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None,
-    conv_states: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    cache_indices: torch.Tensor | None = None,
-    has_initial_state: torch.Tensor | None = None,
-    activation: str | None = "silu",
-    pad_slot_id: int = PAD_SLOT_ID,
-    block_idx_first_scheduled_token: torch.Tensor | None = None,
-    block_idx_last_scheduled_token: torch.Tensor | None = None,
-    initial_state_idx: torch.Tensor | None = None,
-    num_computed_tokens: torch.Tensor | None = None,
-    block_size_to_align=0,
-    metadata=None,
-    validate_data=False,
-):
-    if activation not in [None, "silu", "swish"]:
-        raise NotImplementedError("activation must be None, silu, or swish")
-    if x.stride(-1) != 1:
-        x = x.contiguous()
-    bias = bias.contiguous() if bias is not None else None
-
-    out_ref = []
-    out_ref_b = []
-    seqlens = query_start_loc[1:] - query_start_loc[:-1]
-    seqlens = seqlens.tolist()
-    splits = torch.split(x, seqlens, dim=-1)
-    for i in range(len(seqlens)):
-        x_s = splits[i]
-        if cache_indices[i] == PAD_SLOT_ID:
-            continue
-        out_ref_b.append(
-            causal_conv1d_ref(
-                x_s,
-                weight,
-                bias,
-                activation=activation,
-                return_final_states=True,
-                final_states_out=conv_states[cache_indices[i]].unsqueeze(0),
-                initial_states=conv_states[cache_indices[i]].unsqueeze(0)
-                if has_initial_state[i] else None))
-    out_ref.append(torch.cat([t[0] for t in out_ref_b], dim=-1))
-    out_ref_tensor = torch.cat(out_ref, dim=0)
-    return out_ref_tensor
 
 def causal_conv1d_update(
     x: torch.Tensor,
@@ -182,53 +95,113 @@ def causal_conv1d_update(
     bias: torch.Tensor | None = None,
     activation: bool | str | None = None,
     conv_state_indices: torch.Tensor | None = None,
-    num_accepted_tokens: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-    max_query_len: int = -1,
-    pad_slot_id: int = PAD_SLOT_ID,
-    block_idx_last_scheduled_token: torch.Tensor | None = None,
-    initial_state_idx: torch.Tensor | None = None,
-    validate_data=False,
+    **kwargs # swallows other legacy args like num_accepted_tokens, pad_slot_id, etc.
 ):
-    # Handle boolean activation to string if needed
+    """
+    Combined Update + Ref function. 
+    Guarantees shape alignment regardless of incoming legacy wrapper logic.
+    """
     if isinstance(activation, bool):
         activation = "silu" if activation is True else None
     elif activation is not None:
         assert activation in ["silu", "swish"]
 
-    # Handle unsqueeze/squeeze for single token input
-    unsqueeze = x.dim() == 2
-    if unsqueeze:
-        x = x.unsqueeze(-1)
+    # 1. Force x into [batch, 1, dim] layout 
+    if x.dim() == 2:
+        x_t = x.unsqueeze(1) 
+    elif x.dim() == 3:
+        if x.shape[1] == 1:
+            x_t = x # Already [batch, 1, dim]
+        else:
+            x_t = x.transpose(1, 2).contiguous() # Was [batch, dim, 1], fix it
+    
+    dim = x_t.shape[2]
+    width = weight.shape[-1]
+    state_len = width - 1
 
-    # Call the pure PyTorch reference implementation
-    # Note: causal_conv1d_update_ref updates conv_state inplace and returns the output.
-    # Parameters like intermediate_conv_window, pad_slot_id, metadata
-    # are specific to the Triton implementation or debugging and are not directly used
-    # by causal_conv1d_update_ref.
-    #
-    # IMPORTANT CONSIDERATION REGARDING `pad_slot_id`:
-    # The original Triton kernel explicitly skips processing for `pad_slot_id` entries
-    # within the batch. The `causal_conv1d_update_ref` function, as provided, does NOT
-    # have this batch-wise skipping logic. If `conv_state_indices` contains `pad_slot_id`
-    # (e.g., -1), and this value is an invalid index for `conv_state`, the `causal_conv1d_update_ref`
-    # will likely raise an indexing error.
-    # If this skipping behavior is critical, you would need to implement a loop
-    # over the batch dimension here to filter out padded entries before calling
-    # `causal_conv1d_update_ref` for each valid entry, which would significantly
-    # change the function's structure and performance (losing batching).
-    # For a direct replacement of the Triton call, we assume `conv_state_indices`
-    # will contain valid indices or that `pad_slot_id` skipping is handled upstream.
-    out = causal_conv1d_update_ref(
-        x=x,
-        conv_state=conv_state,
-        weight=weight,
-        bias=bias,
-        activation=activation,
-        conv_state_indices=conv_state_indices,
-        num_accepted_tokens=num_accepted_tokens,
-    )
+    # 2. Extract and Force conv_state into [batch, state_len, dim]
+    batch_indices = torch.clamp(conv_state_indices, 0)
+    state_slice = conv_state[batch_indices] 
+    
+    if state_slice.shape[1] == dim:
+        # Cache natively stored as [batch, dim, state_len]. Fix it.
+        state_t = state_slice.transpose(1, 2)
+    else:
+        # Already [batch, state_len, dim]
+        state_t = state_slice
 
-    if unsqueeze:
-        out = out.squeeze(-1)
-    return out
+    # 3. Concatenate securely (Both are strictly [batch, L, dim] here)
+    x_new_t = torch.cat([state_t, x_t], dim=1).to(weight.dtype)
+
+    # 4. Extract new state and write back to cache safely
+    new_state_t = x_new_t[:, -state_len:, :]
+    if state_slice.shape[1] == dim:
+        # Revert back to [batch, dim, state_len] for storage
+        new_state = new_state_t.transpose(1, 2)
+    else:
+        new_state = new_state_t
+        
+    torch_npu.npu_scatter_nd_update_(conv_state, conv_state_indices.unsqueeze(1), new_state)
+
+    # 5. Run optimized native convolution
+    out_t = custom_depthwise_conv1d(x_new_t, weight, bias) # [batch, 1, dim]
+    
+    # 6. Format output natively
+    out = out_t.squeeze(1) # [batch, dim]
+    if activation is not None:
+        out = F.silu(out)
+        
+    return out.to(x.dtype)
+
+def causal_conv1d_fn(
+    x: torch.Tensor, # Natively accepts [total_seqlen, dim]
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor, 
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int = -1,
+    metadata=None,
+    validate_data=False,
+    seq_lens: torch.Tensor | None = None, 
+):
+    if activation not in [None, "silu", "swish"]:
+        raise NotImplementedError("activation must be None, silu, or swish")
+    
+    bias = bias.contiguous() if bias is not None else None
+
+    if seq_lens is not None:
+        seqlens_list = seq_lens.tolist()
+    else:
+        seqlens_tensor = query_start_loc[1:] - query_start_loc[:-1]
+        seqlens_list = seqlens_tensor.tolist()
+
+    # Split natively along seqlen dim! (dim=0)
+    splits = torch.split(x, seqlens_list, dim=0)
+    out_ref_b = []
+    
+    for i in range(len(seqlens_list)):
+        x_s = splits[i] # [seqlen, dim]
+        if cache_indices[i] == pad_slot_id:
+            continue
+        
+        # conv_states[cache_indices[i]] is [dim, state_len]
+        # unsqueeze(0) makes it [1, dim, state_len]
+        state_slice = conv_states[cache_indices[i]].unsqueeze(0)
+        
+        out_b, _ = causal_conv1d_ref(
+            x_s,
+            weight,
+            bias,
+            activation=activation,
+            return_final_states=True,
+            final_states_out=state_slice,
+            initial_states=state_slice if has_initial_state[i] else None
+        )
+        out_ref_b.append(out_b)
+        
+    out_ref_tensor = torch.cat(out_ref_b, dim=0)
+    return out_ref_tensor
+

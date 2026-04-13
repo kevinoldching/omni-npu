@@ -6,7 +6,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 from omni_npu.attention.backends.utils import NPU_ATTENTION_BACKEND
 
-_orig_getitem = AttentionBackendEnum.__getitem__
+_orig_getitem = AttentionBackendEnum.__class__.__getitem__
 
 
 @register_patch("NPUAttentionBackendEnum", AttentionBackendEnum.__class__)
@@ -20,4 +20,4 @@ class NPUAttentionBackendEnum(VLLMPatch):
         if key in NPU_ATTENTION_BACKEND:
             return NPU_ATTENTION_BACKEND[key]
 
-        return _orig_getitem(key)
+        return _orig_getitem(cls, key)

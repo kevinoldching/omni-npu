@@ -77,7 +77,11 @@ class NPUAttentionMetadataBuilder(V1AttentionMetadataBuilder[NPUMetadata]):
             self.supports_uniform_spec_as_decode,
         )
         self.compilation_config = vllm_config.compilation_config
-        if self.compilation_config is not None:
+        # npu_fused_infer_attention_score_v2 does not support TND with dim 256
+        # so UNIFORM_BATCH for BSND
+        if self.kv_cache_spec.head_size == 256:
+            self._cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+        elif self.compilation_config is not None:
             self.reorder_batch_threshold = max(self.compilation_config.max_cudagraph_capture_size, self.reorder_batch_threshold)
 
     def build(self,
@@ -308,57 +312,98 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
         # npu_fused_infer_attention_score_v2 does not support TND with dim 256, delete the branch when the operator supports it.
         use_bsnd = self.head_size == 256
         if use_bsnd:
+            forward_context = get_forward_context()
+            
+            # 1: Pure Decode Phase with no prefills (Graph capture is active here)
             if attn_metadata.num_prefills == 0:
-                query = query.unsqueeze(1)
+                query_decode = query.unsqueeze(1)
                 key_cache = kv_cache[0]
                 value_cache = kv_cache[1]
                 block_table = attn_metadata.block_tables
                 block_size = kv_cache[0].shape[1]
-                sparse_mode = 0
-                atten_mask = None
-            else:
-                query = query.unsqueeze(0)
-                key_cache = key.view(1, -1, self.num_kv_heads, self.head_size)
-                value_cache = value.view(1, -1, self.num_kv_heads, self.head_size)
-                block_table = None
-                block_size = 0
-                sparse_mode = 3
-                atten_mask = NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE
+                
+                kwargs = {
+                    "query": query_decode,
+                    "key": key_cache,
+                    "value": value_cache,
+                    "num_heads": self.num_heads,
+                    "num_key_value_heads": self.num_kv_heads,
+                    "input_layout": "BSND",
+                    "scale": self.scale,
+                    "block_table": block_table,
+                    "block_size": block_size,
+                    "sparse_mode": 0,
+                    "atten_mask": None,
+                    "actual_seq_lengths_kv": attn_metadata.seq_lens,
+                }
+                
+                attn_output_shape = query_decode.shape[:-1] + (self.head_size, )
+                attn_output = torch.empty(attn_output_shape, dtype=query.dtype, device=query.device)
+                
+                if forward_context.capturing:
+                    softmax_lse = torch.empty(num_tokens, dtype=query.dtype, device=query.device)
+                    capture_multi_fia_graph_size(
+                        attn_output=attn_output,
+                        softmax_lse=softmax_lse,
+                        num_tokens=num_tokens,
+                        const_args=kwargs,
+                        layer_name=layer.layer_name,
+                    )
+                else:
+                    attn_output = torch_npu.npu_fused_infer_attention_score(**kwargs)[0]
+                
+                output.copy_(attn_output.view(-1, self.num_heads, self.head_size))
+                return output
 
-            attn_output_shape = query.shape[:-1] + (self.head_size, )
-            attn_output = torch.empty(attn_output_shape, dtype=query.dtype, device=query.device)
-            softmax_lse = torch.empty(num_tokens, dtype=query.dtype, device=query.device)
-            input_layout = "BSND"
-            kwargs = {
-                "query": query,
-                "key": key_cache,
-                "value": value_cache,
-                "num_heads": self.num_heads,
-                "num_key_value_heads": self.num_kv_heads,
-                "input_layout": input_layout,
-                "scale": self.scale,
-                "block_table": block_table,
-                "block_size": block_size,
-                "sparse_mode": sparse_mode,
-                "atten_mask": atten_mask,
-                "actual_seq_lengths": actual_seq_qlen,
-                "actual_seq_lengths_kv": attn_metadata.seq_lens,
-            }
-
-            if forward_context.capturing and attn_metadata.num_prefills == 0:
-                num_tokens = query.shape[0]
-                capture_multi_fia_graph_size(
-                    attn_output=attn_output,
-                    softmax_lse=softmax_lse,
-                    num_tokens=num_tokens,
-                    const_args=kwargs,
-                    layer_name=layer.layer_name,
-                )
-            else:
+            # 2 & 3: Hybrid / Prefill Phase (Graph capture is not active here)
+            
+            # 2: Decode portion of a hybrid batch
+            if attn_metadata.num_decode_tokens > 0:
+                query_decode = query[:attn_metadata.num_decode_tokens].unsqueeze(1)
+                kwargs = {
+                    "query": query_decode,
+                    "key": kv_cache[0],
+                    "value": kv_cache[1],
+                    "num_heads": self.num_heads,
+                    "num_key_value_heads": self.num_kv_heads,
+                    "input_layout": "BSND",
+                    "scale": self.scale,
+                    "block_table": attn_metadata.block_tables[:attn_metadata.num_decodes],
+                    "block_size": kv_cache[0].shape[1],
+                    "sparse_mode": 0,
+                    "atten_mask": None,
+                    "actual_seq_lengths_kv": attn_metadata.seq_lens[:attn_metadata.num_decodes],
+                }
                 attn_output = torch_npu.npu_fused_infer_attention_score(**kwargs)[0]
-            attn_output = attn_output.view(-1, self.num_heads, self.head_size)
-            output.copy_(attn_output)
+                output[:attn_metadata.num_decode_tokens].copy_(attn_output.view(-1, self.num_heads, self.head_size))
+
+            # 3: Prefill portion loop
+            cu_q_lens = attn_metadata.query_start_loc
+            for i in range(attn_metadata.num_decodes, attn_metadata.num_decodes + attn_metadata.num_prefills):
+                if attn_metadata.seq_lens[i] == 0:
+                    continue
+                one_query = query[cu_q_lens[i] : cu_q_lens[i + 1]].unsqueeze(0)
+                one_key = key[cu_q_lens[i] : cu_q_lens[i + 1]].view(1, -1, self.num_kv_heads, self.head_size)
+                one_value = value[cu_q_lens[i] : cu_q_lens[i + 1]].view(1, -1, self.num_kv_heads, self.head_size)
+                kwargs = {
+                    "query": one_query,
+                    "key": one_key,
+                    "value": one_value,
+                    "num_heads": self.num_heads,
+                    "num_key_value_heads": self.num_kv_heads,
+                    "input_layout": "BSND",
+                    "scale": self.scale,
+                    "block_table": None,
+                    "block_size": 0,
+                    "sparse_mode": 3,
+                    "atten_mask": NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE,
+                    "actual_seq_lengths_kv": attn_metadata.seq_lens[i : i +1],
+                }
+                attn_output = torch_npu.npu_fused_infer_attention_score(**kwargs)[0].view(-1, self.num_heads, self.head_size)
+                output[cu_q_lens[i] : cu_q_lens[i + 1]].copy_(attn_output)
+            
             return output
+        
         input_layout = "TND"
         sparse_mode = 3
         atten_mask = NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE

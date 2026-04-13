@@ -590,7 +590,6 @@ class TestNPUAttentionBackendDefaultImpl(unittest.TestCase):
             num_prefills=2,
         )
 
-        prefill_output = output.clone()
         def fake_scatter_nd_update_(tensor, indices, updates):
             if indices.ndim == 2 and indices.shape[1] == 1:
                 indices = indices.squeeze(1)
@@ -603,9 +602,12 @@ class TestNPUAttentionBackendDefaultImpl(unittest.TestCase):
 
             tensor[indices] = updates
             return tensor
+        def fake_fused_infer_attention_score(**kwargs):
+            q = kwargs.get('query')
+            return (torch.zeros_like(q),)
 
         with patch('torch_npu.npu_scatter_nd_update_', side_effect=fake_scatter_nd_update_), \
-         patch('torch_npu.npu_fused_infer_attention_score', return_value=(prefill_output,)) as mock_decode:
+            patch('torch_npu.npu_fused_infer_attention_score', side_effect=fake_fused_infer_attention_score) as mock_decode:
             result = impl.forward(
                 layer=layer,
                 query=query,
@@ -615,7 +617,13 @@ class TestNPUAttentionBackendDefaultImpl(unittest.TestCase):
                 attn_metadata=metadata,
                 output=output,
             )
-            mock_decode.assert_called_once()
+            # The BSND layout (used for head_size 256) cannot process hybrid batches natively.
+            # Therefore, it requires 1 call for grouped decodes (if any) + 1 call per individual prefill.
+            if impl.head_size == 256:
+                expected_calls = metadata.num_prefills + (1 if getattr(metadata, 'num_decode_tokens', 0) > 0 else 0)
+                self.assertEqual(mock_decode.call_count, expected_calls)
+            else:
+                mock_decode.assert_called_once()
             self.assertIs(result, output)
 
     def test_forward_requires_output_tensor(self):
@@ -670,3 +678,57 @@ class TestNPUAttentionBackendDefaultImpl(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             impl.forward(layer, query, key, value, kv_cache, metadata, output=output)
+
+    def test_forward_bsnd_all_paths_for_future_removal(self):
+        """
+        SINGLE TEST FOR BSND BRANCH (head_size == 256).
+        This test covers pure decode (with graph capturing) and hybrid batches 
+        (with 0-length prefills).
+        TODO: Delete this entire test when npu_fused_infer_attention_score_v2 supports head_size=256.
+        """
+        head_size = 256
+        impl = self.impl_cls(num_heads=8, head_size=head_size, scale=0.125, num_kv_heads=4, attn_type=self.AttentionType.DECODER)
+        layer = MagicMock()
+        layer._k_scale_float = 1.0; layer._v_scale_float = 1.0; layer.layer_name = "test_layer"
+
+        query = torch.randn(20, 8, head_size)
+        key = torch.randn(20, 4, head_size)
+        value = torch.randn(20, 4, head_size)
+        kv_cache = (torch.zeros(100, 16, 4 * head_size), torch.zeros(100, 16, 4 * head_size))
+        output = torch.empty_like(query)
+
+        def fake_scatter_nd_update_(tensor, indices, updates):
+            if indices.ndim == 2 and indices.shape[1] == 1: indices = indices.squeeze(1)
+            tensor[indices] = updates[:indices.shape[0]]
+            return tensor
+
+        def fake_fused_infer_attention_score(**kwargs):
+            q = kwargs.get('query')
+            return (torch.zeros_like(q),)
+
+        metadata_decode = self.metadata_cls(
+            num_actual_tokens=20, block_tables=torch.randint(0, 100, (2, 10)),
+            query_start_loc=[0, 10, 20], seq_lens=[10, 10], max_query_len=1,
+            slot_mapping=torch.arange(20), num_prefills=0, num_decodes=2, num_decode_tokens=20
+        )
+        forward_ctx_mod = sys.modules["vllm.forward_context"]
+        original_ctx = forward_ctx_mod.get_forward_context()
+        original_ctx.capturing = True
+
+        with patch('torch_npu.npu_scatter_nd_update_', side_effect=fake_scatter_nd_update_), \
+             patch('omni_npu.attention.backends.attention.capture_multi_fia_graph_size') as mock_capture:
+            impl.forward(layer=layer, query=query, key=key, value=value, kv_cache=kv_cache, attn_metadata=metadata_decode, output=output)
+            mock_capture.assert_called_once()
+        
+        original_ctx.capturing = False
+        metadata_hybrid = self.metadata_cls(
+            num_actual_tokens=12, block_tables=torch.randint(0, 100, (2, 10)),
+            query_start_loc=[0, 2, 12, 12], seq_lens=[2, 10, 0], max_query_len=10,
+            slot_mapping=torch.arange(12), num_prefills=2, num_decodes=1, num_decode_tokens=2
+        )
+
+        with patch('torch_npu.npu_scatter_nd_update_', side_effect=fake_scatter_nd_update_), \
+             patch('torch_npu.npu_fused_infer_attention_score', side_effect=fake_fused_infer_attention_score) as mock_decode:
+            impl.forward(layer=layer, query=query, key=key, value=value, kv_cache=kv_cache, attn_metadata=metadata_hybrid, output=output)
+            # 1 decode call + 1 valid prefill call (the 0-length prefill is bypassed)
+            self.assertEqual(mock_decode.call_count, 2)
