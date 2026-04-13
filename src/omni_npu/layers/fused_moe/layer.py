@@ -304,8 +304,8 @@ class NPUFusedMoE(FusedMoE):
 
     def forward(self, hidden_states: torch.Tensor, router_logits: Optional[torch.Tensor]):
         return self.quant_method.apply(
-            layer=self, 
-            hidden_states=hidden_states, 
+            layer=self,
+            hidden_states=hidden_states,
             router_logits=router_logits,
             top_k=self.top_k,
             renormalize=self.renormalize,
@@ -389,5 +389,5 @@ class NPUFusedMoE(FusedMoE):
         return topk_weights, topk_ids
 
 @SharedFusedMoE.register_oot
-class NPUSharedFusedMoE(SharedFusedMoE, NPUFusedMoE):
+class NPUSharedFusedMoE(NPUFusedMoE, SharedFusedMoE):
     pass

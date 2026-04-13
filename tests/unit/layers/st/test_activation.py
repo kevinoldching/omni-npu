@@ -17,7 +17,6 @@ def npu_device():
     torch.npu.set_device(device)
     return device
 
-
 def _swiglu_ref(x: torch.Tensor) -> torch.Tensor:
     gate, up = x.chunk(2, dim=-1)
     return F.silu(gate) * up

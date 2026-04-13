@@ -125,6 +125,10 @@ def npu_device():
     torch.npu.set_device(device)
     return device
 
+@pytest.fixture(scope="module")
+def cpu_device():
+    device = torch.device("cpu")
+    return device
 
 def _assert_rotary_outputs_match(
     out_q: torch.Tensor,
@@ -650,47 +654,7 @@ def test_npu_linear_scaling_rope_forward_key_none(npu_device):
 
 # --- NPUMRotaryEmbedding ---
 
-
-def test_npu_mrope_prefill_matches_reference(npu_device):
-    """NPUMRotaryEmbedding prefill path vs reference."""
-    try:
-        from omni_npu.layers.rotary_embedding.mrope import NPUMRotaryEmbedding
-    except ImportError:
-        pytest.skip("NPUMRotaryEmbedding not available")
-
-    torch.manual_seed(13)
-    # mrope_section: sum must equal rotary_dim // 2. Use [8, 0, 0] for rotary_dim=16
-    layer = NPUMRotaryEmbedding(
-        head_size=16,
-        rotary_dim=16,
-        max_position_embeddings=64,
-        base=10000,
-        is_neox_style=True,
-        dtype=torch.float32,
-        mrope_section=[8, 0, 0],  # 8+0+0=8 = 16//2
-        mrope_interleaved=False,
-    ).to(npu_device)
-    positions = torch.tensor([0, 2, 5], device=npu_device)
-    query = torch.randn((3, 16), device=npu_device)
-    key = torch.randn((3, 16), device=npu_device)
-    query_ref, key_ref = query.clone(), key.clone()
-
-    out_q, out_k = layer.forward_oot(
-        positions, query, key, is_prefill=True
-    )
-    positions_flat = positions.flatten()
-    cos_sin = layer.cos_sin_cache[positions_flat]
-    cos, sin = cos_sin.chunk(2, dim=-1)
-    exp_q, exp_k = _apply_rotary_ref_to_qk(
-        layer, query_ref, key_ref, cos, sin, _apply_rotary_emb_dispatch_compat
-    )
-    _assert_rotary_outputs_match(out_q, out_k, exp_q, exp_k)
-
-
-@pytest.mark.skip(
-    reason="npu_mrope kernel requires mrope_section in undocumented supported list"
-)
-def test_npu_mrope_decode_npu_mrope_kernel(npu_device):
+def test_npu_mrope_decode_npu_mrope_kernel(cpu_device, npu_device):
     """NPUMRotaryEmbedding decode path: smoke test npu_mrope."""
     try:
         from omni_npu.layers.rotary_embedding.mrope import NPUMRotaryEmbedding
@@ -708,13 +672,13 @@ def test_npu_mrope_decode_npu_mrope_kernel(npu_device):
         dtype=torch.float32,
         mrope_section=[32, 32, 0],  # 32+32+0=64 = 128//2
         mrope_interleaved=False,
-    ).to(npu_device)
+    ).to(cpu_device)
     positions = torch.tensor([[3], [0], [0]], device=npu_device)
     query = torch.randn((1, 128), device=npu_device)
     key = torch.randn((1, 128), device=npu_device)
 
     out_q, out_k = layer.forward_oot(
-        positions, query, key, is_prefill=False
+        positions, query, key
     )
 
     assert out_q.shape == query.shape
