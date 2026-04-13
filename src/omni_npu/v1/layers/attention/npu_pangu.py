@@ -272,15 +272,10 @@ class NPUPanguIndexer(torch.nn.Module):
     def _update_indexer_cache_unquant(
         self,
         k: torch.Tensor,
-        slot_mapping: torch.Tensor,
+        slot_indices: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor],
     ) -> bool:
 
-        slot_indices = torch.stack([
-            slot_mapping // self.block_size,
-            slot_mapping % self.block_size,
-            ], dim=1,
-        )
         # TODO: need fix
         torch.ops.custom.npu_ai_infra_scatter_block_update_(
             kv_cache[1],
@@ -292,15 +287,9 @@ class NPUPanguIndexer(torch.nn.Module):
     def _update_indexer_cache_quant(
         self,
         k: torch.Tensor,
-        slot_mapping: torch.Tensor,
+        slot_indices_c8: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor],
     ) -> bool:
-
-        slot_indices_c8 = torch.stack([
-            slot_mapping // self.block_size_c8,
-            slot_mapping % self.block_size_c8,
-            ], dim=1,
-        )
 
         if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
             k_scale = torch.ones(
@@ -465,9 +454,15 @@ class NPUPanguIndexer(torch.nn.Module):
         k = sp_manager.ag_tokens(k)
 
         weights = self.weights_proj(cp_x)
+
+        slot_indices_c8 = torch.stack([
+            sp_manager.cp_slot_mapping // self.block_size_c8,
+            sp_manager.cp_slot_mapping % self.block_size_c8,
+            ], dim=1,
+        )
         self._update_indexer_cache(
             k,
-            sp_manager.cp_slot_mapping,
+            slot_indices_c8,
             kv_cache,
         )
 
