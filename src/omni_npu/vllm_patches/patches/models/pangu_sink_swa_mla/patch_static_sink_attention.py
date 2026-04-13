@@ -341,7 +341,7 @@ class StaticSinkAttentionClassPatch(VLLMPatch):
             underlying_attn_backend = get_attn_backend(
                 head_size, dtype, kv_cache_dtype, block_size
             )
-        attn_backend = create_static_sink_attention_backend(
+        attn_backend = static_sink_attention.create_static_sink_attention_backend(
             underlying_attn_backend,  # type: ignore[arg-type]
             sink_len=sink_len,
         )
@@ -350,6 +350,7 @@ class StaticSinkAttentionClassPatch(VLLMPatch):
             num_heads=num_heads,
             head_size=head_size,
             scale=scale,
+            sink_len=sink_len,
             cache_config=cache_config,
             attn_backend=attn_backend,
             **kwargs,

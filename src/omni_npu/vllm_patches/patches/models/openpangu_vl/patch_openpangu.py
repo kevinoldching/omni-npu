@@ -258,9 +258,9 @@ class openpanguPatch(VLLMPatch):
                 sliding_window = None
 
             # Resolve StaticSinkAttention at runtime so we pick patched symbol.
-            from vllm.attention import layer as attn_layer
+            from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkAttention
 
-            self.attn = attn_layer.StaticSinkAttention(
+            self.attn = StaticSinkAttention(
                 self.num_heads,
                 self.head_dim,
                 self.scaling,

@@ -251,10 +251,6 @@ class GPUModelRunnerPatch(VLLMPatch):
             logitsprocs_need_output_token_ids=bool(custom_logitsprocs),
             is_pooling_model=self.is_pooling_model,
 
-            #####patch start: for pangu72B-VL
-            sink_len=self.sink_len,
-            #####patch end
-
             cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
         )
 
