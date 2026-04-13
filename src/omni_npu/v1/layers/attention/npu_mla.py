@@ -564,23 +564,67 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
         else:
             q_pe = torch_npu.npu_interleave_rope(q_pe, cos, sin) # BNSD
         q_pe = q_pe.squeeze(2) # BSH
+
+        # For sink attention, use absorbed matrix approach
+        if self.param_sink_number > 0:
+            # Project Q through W_UK_T (absorbed approach)
+            q_nope_for_sink = q_nope.transpose(0, 1)  # TND -> NTD
+            ql_nope = torch_npu.npu_transpose_batchmatmul(q_nope_for_sink, self.attn.impl.W_UK_T, perm_y=(1, 0, 2))
+
+            # Pad to power-of-2 heads for kernel requirements
+            query_heads = 1 << (self.num_local_heads - 1).bit_length()
+            pad_len = query_heads - self.num_local_heads
+            if pad_len > 0:
+                ql_nope_pad = ql_nope.new_empty((ql_nope.shape[0], pad_len, ql_nope.shape[-1]))
+                ql_nope = torch.cat([ql_nope, ql_nope_pad], dim=1)
+                q_pe_pad = q_pe.new_empty((q_pe.shape[0], pad_len, q_pe.shape[-1]))
+                q_pe = torch.cat([q_pe, q_pe_pad], dim=1)
+
+            # Sliding window size
+            if self.sliding_window is not None:
+                window_size = self.sliding_window - 1
+            else:
+                window_size = NPUMLAImpl.MAX_WINDOW_SIZE
+
+            # Use latent KV cache directly with block_table
+            kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
+            output = torch.ops.custom.npu_fused_infer_attention_sink(
+                query=ql_nope[:actual_seq_qlen[-1]],
+                key=kv_cache[0],
+                value=kv_cache[0],
+                query_rope=q_pe[:actual_seq_qlen[-1]],
+                key_rope=kv_cache[1],
+                num_query_heads=query_heads,
+                num_key_value_heads=1,
+                input_layout="TND",
+                softmax_scale=self.scaling,
+                block_table=attn_metadata.block_table,
+                block_size=128,
+                actual_seq_qlen=actual_seq_qlen,
+                actual_seq_kvlen=attn_metadata.seq_lens,
+                atten_mask=NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,
+                sparse_mode=4,
+                sink_number=self.param_sink_number,
+                pre_tokens=window_size,
+                next_tokens=0,
+            )[0].transpose(0, 1).contiguous()  # TND -> NTD
+
+            # Project through W_UV (absorbed approach)
+            output = output[:self.num_local_heads]  # Remove padding
+            attn_output_for_sink = output.view(self.num_local_heads, actual_seq_qlen[-1], self.kv_lora_rank)
+            attn_output_for_sink = torch_npu.npu_transpose_batchmatmul(attn_output_for_sink, self.attn.impl.W_UV, perm_y=(1, 0, 2))
+            attn_output_for_sink = attn_output_for_sink.reshape(actual_seq_qlen[-1], 1, -1).view(-1, self.num_local_heads * self.v_head_dim)
+
+            if self.o_conv is not None:
+                attn_output_for_sink = self.o_conv(attn_output_for_sink, only_prefill=only_prefill) + attn_output_for_sink
+            return self.o_proj.forward(attn_output_for_sink)[0]
+
+        # Non-sink prefill: original approach
         with torch.npu.stream(sub_stream):
             prefill_kv_a = kv_a[:actual_seq_qlen[-1]]
             prefill_k_pe = k_pe[:actual_seq_qlen[-1]]
-            # When sink tokens are used, we need to insert cached sink tokens at the beginning of each sequence
-            if self.param_sink_number > 0:
-                prefill_k_pe = prefill_k_pe.squeeze(2).squeeze(1)
-                prefill_k_pe = self._insert_tensor_by_start_loc(
-                    prefill_k_pe,
-                    self.attn.sink_k_pe,
-                    attn_metadata.query_start_loc,
-                )
-                prefill_kv_a = prefill_kv_a.squeeze(2).squeeze(1)
-                prefill_kv_a = self._insert_tensor_by_start_loc(
-                    prefill_kv_a,
-                    self.attn.sink_compressed_kv,
-                    attn_metadata.query_start_loc,
-                )
+            prefill_k_pe = prefill_k_pe.squeeze(2).squeeze(1)
+            prefill_kv_a = prefill_kv_a.squeeze(2).squeeze(1)
             kv = self.kv_b_proj.forward(prefill_kv_a)[0]
 
         cur_stream.wait_stream(sub_stream)
@@ -589,55 +633,25 @@ class NPUDeepseekMLAAttention(PanguSinkAttentionBase, torch.nn.Module):
         k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
         prefill_k_rope = prefill_k_pe.view(-1, 1, self.qk_rope_head_dim).repeat(1, self.num_local_heads, 1)
 
-        if self.param_sink_number > 0:
-            # When sink tokens are used, the actual sequence lengths for key and value are different.
-            num_prefills = len(actual_seq_qlen)
-            sink_len_offset = [self.param_sink_number * (i + 1) for i in range(num_prefills)]
-            kv_cumlens = [x + y for x, y in zip(actual_seq_qlen, sink_len_offset)]
-        else:
-            kv_cumlens = actual_seq_qlen
+        # Non-sink: KV length equals query length
+        kv_cumlens = actual_seq_qlen
 
-        if self.param_sink_number > 0:
-            if self.sliding_window is not None:
-                window_size = self.sliding_window-1
-            else:
-                window_size = NPUMLAImpl.MAX_WINDOW_SIZE
-            output = torch.ops.custom.npu_fused_infer_attention_sink(
-                q_nope[:actual_seq_qlen[-1]].contiguous(),
-                k_nope.contiguous(),
-                v.contiguous(),
-                query_rope=q_pe[:actual_seq_qlen[-1]],
-                key_rope=prefill_k_rope,
-                num_query_heads=self.num_local_heads,
-                num_key_value_heads=self.num_local_heads,
-                input_layout="TND",
-                sparse_mode=4,
-                atten_mask=NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,
-                actual_seq_qlen=actual_seq_qlen,
-                actual_seq_kvlen=kv_cumlens,
-                softmax_scale=self.scaling,
-                sink_number=self.param_sink_number,
-                pre_tokens=window_size,
-                next_tokens=0,
-            )[0]
-            attn_output[:actual_seq_qlen[-1]] = output
-        else:
-            attn_output[:actual_seq_qlen[-1]] = torch.ops.npu.npu_fused_infer_attention_score(
-                q_nope[:actual_seq_qlen[-1]],
-                k_nope,
-                v,
-                query_rope=q_pe[:actual_seq_qlen[-1]],
-                key_rope=prefill_k_rope,
-                num_heads=self.num_local_heads,
-                num_key_value_heads=self.num_local_heads,
-                input_layout="TND",
-                atten_mask=attn_mask,
-                sparse_mode=sparse_mode,
-                actual_seq_lengths=actual_seq_qlen,
-                actual_seq_lengths_kv=kv_cumlens,
-                scale=self.scaling,
-                next_tokens=0
-            )[0]
+        attn_output[:actual_seq_qlen[-1]] = torch.ops.npu.npu_fused_infer_attention_score(
+            q_nope[:actual_seq_qlen[-1]],
+            k_nope,
+            v,
+            query_rope=q_pe[:actual_seq_qlen[-1]],
+            key_rope=prefill_k_rope,
+            num_heads=self.num_local_heads,
+            num_key_value_heads=self.num_local_heads,
+            input_layout="TND",
+            atten_mask=attn_mask,
+            sparse_mode=sparse_mode,
+            actual_seq_lengths=actual_seq_qlen,
+            actual_seq_lengths_kv=kv_cumlens,
+            scale=self.scaling,
+            next_tokens=0
+        )[0]
 
         attn_output = attn_output.view(-1, self.num_local_heads * self.v_head_dim)
         if self.o_conv is not None:

@@ -65,7 +65,8 @@ def _make_prefill_meta(bs: int, *, max_query_len=2):
         query_cumlens=torch.arange(1, bs + 1, dtype=torch.int32),
         max_query_len=max_query_len,
         query_start_loc=[0] + torch.arange(1, bs + 1, dtype=torch.int32).tolist(),
-        slot_mapping=torch.arange(bs, dtype=torch.int64)
+        slot_mapping=torch.arange(bs, dtype=torch.int64),
+        block_table=torch.zeros((bs, 4), dtype=torch.int32),
     )
 
 
@@ -276,9 +277,22 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
             kv_a = torch.zeros((bs, 1, 1, m.kv_lora_rank), dtype=torch.float32)
             return None, None, k_pe, kv_a
 
-        def _fake_fused_attention(*args, **kwargs):
-            q_arg = args[0]
+        def _fake_tbm(x, w, perm_y=None):
+            return torch.zeros((x.shape[0], x.shape[1], w.shape[2]), dtype=torch.float32)
+
+        def _fake_fused_attention_score(*args, **kwargs):
+            q_arg = args[0] if len(args) > 0 else kwargs["query"]
             return torch.zeros((q_arg.shape[0], q_arg.shape[1], m.v_head_dim), dtype=torch.float32), None
+
+        def _fake_fused_attention_sink(*args, **kwargs):
+            q_arg = kwargs["query"] if "query" in kwargs else args[0]
+            query_heads = kwargs.get("num_query_heads", q_arg.shape[1])
+            qlens = kwargs.get("actual_seq_qlen", None)
+            if qlens is None:
+                q_tokens = q_arg.shape[0]
+            else:
+                q_tokens = int(qlens[-1])
+            return torch.zeros((q_tokens, query_heads, m.kv_lora_rank), dtype=torch.float32), None
 
         with patch.object(npu_mla_mod, "get_forward_context", return_value=fc), patch.object(
             npu_mla_mod, "named_stream", return_value=fake_stream
@@ -296,9 +310,11 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
         ), patch.object(
             npu_mla_mod.torch_npu, "npu_rotary_mul", side_effect=lambda x, c, s: x, create=True
         ), patch.object(
-            npu_mla_mod.torch.ops.npu, "npu_fused_infer_attention_score", side_effect=_fake_fused_attention, create=True
+            npu_mla_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=_fake_tbm, create=True
         ), patch.object(
-            npu_mla_mod.torch.ops.custom, "npu_fused_infer_attention_sink", side_effect=_fake_fused_attention, create=True
+            npu_mla_mod.torch.ops.npu, "npu_fused_infer_attention_score", side_effect=_fake_fused_attention_score, create=True
+        ), patch.object(
+            npu_mla_mod.torch.ops.custom, "npu_fused_infer_attention_sink", side_effect=_fake_fused_attention_sink, create=True
         ):
             torch_npu_ns.current_stream = lambda: fake_stream
             torch_npu_ns.stream = lambda _s: nullcontext()
@@ -375,9 +391,22 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
             kv_a = torch.zeros((bs, 1, 1, m.kv_lora_rank), dtype=torch.float32)
             return None, None, k_pe, kv_a
 
-        def _fake_fused_attention(*args, **kwargs):
-            q_arg = args[0]
+        def _fake_tbm(x, w, perm_y=None):
+            return torch.zeros((x.shape[0], x.shape[1], w.shape[2]), dtype=torch.float32)
+
+        def _fake_fused_attention_score(*args, **kwargs):
+            q_arg = args[0] if len(args) > 0 else kwargs["query"]
             return torch.zeros((q_arg.shape[0], q_arg.shape[1], m.v_head_dim), dtype=torch.float32), None
+
+        def _fake_fused_attention_sink(*args, **kwargs):
+            q_arg = kwargs["query"] if "query" in kwargs else args[0]
+            query_heads = kwargs.get("num_query_heads", q_arg.shape[1])
+            qlens = kwargs.get("actual_seq_qlen", None)
+            if qlens is None:
+                q_tokens = q_arg.shape[0]
+            else:
+                q_tokens = int(qlens[-1])
+            return torch.zeros((q_tokens, query_heads, m.kv_lora_rank), dtype=torch.float32), None
 
         with patch.object(npu_mla_mod, "get_forward_context", return_value=fc), patch.object(
             npu_mla_mod, "named_stream", return_value=fake_stream
@@ -395,15 +424,74 @@ class TestNPUMLAPrefillDecode(unittest.TestCase):
         ), patch.object(
             npu_mla_mod.torch_npu, "npu_rotary_mul", side_effect=lambda x, c, s: x, create=True
         ), patch.object(
-            npu_mla_mod.torch.ops.npu, "npu_fused_infer_attention_score", side_effect=_fake_fused_attention, create=True
+            npu_mla_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=_fake_tbm, create=True
         ), patch.object(
-            npu_mla_mod.torch.ops.custom, "npu_fused_infer_attention_sink", side_effect=_fake_fused_attention, create=True
+            npu_mla_mod.torch.ops.npu, "npu_fused_infer_attention_score", side_effect=_fake_fused_attention_score, create=True
+        ), patch.object(
+            npu_mla_mod.torch.ops.custom, "npu_fused_infer_attention_sink", side_effect=_fake_fused_attention_sink, create=True
         ):
             torch_npu_ns.current_stream = lambda: fake_stream
             torch_npu_ns.stream = lambda _s: nullcontext()
             out = npu_mla_mod.NPUDeepseekMLAAttention._forward_prefill(m, hs, cos, sin, attn_metadata=meta.prefill)
 
         self.assertEqual(tuple(out.shape), (bs, 16))
+
+    def test_forward_prefill_sink_path_pads_heads_and_runs_uv_epilog(self):
+        m = self._make_stub()
+        m.num_local_heads = 3  # force power-of-2 padding path (3 -> 4)
+        m.q_b_proj = _FakeLinear(m.num_local_heads * m.qk_head_dim)
+        m.kv_b_proj = _FakeLinear(m.num_local_heads * (m.qk_nope_head_dim + m.v_head_dim))
+        m.o_conv = MagicMock(side_effect=lambda x, **kwargs: x)
+        m.attn.impl.W_UK_T = torch.zeros((m.num_local_heads, m.qk_nope_head_dim, m.kv_lora_rank), dtype=torch.float32)
+        m.attn.impl.W_UV = torch.zeros((m.num_local_heads, m.kv_lora_rank, m.v_head_dim), dtype=torch.float32)
+
+        bs = 3
+        hs = torch.randn((bs, m.hidden_size), dtype=torch.float32)
+        cos = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
+        sin = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
+        prefill_meta = _make_prefill_meta(bs, max_query_len=2)
+        prefill_meta.seq_lens = [2 + m.param_sink_number, 3 + m.param_sink_number, 1 + m.param_sink_number]
+        prefill_meta.block_table = torch.zeros((bs, 4), dtype=torch.int32)
+        fc = SimpleNamespace(attn_metadata=SimpleNamespace(prefill=prefill_meta), virtual_engine=0, capturing=False)
+        fake_stream = _FakeStream()
+
+        def _fake_kv_rmsnorm_rope_cache(*args, **kwargs):
+            k_pe = torch.zeros((bs, 1, 1, m.qk_rope_head_dim), dtype=torch.float32)
+            kv_a = torch.zeros((bs, 1, 1, m.kv_lora_rank), dtype=torch.float32)
+            return None, None, k_pe, kv_a
+
+        def _fake_tbm(x, w, perm_y=None):
+            return torch.zeros((x.shape[0], x.shape[1], w.shape[2]), dtype=torch.float32)
+
+        sink_calls = {}
+
+        def _fake_fused_attention_sink(*args, **kwargs):
+            sink_calls["kwargs"] = kwargs
+            q = kwargs["query"]
+            q_tokens = int(kwargs["actual_seq_qlen"][-1])
+            return torch.zeros((q_tokens, kwargs["num_query_heads"], m.kv_lora_rank), dtype=torch.float32), None
+
+        with patch.object(npu_mla_mod, "get_forward_context", return_value=fc), patch.object(
+            npu_mla_mod, "named_stream", return_value=fake_stream
+        ), patch.object(
+            npu_mla_mod.torch, "npu", create=True
+        ) as torch_npu_ns, patch.object(
+            npu_mla_mod.torch_npu, "npu_kv_rmsnorm_rope_cache", side_effect=_fake_kv_rmsnorm_rope_cache, create=True
+        ), patch.object(
+            npu_mla_mod.torch_npu, "npu_rotary_mul", side_effect=lambda x, c, s: x, create=True
+        ), patch.object(
+            npu_mla_mod.torch_npu, "npu_transpose_batchmatmul", side_effect=_fake_tbm, create=True
+        ), patch.object(
+            npu_mla_mod.torch.ops.custom, "npu_fused_infer_attention_sink", side_effect=_fake_fused_attention_sink, create=True
+        ):
+            torch_npu_ns.current_stream = lambda: fake_stream
+            torch_npu_ns.stream = lambda _s: nullcontext()
+            out = npu_mla_mod.NPUDeepseekMLAAttention._forward_prefill(m, hs, cos, sin, attn_metadata=prefill_meta)
+
+        self.assertEqual(tuple(out.shape), (bs, 16))
+        self.assertEqual(sink_calls["kwargs"]["num_query_heads"], 4)
+        self.assertEqual(sink_calls["kwargs"]["actual_seq_kvlen"], prefill_meta.seq_lens)
+        self.assertTrue(m.o_conv.called)
 
     def test_forward_decode_runs_decode_attention_path(self):
         m = self._make_stub()
