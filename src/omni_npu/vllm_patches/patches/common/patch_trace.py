@@ -2,7 +2,6 @@
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 # export OMNI_NPU_VLLM_PATCHES="ProfilerDynamicPatch,RequestStatusPatch,OpenAIServingChatTokenLoggerPatch"
-# export OMNI_NPU_VLLM_PATCHES_ALL=1
 
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 import time
@@ -10,6 +9,7 @@ from typing import Optional, List, Tuple
 import os
 import logging
 import importlib
+import inspect
 from pathlib import Path
 import yaml
 
@@ -124,9 +124,19 @@ class ProfilerDynamicPatch(VLLMPatch):
                         try:
                             target_class = getattr(original_module, class_name)
                             try:
-                                original_function = getattr(target_class, function_name)
-                                wrapped_function = wrapper_method(original_function, base_params)
-                                setattr(target_class, function_name, wrapped_function)
+                                original_attr = inspect.getattr_static(target_class, function_name)
+                                if isinstance(original_attr, staticmethod):
+                                    original_function = original_attr.__func__
+                                    wrapped_function = wrapper_method(original_function, base_params)
+                                    setattr(target_class, function_name, staticmethod(wrapped_function))
+                                elif isinstance(original_attr, classmethod):
+                                    original_function = original_attr.__func__
+                                    wrapped_function = wrapper_method(original_function, base_params)
+                                    setattr(target_class, function_name, classmethod(wrapped_function))
+                                else:
+                                    original_function = getattr(target_class, function_name)
+                                    wrapped_function = wrapper_method(original_function, base_params)
+                                    setattr(target_class, function_name, wrapped_function)
                                 logger.info(f"<<<<{module_name}.{class_name}.{function_name} is wrapped")
                             except AttributeError:
                                 logger.warning(
@@ -163,25 +173,23 @@ class ProfilerDynamicPatch(VLLMPatch):
 profiler_patch_instance = ProfilerDynamicPatch()
 
 
-_ORIGINAL_REQUEST_INIT = Request.__init__
 @register_patch("RequestStatusPatch", Request)
 class RequestStatusPatch(VLLMPatch):
     if not namelist_path:
         logger.info(f"<<< RequestStatusPatch: Trace disabled, PROFILING_NAMELIST environment variable is not set.")
         _attr_names_to_apply = []
     else:
-        _attr_names_to_apply = ['status', '__init__']
-
-    def __init__(self, *args, **kwargs):
-        self.waiting_pull_len = 0
-        self._status = None
-        _ORIGINAL_REQUEST_INIT(self, *args, **kwargs)
+        _attr_names_to_apply = ['status']
 
     def status(self):
         return self._status
 
     def status_set(self, value):
         from omni_trace.utils import safe_print, ip_str, trace_output_directory
+        if not hasattr(self, "waiting_pull_len"):
+            self.waiting_pull_len = 0
+        if not hasattr(self, "_status"):
+            self._status = None
         self._status = value
         self.waiting_pull_len += 1
         if value == RequestStatus.WAITING_FOR_REMOTE_KVS:
