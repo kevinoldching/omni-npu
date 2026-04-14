@@ -13,32 +13,24 @@ from vllm.multimodal.video import VIDEO_LOADER_REGISTRY, OpenCVVideoBackend
 
 def get_extracted_frame_indices(total_frames: int, original_fps: float, target_fps: float):
     """
-    模拟训练侧 extract_frames_fixed_fps_base 的抽帧结果，
-    返回“抽出来的图片序列”对应的原视频 frame index 列表。
+    align with train extract image frames from video 
     """
     if total_frames <= 0:
         return []
 
-    if target_fps <= 0:
-        raise ValueError(f"target_fps must be > 0, but got {target_fps}")
-
     frame_step = original_fps / target_fps
-
     frame_indices = []
     idx = 0
     count_float = 0.0
 
     for raw_frame_idx in range(total_frames):
         count = round(count_float)
-
         idx += 1
         if idx <= count:
             continue
         frame_indices.append(raw_frame_idx)
         count_float += frame_step
-
     return frame_indices
-
 
 class NPUOpenCVDynamicVideoBackend(OpenCVVideoBackend):
 
@@ -76,7 +68,7 @@ class NPUOpenCVDynamicVideoBackend(OpenCVVideoBackend):
                 target_fps=sample_fps,
             )
             extracted_total_frames = len(extracted_frame_indices)
-            # 和训练对齐 最右帧
+            # align with train
             total_duration = (extracted_total_frames - 1) / sample_fps
             # Num_frames is the maximum number of frames to sample. 
             # If fewer frames are sampled at this sample_fps, the update duration will be longer.
@@ -86,16 +78,14 @@ class NPUOpenCVDynamicVideoBackend(OpenCVVideoBackend):
                 # cannot be calculated for frame 0.
                 total_duration = min(total_duration, (num_frames - 1) / sample_fps) 
             sample_frame_timestamps = np.linspace(0, total_duration, num_frames, dtype=float)
-            # 先得到“抽帧后序列”的下标（对应训练 per_clip_frame_indices_list 的语义）
             sampled_seq_indices = [
                 min(extracted_total_frames - 1, round(t * sample_fps))
                 for t in sample_frame_timestamps
             ]
-            # 再映射回原视频 frame index，真正去读视频
+            # align with train:get the train offline extract frame index
             frames_indices = [extracted_frame_indices[idx] for idx in sampled_seq_indices]
         elif sample_fps == -1:
-            extracted_frame_indices = None
-            sampled_seq_indices = None
+            # train sample_fps > 0,so keep the old logic 
             sample_frame_timestamps = np.linspace(0, total_duration, num_frames, dtype=float)
             frames_indices = [
                 min(total_frames_num - 1, round(t * original_fps))
