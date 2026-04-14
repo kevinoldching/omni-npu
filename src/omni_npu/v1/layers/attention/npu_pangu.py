@@ -1115,8 +1115,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank) 
         attn_output = (
-            torch.matmul(attn_output, self.W_UV)
-                .transpose(1, 0)
+            torch_npu.npu_transpose_batchmatmul(attn_output, self.W_UV, perm_y=(1, 0, 2))
                 .reshape(-1, self.num_local_heads * self.v_head_dim)
         )
 
@@ -1658,11 +1657,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 value_sink=self.sink_k_nope,
             )[0]
 
-        attn_output = attn_output.transpose(0, 1)
-        attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank)
+        attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
         attn_output = (
-            torch.matmul(attn_output, self.W_UV)
-                .transpose(1, 0)
+            torch_npu.npu_transpose_batchmatmul(attn_output, self.W_UV, perm_x1=(1, 0, 2), perm_y=(1, 0, 2))
                 .reshape(-1, self.num_local_heads * self.v_head_dim)
         )
 
@@ -1702,11 +1699,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
         )
 
         if attn_metadata.decode is not None or self.is_dsa_layer:
-            q_nope = q_nope.transpose(0, 1) \
-                        .reshape(self.num_local_heads, -1, self.qk_nope_head_dim)
+            q_nope = q_nope.view(-1, self.num_local_heads, self.qk_nope_head_dim)
             q_nope = (
-                torch.matmul(q_nope, self.W_UK_T)
-                    .transpose(1, 0)
+                torch_npu.npu_transpose_batchmatmul(q_nope, self.W_UK_T, perm_x1=(1, 0, 2), perm_y=(1, 0, 2))
                     .reshape(-1, self.num_local_heads, self.kv_lora_rank)
             )
 
