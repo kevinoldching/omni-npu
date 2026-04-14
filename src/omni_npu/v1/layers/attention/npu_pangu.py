@@ -856,6 +856,22 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         return target_page_size
 
+    def process_weights_after_loading(self) -> None:
+        kv_b_proj_weight = self.kv_b_proj.weight.view(
+            self.num_local_heads,
+            self.qk_nope_head_dim + self.v_head_dim,
+            self.kv_lora_rank
+        )
+        self.W_UK, self.W_UV = kv_b_proj_weight.split(
+            [self.qk_nope_head_dim, self.v_head_dim], dim=1
+        )
+        self.W_UV = self.W_UV.transpose(1, 2).contiguous()
+        self.W_UK_T = self.W_UK.contiguous()
+
+        self.sink_k_nope = self.kv_a_layernorm(self.param_sink_compressed_kv).unsqueeze(1).contiguous()
+        self.sink_k_pe = self.param_sink_k_pe.unsqueeze(1).contiguous()
+        self.sink_kv = torch.cat([self.sink_k_nope, self.sink_k_pe], dim=-1)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1035,9 +1051,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
         attn_metadata: Optional[MLACommonMetadata] = None,
     ) -> torch.Tensor:
 
-        sink_k_nope = self.kv_a_layernorm(self.param_sink_compressed_kv).unsqueeze(1)
-        sink_k_pe = self.param_sink_k_pe.unsqueeze(1)
-
         query_cumlens = attn_metadata.decode.query_cumlens
         num_actual_tokens = query_cumlens[-1]
         kwargs = {
@@ -1054,9 +1067,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
             "next_tokens": 0,
             "block_table": attn_metadata.decode.block_table,
             "block_size": self.block_size,
-            "key_sink": sink_k_nope,
-            "value_sink": sink_k_nope,
-            "key_rope_sink": sink_k_pe,
+            "key_sink": self.sink_k_nope,
+            "value_sink": self.sink_k_nope,
+            "key_rope_sink": self.sink_k_pe,
         }
 
         num_tokens = q_nope.size(0)
@@ -1102,7 +1115,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank) 
         attn_output = (
-            torch.matmul(attn_output, self.attn.impl.W_UV)
+            torch.matmul(attn_output, self.W_UV)
                 .transpose(1, 0)
                 .reshape(-1, self.num_local_heads * self.v_head_dim)
         )
@@ -1576,10 +1589,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         q = torch.cat([q_nope, q_pe], dim=-1)
 
-        sink_k_nope = self.kv_a_layernorm(self.param_sink_compressed_kv).unsqueeze(1)
-        sink_k_pe = self.param_sink_k_pe.unsqueeze(1)
-        sink_kv = torch.cat([sink_k_nope, sink_k_pe], dim=-1)
-
         if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
             attn_output = torch_npu._npu_kv_quant_sparse_flash_attention_pioneer(
                 query=q,
@@ -1602,8 +1611,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 rope_head_dim=64,
                 key_dtype=torch_npu.hifloat8,
                 value_dtype=torch_npu.hifloat8,
-                key_sink=sink_kv,
-                value_sink=sink_k_nope
+                key_sink=self.sink_kv,
+                value_sink=self.sink_k_nope
             )
         elif self.cache_config.cache_dtype in ["int8_ds_mla"]:
             attn_output = torch.ops.custom.npu_ai_infra_kv_quant_sparse_flash_attention(
@@ -1617,8 +1626,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 sparse_block_size=1,
                 actual_seq_lengths_query=metadata.query_cumlens,
                 actual_seq_lengths_kv=metadata.seq_lens,
-                key_sink=sink_kv,
-                value_sink=sink_k_nope,
+                key_sink=self.sink_kv,
+                value_sink=self.sink_k_nope,
                 layout_query="TND",
                 layout_kv="PA_BSND",
                 sparse_mode=3,
@@ -1645,14 +1654,14 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 layout_query="TND",
                 layout_kv="PA_BSND",
                 sparse_mode=3,
-                key_sink=sink_kv,
-                value_sink=sink_k_nope,
+                key_sink=self.sink_kv,
+                value_sink=self.sink_k_nope,
             )[0]
 
         attn_output = attn_output.transpose(0, 1)
         attn_output = attn_output.view(self.num_local_heads, -1, self.kv_lora_rank)
         attn_output = (
-            torch.matmul(attn_output, self.attn.impl.W_UV)
+            torch.matmul(attn_output, self.W_UV)
                 .transpose(1, 0)
                 .reshape(-1, self.num_local_heads * self.v_head_dim)
         )
@@ -1696,7 +1705,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             q_nope = q_nope.transpose(0, 1) \
                         .reshape(self.num_local_heads, -1, self.qk_nope_head_dim)
             q_nope = (
-                torch.matmul(q_nope, self.attn.impl.W_UK_T)
+                torch.matmul(q_nope, self.W_UK_T)
                     .transpose(1, 0)
                     .reshape(-1, self.num_local_heads, self.kv_lora_rank)
             )
