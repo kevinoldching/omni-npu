@@ -474,8 +474,10 @@ class NPUModelRunner(GPUModelRunner):
         if self.vllm_config.npu_compilation_config.use_gegraph:
             from vllm.model_executor.model_loader import get_model as original_get_model
             self.model = original_get_model(vllm_config=self.vllm_config)
+            self._ensure_mla_weights_contiguous()
             return
         super().load_model(eep_scale_up)
+        self._ensure_mla_weights_contiguous()
 
         if hasattr(self.model, "model"):
             prefetch_post_load_hook = getattr(self.model.model, "prefetch_post_load", None)
@@ -951,3 +953,13 @@ class NPUModelRunner(GPUModelRunner):
             if has_kv_transfer_group():
                 logger.info(f"reregister_kv_caches")
                 get_kv_transfer_group().register_kv_caches(self.kv_caches_dict)
+
+    def _ensure_mla_weights_contiguous(self):
+        for module in self.model.modules():
+            impl = getattr(getattr(module, 'attn', None), 'impl', None)
+            if impl is None:
+                continue
+            for attr in ('W_UV', 'W_UV_T'):
+                w = getattr(impl, attr, None)
+                if w is not None and not w.is_contiguous():
+                    setattr(impl, attr, w.contiguous())             
