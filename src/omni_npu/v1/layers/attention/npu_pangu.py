@@ -596,6 +596,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
         self._init_attention_layers()
         self._init_mome_layer()
 
+        # Side stream for future MLA prolog Q/KV overlap (set externally)
+        self.side_stream = None
+
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
