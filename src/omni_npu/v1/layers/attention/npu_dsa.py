@@ -439,9 +439,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         self.actual_seq_lengths = {}
 
         gear_list = [1]
-        if vllm_config.npu_compilation_config.decode_gear_list is not None:
-            gear_list = vllm_config.npu_compilation_config.decode_gear_list
-        elif vllm_config.compilation_config.cudagraph_capture_sizes is not None:
+        if vllm_config.compilation_config.cudagraph_capture_sizes is not None:
             gear_list = vllm_config.compilation_config.cudagraph_capture_sizes
 
         logger.warning(f"<<< {gear_list=}")

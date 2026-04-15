@@ -428,7 +428,6 @@ def _make_vllm_config(
 ):
     return SimpleNamespace(
         speculative_config=speculative_config,
-        npu_compilation_config=SimpleNamespace(decode_gear_list=decode_gear_list or [1]),
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=cudagraph_capture_sizes),
         cache_config=SimpleNamespace(block_size=128),
     )

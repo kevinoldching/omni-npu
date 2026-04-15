@@ -446,7 +446,6 @@ class TestConfigLoaderUnit(unittest.TestCase):
         
         mock_vllm_config = MagicMock()
         mock_vllm_config.additional_config = None
-        mock_vllm_config.npu_compilation_config.use_gegraph = False
         mock_vllm_config.parallel_config.enable_eplb = False
         
         mock_scheduler_config = MagicMock()

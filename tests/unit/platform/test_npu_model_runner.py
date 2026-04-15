@@ -492,26 +492,6 @@ class TestNPUModelRunner:
         assert backend.reshape_kv_cache_called
         assert backend.head_size_v == 8
 
-    # @pytest.mark.skip(reason="Skipping test_load_model_with_gegraph due to mock conflicts")
-    def test_load_model_with_gegraph(self, monkeypatch):
-        """Test load_model with gegraph."""
-        # Create runner
-        runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
-
-        # Enable use_gegraph
-        runner.vllm_config.npu_compilation_config.use_gegraph = True
-
-        # Mock original_get_model
-        mock_model = MagicMock()
-        monkeypatch.setattr("vllm.model_executor.model_loader.get_model",
-                            lambda **kwargs: mock_model)
-
-        # Call load_model
-        runner.load_model(eep_scale_up=False)
-
-        # Verify model was set from original_get_model
-        assert runner.model == mock_model
-
     def test_load_model_with_aclgraph_wrapper_for_drafter(self, monkeypatch):
         """Test load_model with ACLGraphWrapper for drafter."""
         # _graph_params had been set in other case, reset it here.
@@ -519,9 +499,6 @@ class TestNPUModelRunner:
 
         # Create runner
         runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
-
-        # Disable use_gegraph
-        runner.vllm_config.npu_compilation_config.use_gegraph = False
 
         # Mock super().load_model
         def mock_load_model(self, eep_scale_up):
@@ -548,31 +525,6 @@ class TestNPUModelRunner:
 
         # Verify drafter.model was wrapped with ACLGraphWrapper
         assert runner.drafter.model == mock_acl_graph_wrapper
-
-    def test_capture_model_with_gegraph(self, monkeypatch):
-        """Test capture_model with gegraph."""
-        # Create runner
-        runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
-
-        # Enable use_gegraph
-        runner.vllm_config.npu_compilation_config.use_gegraph = True
-        runner.max_num_reqs = 8
-
-        # Mock _dummy_run and logger
-        mock_dummy_run = MagicMock()
-        monkeypatch.setattr(runner, "_dummy_run", mock_dummy_run)
-        monkeypatch.setattr("omni_npu.worker.npu_model_runner.logger.info",
-                            lambda *args, **kwargs: None)
-        monkeypatch.setattr("omni_npu.worker.npu_model_runner.logger.debug",
-                            lambda *args, **kwargs: None)
-
-        # Call capture_model
-        runner.capture_model()
-
-        # Verify _dummy_run was called with correct parameters
-        mock_dummy_run.assert_called_once_with(8,
-                                               force_attention=True,
-                                               uniform_decode=True)
 
     def test_model_forward_with_dummy_conv_context(self, monkeypatch):
         """Test model forward with dummy conv context."""
