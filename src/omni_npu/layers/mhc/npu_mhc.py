@@ -11,6 +11,7 @@ from vllm.logger import init_logger
 from omni_npu.v1.utils import on_ascend950
 
 from npu_ai_infra_mhc_sandwich_norm_post_preonly import npu_ai_infra_mhc_sandwich_norm_post_preonly
+import omni_custom_ops
 
 logger = init_logger(__name__)
 try:
@@ -266,14 +267,14 @@ class MHCFusedBridge:
         h_res:      torch.Tensor,
     ) -> tuple:
         
-        hidden_states, residual = npu_ai_infra_mhc_sandwich_norm_post_preonly(
+        hidden_states, residual = torch.ops.custom.npu_ai_infra_mhc_sandwich_norm_post_preonly(
             hidden_states,
             residual,
             h_post,
             h_res,
             self.pre_mhc.phi.weight[:self.mhc_num_stream] * self.pre_mhc.norm_gamma,
-            self.pre_mhc.branch_alpha_pre,
-            self.pre_mhc.branch_beta_pre,
+            self.pre_mhc.branch_alpha[0],
+            self.pre_mhc.branch_beta[:self.mhc_num_stream],
             self.post_norm.weight.float(),
             self.pre_norm.weight.float(),
             self.block_post_norm.weight.float() if self.block_post_norm is not None else None,
@@ -284,7 +285,11 @@ class MHCFusedBridge:
         if self.hidden_only:
             return hidden_states, None, None, None
         else:
-            _, h_post, h_res = self.pre_mhc.mhc_pre(
-                residual,
+            h_post, h_res = torch.ops.custom.npu_ai_infra_mhc_pre_split_post_res(
+                hidden_states,
+                self.pre_mhc.phi.weight[self.mhc_num_stream:] * self.pre_mhc.norm_gamma,
+                self.pre_mhc.branch_alpha[1:],
+                self.pre_mhc.branch_beta[self.mhc_num_stream:],
+                norm_eps=self.pre_mhc.norm_eps,
             )
             return hidden_states, residual, h_post, h_res
