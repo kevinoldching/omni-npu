@@ -22,12 +22,6 @@ from vllm.model_executor.layers.mla import (
 
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 
-try:
-    from vllm.model_executor.layers.rotary_embedding import MRotaryEmbeddingInterleaved
-except ImportError:
-    MRotaryEmbeddingInterleaved = None
-
-
 @register_patch("mlaPatch", mla)
 class mlaPatch(VLLMPatch):
     _attr_names_to_apply = ['StaticSinkMultiHeadLatentAttentionWrapper']
@@ -84,10 +78,8 @@ class mlaPatch(VLLMPatch):
                 assert hasattr(self.indexer, "topk_tokens")
                 self.topk_tokens = self.indexer.topk_tokens
                 self.topk_indices_buffer = mla_modules.topk_indices_buffer
-
-            # Unified import for vLLM versions >= 0.14.0
+                
             from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkMLAAttention
-
             self.mla_attn = StaticSinkMLAAttention(
                 num_heads=self.num_heads,
                 scale=scale,
@@ -161,8 +153,7 @@ class mlaPatch(VLLMPatch):
                 # Detect if using MRotaryEmbeddingInterleaved (openpangu_ultra_omni)
                 # Only apply special reshape for MRotaryEmbeddingInterleaved models
                 if (
-                    MRotaryEmbeddingInterleaved is not None
-                    and isinstance(self.rotary_emb, MRotaryEmbeddingInterleaved)
+                    "NPUMRotaryEmbeddingInterleaved" in str(type(self.rotary_emb)) 
                 ):
                     q_pe = q_pe.view(-1, self.num_heads, self.qk_rope_head_dim)
                     k_pe = k_pe.unsqueeze(1)
