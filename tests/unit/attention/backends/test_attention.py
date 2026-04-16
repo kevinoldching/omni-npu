@@ -716,7 +716,7 @@ class TestNPUAttentionBackendDefaultImpl(unittest.TestCase):
         original_ctx.capturing = True
 
         with patch('torch_npu.npu_scatter_nd_update_', side_effect=fake_scatter_nd_update_), \
-             patch('omni_npu.attention.backends.attention.capture_multi_fia_graph_size') as mock_capture:
+             patch('omni_npu.attention.backends.attention.capture_graph_task') as mock_capture:
             impl.forward(layer=layer, query=query, key=key, value=value, kv_cache=kv_cache, attn_metadata=metadata_decode, output=output)
             mock_capture.assert_called_once()
         

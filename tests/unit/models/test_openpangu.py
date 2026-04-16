@@ -373,6 +373,7 @@ class TestOpenPanguEmbeddedAttention(unittest.TestCase):
         cfg = SimpleNamespace(
             head_dim=8,
             rope_theta=10000.0,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
             rms_norm_eps=1e-5,
             num_hidden_layers=2,
             num_attention_heads=4,
@@ -394,13 +395,15 @@ class TestOpenPanguEmbeddedAttention(unittest.TestCase):
     def test_init_rotary_mrope(self):
         # Mock get_rope_wrapper inside the module that imports it
         mock_rope_wrapper = MagicMock(return_value=MagicMock())
+        mock_get_rope = MagicMock(return_value=MagicMock())
         with patch.dict(
             'sys.modules',
             {'vllm.model_executor.layers.rotary_embedding':
              MagicMock(get_rope=MagicMock(), get_rope_wrapper=mock_rope_wrapper)}
-        ):
+        ), patch.object(openpangu_mod, "get_rope", mock_get_rope):
             cfg = SimpleNamespace(
                 rope_theta=10000.0,
+                rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
                 num_hidden_layers=4,
                 num_nextn_predict_layers=0,
                 model_type="PanguEmbedded",

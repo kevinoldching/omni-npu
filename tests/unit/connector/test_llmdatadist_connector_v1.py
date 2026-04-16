@@ -712,7 +712,7 @@ class TestDecodeConnectorScheduler:
     @pytest.mark.parametrize("prompt_len,computed_tokens,expected_count,expected_bool", [
         (16, 0, 16, True),   # Prompt needs full first block
         (16, 16, 0, False),  # Prompt block already computed
-        (30, 16, 16, True),  # Prompt needs next block
+        (30, 16, 14, True),  # New behavior: count is prompt_len - computed_tokens
         (32, 16, 16, True),  # Prompt needs next block, aligned
         (32, 32, 0, False),  # Prompt fully computed
     ])

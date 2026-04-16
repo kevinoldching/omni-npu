@@ -1,0 +1,11 @@
+{
+    "model_parallel_config": {
+        "ena_context_parallel": false,
+        "enable_flashcomm2": false,
+        "layer_parallel_config": {
+        }
+    },
+    "operator_optimization_config": {
+        "use_noncontiguous_kv": true
+    }
+}

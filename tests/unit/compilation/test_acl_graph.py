@@ -5,17 +5,35 @@ import torch
 from vllm.compilation.cuda_graph import CUDAGraphOptions
 from vllm.config import CUDAGraphMode, VllmConfig
 
-from omni_npu.compilation.acl_graph import(
-    weak_ref_tensor,
-    weak_ref_tensors,
-    GraphParams,
-    set_graph_params,
-    update_graph_params_workspaces,
-    get_graph_params,
-    ACLGraphWrapper,
-    ACLGraphEntry,
-    weak_ref_workspaces
-)
+import omni_npu.compilation.acl_graph as acl_graph_mod
+
+REQUIRED_SYMBOLS = [
+    "weak_ref_tensor",
+    "weak_ref_tensors",
+    "GraphParams",
+    "set_graph_params",
+    "update_graph_params_workspaces",
+    "get_graph_params",
+    "ACLGraphWrapper",
+    "ACLGraphEntry",
+    "weak_ref_workspaces",
+]
+missing_symbols = [name for name in REQUIRED_SYMBOLS if not hasattr(acl_graph_mod, name)]
+if missing_symbols:
+    pytest.skip(
+        f"acl_graph APIs changed, missing symbols: {missing_symbols}",
+        allow_module_level=True,
+    )
+
+weak_ref_tensor = acl_graph_mod.weak_ref_tensor
+weak_ref_tensors = acl_graph_mod.weak_ref_tensors
+GraphParams = acl_graph_mod.GraphParams
+set_graph_params = acl_graph_mod.set_graph_params
+update_graph_params_workspaces = acl_graph_mod.update_graph_params_workspaces
+get_graph_params = acl_graph_mod.get_graph_params
+ACLGraphWrapper = acl_graph_mod.ACLGraphWrapper
+ACLGraphEntry = acl_graph_mod.ACLGraphEntry
+weak_ref_workspaces = acl_graph_mod.weak_ref_workspaces
 
 
 def test_weak_ref_tensor():

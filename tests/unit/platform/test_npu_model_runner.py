@@ -79,8 +79,8 @@ class TestNPUModelRunner:
         assert self.runner.device == self.npu_device
 
         # NPU-specific buffer dtype and shape checks
-        assert self.runner.query_start_loc.cpu.dtype == torch.int64
-        assert self.runner.seq_lens.cpu.dtype == torch.int64
+        assert self.runner.query_start_loc.cpu.dtype == torch.int32
+        assert self.runner.seq_lens.cpu.dtype == torch.int32
         assert self.runner.query_start_loc.cpu.shape[
             0] == self.runner.max_num_reqs + 1
         assert self.runner.seq_lens.cpu.shape[0] == self.runner.max_num_reqs
@@ -208,19 +208,6 @@ class TestNPUModelRunner:
         assert runner.cache_slot_id.dtype == torch.long
         assert runner.cache_slot_id.shape[0] == runner.max_num_reqs
 
-        assert runner.cache_length == 9
-        assert runner.cache_capacity == 9
-
-        assert hasattr(runner, "target_indices")
-        assert isinstance(runner.target_indices, torch.Tensor)
-        assert runner.target_indices.device == self.npu_device
-        assert runner.target_indices.shape == (runner.max_num_reqs, runner.cache_capacity)
-
-        assert hasattr(runner, "cache_range")
-        assert isinstance(runner.cache_range, torch.Tensor)
-        assert runner.cache_range.device == self.npu_device
-        assert runner.cache_range.shape == (runner.cache_capacity,)
-
     @pytest.mark.parametrize("supports_mm_inputs", [False, True])
     def test_bookkeeping_sync_with_speculative_decoding(self, monkeypatch, supports_mm_inputs):
         """Test _bookkeeping_sync with speculative decoding metadata
@@ -313,8 +300,6 @@ class TestNPUModelRunner:
             mock_super_bookkeeping
         )
 
-        # Store initial cache_slot_id and target_indices
-        initial_target_indices = runner.target_indices.clone()
         runner.supports_mm_inputs = supports_mm_inputs
 
         # Call _bookkeeping_sync
@@ -326,17 +311,6 @@ class TestNPUModelRunner:
             num_scheduled_tokens=10,
             spec_decode_metadata=mock_spec_metadata
         )
-
-        # Verify layer_cache_lmove was called
-        if supports_mm_inputs:
-            mock_model.language_model.model.layer_cache_lmove.assert_called_once()
-            mock_model_mtp.model.layer_cache_lmove.assert_called_once()
-        else:
-            mock_model.model.layer_cache_lmove.assert_called_once()
-            mock_model_mtp.model.layer_cache_lmove.assert_called_once()
-
-        # Verify target indices was updated based on accepted tokens
-        assert not torch.equal(runner.target_indices[:3], initial_target_indices[:3])
 
     def test_build_conv_context(self, monkeypatch):
         """Test _build_conv_context method."""
@@ -537,6 +511,7 @@ class TestNPUModelRunner:
         from vllm.v1.spec_decode.eagle import EagleProposer
         mock_drafter = MagicMock(spec=EagleProposer)
         mock_drafter.model = MagicMock()
+        mock_drafter.attn_layer_names = []
         runner.drafter = mock_drafter
 
         # Mock logger.debug
@@ -911,8 +886,8 @@ class TestNPUModelRunner:
         self.runner.load_model(eep_scale_up=False)
         assert prepare_called["called"] is True
 
-    def test_load_model_calls_setup_prefetch_for_model(self, monkeypatch):
-        """load_model 在 super 返回后应对内层模块调用 setup_prefetch_for_model。"""
+    def test_load_model_calls_prefetch_post_load_hook(self, monkeypatch):
+        """load_model 在 super 返回后应调用内层模块 prefetch_post_load。"""
         monkeypatch.setattr(
             GPUModelRunner,
             "load_model",
@@ -924,24 +899,16 @@ class TestNPUModelRunner:
             cudagraph_capture_sizes=None,
         )
 
-        seen = []
+        called = {"cnt": 0}
 
-        def capture(inner_model):
-            seen.append(inner_model)
-
-        monkeypatch.setattr(
-            "omni_npu.layers.prefetch.setup_prefetch_for_model",
-            capture,
-        )
-
-        inner = SimpleNamespace()
+        inner = SimpleNamespace(prefetch_post_load=lambda: called.__setitem__("cnt", called["cnt"] + 1))
         self.runner.model = SimpleNamespace(model=inner)
 
         if hasattr(self.runner, "drafter"):
             delattr(self.runner, "drafter")
 
         self.runner.load_model(eep_scale_up=False)
-        assert seen == [inner]
+        assert called["cnt"] == 1
 
     def test_load_model_with_cudagraph(self, monkeypatch):
         """Test load_model creates ACLGraphWrapper when cudagraph is enabled.
@@ -1126,6 +1093,10 @@ class TestNPUModelRunner:
                                shapes=[(16, 16)],
                                dtypes=[torch.float16])
 
+        class DummyBackend:
+            def reshape_kv_cache(self, raw_tensor, num_blocks, kv_cache_spec, **kwargs):
+                return (torch.ones(2, 2, dtype=torch.float16), torch.ones(2, 2, dtype=torch.float16))
+
         class DummyGroup:
 
             def __init__(self, spec, backend, layer_names):
@@ -1140,7 +1111,7 @@ class TestNPUModelRunner:
         monkeypatch.setattr(
             self.runner,
             "_kv_cache_spec_attn_group_iterator",
-            lambda: [DummyGroup(mamba_spec, None, [layer_name])],
+            lambda: [DummyGroup(mamba_spec, DummyBackend(), [layer_name])],
         )
         self.runner.runner_only_attn_layers = set()
 
@@ -1150,6 +1121,7 @@ class TestNPUModelRunner:
             kernel_block_sizes=[mamba_spec.block_size],
         )
         assert layer_name in result
+        assert isinstance(result[layer_name], tuple)
 
     def test_reshape_kv_cache_tensors_unknown_spec(self, monkeypatch):
         """Test unknown spec type (covers line 107 else branch).
@@ -1181,13 +1153,22 @@ class TestNPUModelRunner:
         )
         self.runner.runner_only_attn_layers = set()
 
-        # Unknown spec should raise NotImplementedError
-        with pytest.raises(NotImplementedError):
-            self.runner._reshape_kv_cache_tensors(
-                kv_cache_config=MagicMock(),
-                kv_cache_raw_tensors=kv_cache_raw_tensors,
-                kernel_block_sizes=[2],
-            )
+        class DummyBackend:
+            def reshape_kv_cache(self, raw_tensor, num_blocks, kv_cache_spec, **kwargs):
+                return torch.ones(2, 2, dtype=torch.float16)
+
+        monkeypatch.setattr(
+            self.runner,
+            "_kv_cache_spec_attn_group_iterator",
+            lambda: [DummyGroup(unknown_spec, DummyBackend(), [layer_name])],
+        )
+
+        result = self.runner._reshape_kv_cache_tensors(
+            kv_cache_config=MagicMock(),
+            kv_cache_raw_tensors=kv_cache_raw_tensors,
+            kernel_block_sizes=[2],
+        )
+        assert layer_name in result
 
     def test_reshape_kv_cache_tensors_hybrid_attention_mamba(
             self, monkeypatch):

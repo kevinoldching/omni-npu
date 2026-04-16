@@ -141,6 +141,8 @@ class DummyVllmConfig:
         self.cache_config = CacheConfig(block_size=BLOCK_SIZE)
         self.model_config = DummyModelConfig()
         self.attention_config = DummyAttentionConfig()
+        self.kv_transfer_config = None
+        self.speculative_config = None
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:

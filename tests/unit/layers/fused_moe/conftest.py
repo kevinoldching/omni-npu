@@ -45,6 +45,7 @@ def _stub_fused_moe_deps(monkeypatch: pytest.MonkeyPatch) -> None:
         warning=lambda *args, **kwargs: None,
         error=lambda *args, **kwargs: None,
     )
+    logger_module.logger = logger_module.init_logger("vllm")
 
     distributed_module = _ensure_module(monkeypatch, "vllm.distributed")
     distributed_module.get_tp_group = lambda: SimpleNamespace(all_gather=lambda x, dim=0: x)
@@ -71,6 +72,7 @@ def _stub_fused_moe_deps(monkeypatch: pytest.MonkeyPatch) -> None:
 
     vllm_utils_module = _ensure_module(monkeypatch, "vllm.utils")
     vllm_utils_module.__path__ = []
+    vllm_utils_module.random_uuid = lambda: "stub-uuid"
     math_utils_module = _ensure_module(monkeypatch, "vllm.utils.math_utils")
     math_utils_module.cdiv = lambda a, b: (a + b - 1) // b
 
@@ -114,6 +116,21 @@ def _stub_fused_moe_deps(monkeypatch: pytest.MonkeyPatch) -> None:
 
     fused_moe_config_module.FusedMoEQuantConfig = FusedMoEQuantConfig
 
+    routed_experts_capturer_module = _ensure_module(
+        monkeypatch,
+        "vllm.model_executor.layers.fused_moe.routed_experts_capturer",
+    )
+
+    class RoutedExpertsCapturer:
+        @classmethod
+        def get_instance(cls):
+            return None
+
+        def capture(self, layer_id, topk_ids):
+            return None
+
+    routed_experts_capturer_module.RoutedExpertsCapturer = RoutedExpertsCapturer
+
     shared_fused_moe_module = _ensure_module(monkeypatch, "vllm.model_executor.layers.fused_moe.shared_fused_moe")
 
     class SharedFusedMoE(_Registerable):
@@ -135,6 +152,14 @@ def _stub_fused_moe_deps(monkeypatch: pytest.MonkeyPatch) -> None:
     layers_pkg.__path__ = [
         str(Path(__file__).resolve().parents[4] / "src" / "omni_npu" / "layers")
     ]
+    omni_npu_v1_pkg = _ensure_module(monkeypatch, "omni_npu.v1")
+    omni_npu_v1_pkg.__path__ = []
+    omni_npu_v1_utils_module = _ensure_module(monkeypatch, "omni_npu.v1.utils")
+    omni_npu_v1_utils_module.on_ascend950 = lambda: False
+    omni_npu_compilation_pkg = _ensure_module(monkeypatch, "omni_npu.compilation")
+    omni_npu_compilation_pkg.__path__ = []
+    acl_graph_module = _ensure_module(monkeypatch, "omni_npu.compilation.acl_graph")
+    acl_graph_module.set_aclgraph_recapture = lambda _flag: None
     
     vllm_module.logger = logger_module
     vllm_module.distributed = distributed_module

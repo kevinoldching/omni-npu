@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import pytest
 
 DSA_MODULE = "omni_npu.v1.layers.attention.npu_dsa"
 
@@ -30,7 +31,7 @@ def _mock_misc(yarn_get_mscale_ret: float = 1.0):
     with (
         patch("vllm.logger.init_logger", return_value=MagicMock()),
         patch(f"{DSA_MODULE}.current_platform", MagicMock(device_type="cpu")),
-        patch(f"{DSA_MODULE}.current_stream", MagicMock()),
+        patch(f"{DSA_MODULE}.current_stream", MagicMock(), create=True),
         patch(f"{DSA_MODULE}.extract_layer_index", return_value=0),
         patch(f"{DSA_MODULE}.get_rope", return_value=None),
         patch(f"{DSA_MODULE}.yarn_get_mscale", return_value=yarn_get_mscale_ret),
@@ -124,7 +125,7 @@ def _mock_torch_npu():
             k_nope = latent_kv.new_zeros(T, 1, 1, D - R)
         return rope_cache, nope_cache, k_pe, k_nope
 
-    with ( 
+    with (
         patch.multiple(
             "torch_npu",
             npu_lightning_indexer=MagicMock(side_effect=lightning_indexer),
@@ -135,7 +136,11 @@ def _mock_torch_npu():
             npu_transpose_batchmatmul=MagicMock(side_effect=transpose_batchmatmul),
             npu_kv_rmsnorm_rope_cache=MagicMock(side_effect=kv_rmsnorm_rope_cache),
         ),
-        patch("torch.ops.custom", npu_sparse_flash_attention_enhance=MagicMock(side_effect=sparse_flash_attention))
+        patch(
+            "torch.ops.custom",
+            npu_sparse_flash_attention_enhance=MagicMock(side_effect=sparse_flash_attention),
+            npu_lightning_indexer_enhance=MagicMock(side_effect=lightning_indexer),
+        ),
     ):
         yield
 
@@ -283,6 +288,7 @@ def _mock_flash_comm_linear(init_comm=None): # callback
             bias: bool = False,
             quant_config=None,
             prefix: str = "",
+            **kwargs,
         ):
             super().__init__()
             self.prefix = prefix
@@ -306,6 +312,7 @@ def _mock_flash_comm_linear(init_comm=None): # callback
             bias: bool = False,
             quant_config=None,
             prefix: str = "",
+            **kwargs,
         ):
             super().__init__()
             self.prefix = prefix
@@ -402,6 +409,7 @@ def _make_dsa_config(
     mscale_all_dim=False,
     apply_yarn_scaling=True,
     indexer_rope_interleave=False,
+    kv_lora_rank=512,
 ):
     return SimpleNamespace(
         index_topk=index_topk,
@@ -417,6 +425,7 @@ def _make_dsa_config(
         },
         rope_interleave=True,
         indexer_rope_interleave=indexer_rope_interleave,
+        kv_lora_rank=kv_lora_rank,
         use_mome=True,
     )
 
@@ -428,6 +437,7 @@ def _make_vllm_config(
 ):
     return SimpleNamespace(
         speculative_config=speculative_config,
+        kv_transfer_config=None,
         npu_compilation_config=SimpleNamespace(decode_gear_list=decode_gear_list or [1]),
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=cudagraph_capture_sizes),
         cache_config=SimpleNamespace(block_size=128),
@@ -455,6 +465,8 @@ def _mock_model_extra_config(
                 enable_mlaprolog=mlaprolog_op,
                 mtp_remove_redundant_kv=mtp_remove_redundant_kv,
                 enable_dsa=enable_dsa,
+                use_noncontiguous_kv=False,
+                merge_q_kv_conv=False,
             ),
         ),
     ):
@@ -501,6 +513,7 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True, pd_mixed: bool =
             metadata.sp_manager = SPManager.init_cp(
                 sp_group=get_tp_group(),
                 cumlens=metadata.query_cumlens,
+                block_table_ref=metadata.block_table,
                 table_size=metadata.block_table.size(1),
             )
             metadata.cache_fn = paged_cache(
@@ -579,6 +592,7 @@ def _patch_and_gen_configs(
         mscale_all_dim=mscale_all_dim,
         apply_yarn_scaling=apply_yarn_scaling,
         indexer_rope_interleave=indexer_rope_interleave,
+        kv_lora_rank=kv_lora_rank,
     )
     vllm_cfg = _make_vllm_config(
         speculative_config=None,
@@ -758,6 +772,8 @@ class TestNPUDeepseekSparseAttention:
                 cache_config=None,
                 quant_config=None,
             )
+            if not hasattr(m, "conv"):
+                m.conv = None
             m.param_sink_number = env.param_sink_number
             m.param_sink_with_value = True
             D, R = env.hidden_size, env.qk_rope_head_dim

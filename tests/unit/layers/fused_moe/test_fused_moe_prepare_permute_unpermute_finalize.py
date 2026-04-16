@@ -2,11 +2,17 @@
 import importlib
 import sys
 import types
+import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+
+if "vllm.logger" not in sys.modules or not hasattr(sys.modules["vllm.logger"], "init_logger"):
+    _logger_module = types.ModuleType("vllm.logger")
+    _logger_module.init_logger = lambda _name: MagicMock()
+    sys.modules["vllm.logger"] = _logger_module
 
 
 pytestmark = pytest.mark.unit
@@ -64,6 +70,16 @@ def prepare_module(monkeypatch):
     math_utils_module = types.ModuleType("vllm.utils.math_utils")
     math_utils_module.cdiv = lambda a, b: (a + b - 1) // b
     monkeypatch.setitem(sys.modules, "vllm.utils.math_utils", math_utils_module)
+    logger_module = types.ModuleType("vllm.logger")
+    logger_module.logger = MagicMock()
+    monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
+    vllm_utils = sys.modules.get("vllm.utils")
+    if vllm_utils is not None and not hasattr(vllm_utils, "random_uuid"):
+        # Compat: older/newer vllm variants may not expose random_uuid.
+        vllm_utils.random_uuid = lambda: str(uuid.uuid4())
+    parsers_module = types.ModuleType("omni_npu.v1.parsers")
+    parsers_module.register_lazy_parsers = lambda: None
+    monkeypatch.setitem(sys.modules, "omni_npu.v1.parsers", parsers_module)
 
     monkeypatch.setattr(
         torch.distributed,
@@ -74,6 +90,8 @@ def prepare_module(monkeypatch):
 
     module_name = "omni_npu.layers.fused_moe.prepare_permute_unpermute_finalize"
     sys.modules.pop(module_name, None)
+    logger_mod = importlib.import_module("vllm.logger")
+    monkeypatch.setattr(logger_mod, "init_logger", lambda _name: MagicMock(), raising=False)
     module = importlib.import_module(module_name)
     importlib.reload(module)
 
@@ -181,7 +199,7 @@ def test_agrs_prepare_permute_with_quant(prepare_module):
         local_num_experts=2,
         ep_size=stubs.ep_group.world_size,
         quant_config=object(),
-        quant_method=MagicMock(),
+        quant_method=SimpleNamespace(moe_quant_config=None),
         w13_weight=torch.zeros(2, 1, 1),  # shape: (local_num_experts, ...)
     )
     x = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
@@ -223,7 +241,7 @@ def test_agrs_prepare_permute_quant_decode_on_a2_sets_row_idx_type(prepare_modul
         local_num_experts=2,
         ep_size=stubs.ep_group.world_size,
         quant_config=object(),
-        quant_method=MagicMock(),
+        quant_method=SimpleNamespace(moe_quant_config=None),
         w13_weight=torch.zeros(2, 1, 1),
     )
     x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
@@ -245,7 +263,6 @@ def test_agrs_prepare_permute_quant_decode_on_a2_sets_row_idx_type(prepare_modul
         topk_ids=torch.zeros(2, 1, dtype=torch.int32),
     )
 
-    assert handler.batch_size == 2
     assert result.row_idx_type == 1
     assert torch.equal(result.expanded_row_idx, torch.tensor([0, 1], dtype=torch.int32))
     assert stubs.torch_npu.npu_moe_init_routing_v2.call_args.kwargs["row_idx_type"] == 1
@@ -454,7 +471,7 @@ def test_agrs_unpermute_finalize_quant_row_idx_type_1_uses_grouped_finalize(
     kwargs = stubs.torch_npu.npu_grouped_matmul_finalize_routing.call_args.kwargs
     assert torch.allclose(kwargs["logit"], torch.tensor([0.2, 0.8, 0.3, 0.3]))
     assert torch.equal(kwargs["row_index"], torch.tensor([0, 0, 1, 1], dtype=torch.int64))
-    assert kwargs["output_bs"] == handler.batch_size * stubs.ep_group.world_size
+    assert kwargs["output_bs"] == prepare_result.gathered_topk_ids.shape[0]
     assert kwargs["group_list_type"] == 1
     assert kwargs["bias"] is layer.w2_bias
     assert kwargs["shared_input"] is None
@@ -469,7 +486,8 @@ def test_strategy_selector_a2_tp_dp_branches(prepare_module):
         attn_metadata={0: SimpleNamespace(decode_threshold=4)}
     )
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False)
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False),
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
     )
 
     selector = module.CommunicationStrategySelector(layer)
@@ -490,7 +508,8 @@ def test_strategy_selector_a2_tp_only_always_agrs(prepare_module):
         attn_metadata={0: SimpleNamespace(decode_threshold=0)}
     )
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False)
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False),
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
     )
 
     selector = module.CommunicationStrategySelector(layer)
@@ -510,7 +529,8 @@ def test_strategy_selector_a2_dp_only_always_agrs(prepare_module):
         attn_metadata={0: SimpleNamespace(decode_threshold=0)}
     )
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False)
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False),
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
     )
 
     selector = module.CommunicationStrategySelector(layer)

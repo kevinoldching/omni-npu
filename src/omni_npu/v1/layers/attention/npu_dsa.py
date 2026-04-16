@@ -4,6 +4,7 @@
 from typing import Optional, Tuple
 
 import torch
+from torch import nn
 import torch_npu
 from transformers import DeepseekV2Config, DeepseekV3Config
 
@@ -11,6 +12,7 @@ from vllm.platforms import current_platform
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    split_tensor_along_last_dim,
 )
 from vllm.config import VllmConfig, CacheConfig
 from vllm.forward_context import get_forward_context
@@ -22,13 +24,21 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.attention.layer import MLAAttention
 from vllm.logger import init_logger
 logger = init_logger(__name__)
-try: # UT won't include pangu_sink_swa_mla patches
-    from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkMLAAttention, PanguSinkAttentionBase
+
+try:
+    from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkMLAAttention
+except ImportError:
+    logger.warning("StaticSinkMLAAttention has not being defined, skipping...")
+
+try:
     from vllm.model_executor.layers.mome import AggregateConv
 except ImportError:
-    logger.warning("PanguSinkAttentionBase has not being defined, skipping...")
-    class PanguSinkAttentionBase:
-        pass
+    logger.warning("AggregateConv has not being defined, skipping...")
+
+try: 
+    from vllm.model_executor.layers.npumome import MomeAttention
+except ImportError:
+    logger.warning("MomeAttention has not being defined, skipping...")
 
 from omni_npu.attention.backends.dsa import NPUDSAMetadata
 from omni_npu.layers.utils import named_stream
@@ -36,15 +46,14 @@ from omni_npu.attention.backends.utils import (
     SPManager,
     DummySPManager,
 )
-from omni_npu.v1.layers.utils import yarn_get_mscale
+from omni_npu.plugin_decorators import dsa_attn_decorator
+from omni_npu.model_config.config_loader.loader import model_extra_config
+from omni_npu.v1.layers.utils import yarn_get_mscale, calculate_page_size_padded
 from omni_npu.v1.layers.linear import (
     RowParallelFlashCommLinear,
     ColumnParallelFlashCommLinear,
     ReplicatedFlashCommLinear,
 )
-from omni_npu.model_config.config_loader.loader import model_extra_config
-from omni_npu.v1.utils import current_stream
-from omni_npu.plugin_decorators import dsa_attn_decorator
 
 
 class Indexer(torch.nn.Module):
@@ -149,10 +158,16 @@ class Indexer(torch.nn.Module):
         ki_cache: torch.Tensor, # [*, pg, 1, D]
     ):
         D = self.head_dim
+        block_size = ki_cache.shape[1]
+        slot_indices = torch.stack([
+            slots // block_size,
+            slots % block_size,
+            ], dim=1,
+        )
         torch_npu.npu_scatter_nd_update_(
-            ki_cache.view(-1, 1, D),
-            slots.view(-1, 1),
-            ki.view(-1, 1, D),
+            ki_cache,
+            slot_indices,
+            ki.view(-1, D),
         )
 
     def _apply_lightning_indexer(
@@ -166,9 +181,26 @@ class Indexer(torch.nn.Module):
     ) -> torch.Tensor: # int32 [T, 1, K]
         if any(it is None for it in [q_cumlens, kv_lens, block_table]):
             return None
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            return torch.ops.custom.npu_lightning_indexer_enhance(
+                query=qi,
+                key=ki_cache.unsqueeze(2),
+                weights=wi,
+                actual_seq_lengths_query=q_cumlens,
+                actual_seq_lengths_key=kv_lens,
+                block_table=block_table,
+                layout_key="PA_BSND",
+                layout_query="TND",
+                sparse_count=self.topk_tokens,
+                sparse_mode=3,
+                sparse_block_size=1,
+                sparse_block_mode=False,
+            )[0]
+
         if self.sink_len > 0:
             num_sink_blocks = self.sink_len // self.vllm_config.cache_config.block_size
             block_table = block_table[:, num_sink_blocks:]
+
         return torch_npu.npu_lightning_indexer(
             weights=wi,
             query=qi,
@@ -202,7 +234,7 @@ class Indexer(torch.nn.Module):
         return tok_idx, ki
 
 
-class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
+class NPUDeepseekSparseAttention(torch.nn.Module):
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -231,12 +263,14 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
 
         self.num_heads = num_heads
         tp_size = get_tensor_model_parallel_world_size()
-        self.num_local_heads = num_heads // tp_size
+        self.num_local_heads = num_heads if model_extra_config.parall_config.ena_context_parallel else num_heads // tp_size
 
         self.scaling = self.qk_head_dim**-0.5
         self.max_position_embeddings = max_position_embeddings
         self.prefix = prefix
         self.quant_symbol = quant_config is not None
+        self._init_wuk_t_uv = False
+        self.is_pd_disagg = vllm_config.kv_transfer_config is not None
 
         if self.q_lora_rank is not None:
             self.q_a_proj = ReplicatedFlashCommLinear(
@@ -270,6 +304,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_b_proj",
+                disable_tp=model_extra_config.parall_config.ena_context_parallel,
             )
         else:
             self.q_proj = ColumnParallelFlashCommLinear(
@@ -278,6 +313,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_proj",
+                disable_tp=model_extra_config.parall_config.ena_context_parallel,
             )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
         self.kv_b_proj = ColumnParallelFlashCommLinear(
@@ -286,13 +322,14 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.kv_b_proj",
+            disable_tp=model_extra_config.parall_config.ena_context_parallel,
         )
         self.o_proj = RowParallelFlashCommLinear(
             self.num_heads * self.v_head_dim,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
-            prefix=f"{prefix}.o_proj",
+            prefix=f"{prefix}.o_proj"
         )
 
         self.rope_interleaved = getattr(config,"rope_interleaved", True)
@@ -337,15 +374,60 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
             f"{prefix}.indexer",
         )
 
+        self.num_speculative_tokens = 0 if not vllm_config.speculative_config else vllm_config.speculative_config.num_speculative_tokens
+
         # MOME
         if getattr(config, "use_mome", False):
-            self.qa_conv = AggregateConv(self.q_lora_rank, config, vllm_config, output_parallel=False, attn_prefix=f"{prefix}.attn")
-            self.compresskv_conv = AggregateConv(self.kv_lora_rank, config, vllm_config, output_parallel=False, attn_prefix=f"{prefix}.attn")
-            self.o_conv = AggregateConv(self.num_local_heads * self.v_head_dim, config, vllm_config, output_parallel=True, attn_prefix=f"{prefix}.attn")
+            if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                num_extra_token = 1 if self.is_pd_disagg else 0
+                fake_num_spec_tokens = max(self.num_speculative_tokens, num_extra_token)
+                self.mome_state_shapes = (
+                    (self.q_lora_rank,),
+                    (self.kv_lora_rank,),
+                    (self.num_heads * self.v_head_dim,),
+                )
+                self.mome_state_dtypes = (
+                    torch.bfloat16,
+                    torch.bfloat16,
+                    torch.bfloat16,
+                )
+                self.kernel_size = getattr(config, 'router_sliding_window', 0)
+                self.cache_dtype_str = None
+
+                page_size_padded, block_size_padded = calculate_page_size_padded(
+                    cache_config=vllm_config.cache_config,
+                    cache_dtype_str=None,
+                    config=config,
+                    mome_state_shapes=self.mome_state_shapes,
+                    mome_state_dtypes=self.mome_state_dtypes,
+                    kernel_size=self.kernel_size,
+                    fake_spec_tokens=fake_num_spec_tokens,
+                )
+
+                mome_kwargs = {
+                    "kernel_size": self.kernel_size,
+                    "num_spec_tokens": fake_num_spec_tokens,
+                    "state_dtypes": self.mome_state_dtypes,
+                    "state_shapes": self.mome_state_shapes,
+                    "quant_config": None,
+                    "vllm_config": vllm_config,
+                    "prefix": f"{prefix}.conv",
+                    "page_size_padded": page_size_padded,
+                }
+                self.conv = MomeAttention(**mome_kwargs)
+            else:
+                self.qa_conv = AggregateConv(self.q_lora_rank, config, vllm_config, output_parallel=False, attn_prefix=f"{prefix}.attn")
+                self.compresskv_conv = AggregateConv(self.kv_lora_rank, config, vllm_config, output_parallel=False, attn_prefix=f"{prefix}.attn")
+                self.o_conv = AggregateConv(self.num_local_heads * self.v_head_dim, config, vllm_config, output_parallel=True, attn_prefix=f"{prefix}.attn")
+                page_size_padded = None
+                block_size_padded = vllm_config.cache_config.block_size
         else:
             self.qa_conv = None
             self.compresskv_conv = None
             self.o_conv = None
+            self.conv = None
+            page_size_padded = None
+            block_size_padded = vllm_config.cache_config.block_size
 
         if self.param_sink_number == 0:
             assert self.q_b_proj.tp_size == self.kv_b_proj.tp_size
@@ -380,6 +462,8 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 use_sparse=True,
                 indexer=self.indexer,
                 sink_len=self.param_sink_number,
+                page_size_padded=page_size_padded,
+                block_size_padded=block_size_padded,
             )
 
         if self.param_sink_number > 0:
@@ -397,7 +481,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 self.param_sink_k_pe,
                 {
                     "output_dim": 1,
-                    "weight_loader": self.weight_loader,
+                    "weight_loader": self.sink_kv_weight_loader,
                 },
             )
             if self.param_sink_with_value:
@@ -415,7 +499,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                     self.param_sink_compressed_kv,
                     {
                         "output_dim": 1,
-                        "weight_loader": self.weight_loader,
+                        "weight_loader": self.sink_kv_weight_loader,
                     },
                 )
             else:
@@ -429,27 +513,16 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 )
         # To enable dummy run with out weight
         self.post_weight_load()
+
+        self.dummy_value_cache = torch.zeros(
+            (1, block_size_padded, 1, self.kv_lora_rank),
+            device='npu',
+            dtype=torch.bfloat16,
+        )
         
         self.use_mlaprolog = model_extra_config.operator_opt_config.enable_mlaprolog
         self.use_omni_cache = model_extra_config.operator_opt_config.use_omni_cache
         self.layer_idx = extract_layer_index(self.prefix)
-
-        self.tp_size = get_tensor_model_parallel_world_size() if not model_extra_config.operator_opt_config.enable_dsa else 1
-        self.num_speculative_tokens = 0 if not vllm_config.speculative_config or not model_extra_config.operator_opt_config.mtp_remove_redundant_kv else vllm_config.speculative_config.num_speculative_tokens
-        self.actual_seq_lengths = {}
-
-        gear_list = [1]
-        if vllm_config.npu_compilation_config.decode_gear_list is not None:
-            gear_list = vllm_config.npu_compilation_config.decode_gear_list
-        elif vllm_config.compilation_config.cudagraph_capture_sizes is not None:
-            gear_list = vllm_config.compilation_config.cudagraph_capture_sizes
-
-        logger.warning(f"<<< {gear_list=}")
-        for batch_size in gear_list:
-            self.actual_seq_lengths[batch_size] = (1 + self.num_speculative_tokens) * \
-                                                  torch.arange(1, batch_size * self.tp_size // (
-                                                              1 + self.num_speculative_tokens) + 1, dtype=torch.int64,
-                                                               device=current_platform.device_type)
 
     def forward(
         self,
@@ -479,7 +552,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         if isinstance(attn_metadata, dict):
             attn_metadata = attn_metadata[f"{self.prefix}.attn"]
 
-        if self.param_sink_number > 0:
+        if self.param_sink_number > 0 and not model_extra_config.operator_opt_config.use_noncontiguous_kv:
             assert self.attn.sink_k_pe is not None and self.attn.sink_compressed_kv is not None, (
                 "sink_k_pe and sink_compressed_kv have not been prepared"
             )
@@ -510,9 +583,8 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
             decode_cos = cos[:num_decode_tokens]
             decode_sin = sin[:num_decode_tokens]
             attn_metadata.decode.slot_mapping = attn_metadata.slot_mapping[:num_decode_tokens]
-            force_decode = True if not num_decode_tokens > attn_metadata.num_decodes else False
-            short_prefill = True if num_decode_tokens > attn_metadata.num_decodes else False
-            decode_output = self._forward_decode(decode_hs, decode_cos, decode_sin, attn_metadata.decode, kv_cache, force_decode=force_decode, short_prefill=short_prefill)
+            pd_mixed_flag = 2 if num_decode_tokens > attn_metadata.num_decodes else 1 # short prefill in decode or pure decode
+            decode_output = self._forward_decode(decode_hs, decode_cos, decode_sin, attn_metadata.decode, kv_cache, pd_mixed_flag=pd_mixed_flag)
 
             mixed_output = torch.cat([decode_output, prefill_output], dim=0)
             return _pad_output_to_input_tokens(mixed_output)
@@ -597,17 +669,38 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
             cache_kv(k_pe, kv_cache[1])
             return kv_cache[0], kv_cache[1], k_nope, k_pe
         else:
-            rope_cache, nope_cache, k_pe, k_nope = torch_npu.npu_kv_rmsnorm_rope_cache(
-                latent_kv.view(-1, 1, 1, L + R), # BNSD
-                self.kv_a_layernorm.weight,
-                cos, sin, # BNSD
-                attn_metadata.slot_mapping,
-                kv_cache[1].view(-1, 128, 1, R),
-                kv_cache[0].view(-1, 128, 1, L),
-                epsilon=self.kv_a_layernorm.variance_epsilon,
-                cache_mode="PA",
-                is_output_kv=True,
-            ) # -> [*, pg, 1, L], [*, pg, 1, R], BNSD, BNSD
+            if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                rope_cache, nope_cache = torch.ops.custom.npu_ai_infra_kv_rmsnorm_rope_cache_v2(
+                    latent_kv.view(-1, 1, 1, L + R),
+                    self.kv_a_layernorm.weight,
+                    cos,
+                    sin,
+                    attn_metadata.slot_mapping,
+                    k_cache=None,
+                    ckv_cache=kv_cache[0].unsqueeze(2),
+                    k_rope_scale=None,
+                    k_rope_offset=None,
+                    epsilon=self.kv_a_layernorm.variance_epsilon,
+                    cache_mode="PA_NZ" if model_extra_config.operator_opt_config.kv_nz else "PA",
+                    rotary_mode="half" if not self.rope_interleaved else "interleave",
+                    quant_mode="none",
+                    is_output_kv=True
+                )
+                # nope_cache.unsqueeze_(2)
+                # rope_cache.unsqueeze_(2)
+                k_nope, k_pe = nope_cache, rope_cache
+            else:
+                rope_cache, nope_cache, k_pe, k_nope = torch_npu.npu_kv_rmsnorm_rope_cache(
+                    latent_kv.view(-1, 1, 1, L + R), # BNSD
+                    self.kv_a_layernorm.weight,
+                    cos, sin, # BNSD
+                    attn_metadata.slot_mapping,
+                    kv_cache[1].view(-1, 128, 1, R),
+                    kv_cache[0].view(-1, 128, 1, L),
+                    epsilon=self.kv_a_layernorm.variance_epsilon,
+                    cache_mode="PA",
+                    is_output_kv=True,
+                ) # -> [*, pg, 1, L], [*, pg, 1, R], BNSD, BNSD
             k_nope = k_nope.view(-1, 1, L)
             k_pe = k_pe.view(-1, 1, R)
             return nope_cache, rope_cache, k_nope, k_pe
@@ -617,23 +710,46 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         self,
         q_nope: torch.Tensor, # [T, N, D]
         q_pe: torch.Tensor,   # [T, N, R]
-        k_nope: torch.Tensor, # [*, pg, 1, L]
-        k_pe: torch.Tensor,   # [*, pg, 1, R]
         q_cumlens: torch.Tensor = None,   # int32 [B]
         kv_lens: torch.Tensor = None,     # int32 [B]
         topk_idx: torch.Tensor = None,    # int32 [T, 1, K]
         block_table: torch.Tensor = None, # int32 [T, *]
+        kv_cache: torch.Tensor = None,
         attn_metadata: NPUDSAMetadata = None,
     ) -> torch.Tensor: # [T, N, L]
         if None in [q_cumlens, kv_lens, block_table, topk_idx]:
             return torch.zeros_like(q_nope) # dummy
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            sink_k_pe = self.param_sink_k_pe.unsqueeze(1)
+            sink_k_nope = self.attn.sink_compressed_kv.unsqueeze(1)
+            sink_kv = torch.cat([sink_k_nope, sink_k_pe], dim=-1)
+            return torch.ops.custom.npu_ai_infra_sparse_flash_attention_pioneer(
+                query=torch.cat([q_nope, q_pe], dim=-1),
+                key=kv_cache[0].unsqueeze(2),
+                value=self.dummy_value_cache,
+                sparse_indices=topk_idx,
+                scale_value=self.scaling,
+                sparse_block_size=1,
+                block_table=block_table,
+                actual_seq_lengths_query=q_cumlens,
+                actual_seq_lengths_kv=kv_lens,
+                pre_tokens=(1<<63)-1,
+                next_tokens=(1<<63)-1,
+                attention_mode=2,
+                layout_query="TND",
+                layout_kv="PA_BSND",
+                sparse_mode=3,
+                key_sink=sink_kv.contiguous(),
+                value_sink=sink_k_nope.contiguous(),
+            )[0]
+
         return torch.ops.custom.npu_sparse_flash_attention_enhance(
-            query=q_nope,            # [T, N, L]
-            key=k_nope,              # [*, pg, 1, L]
-            value=k_nope,            # [*, pg, 1, L]
-            query_rope=q_pe,         # [T, N, R]
-            key_rope=k_pe,           # [*, pg, 1, R]
-            sparse_indices=topk_idx, # [T, 1, 2048]
+            query=q_nope,                  # [T, N, L]
+            key=kv_cache[0],               # [*, pg, 1, L]
+            value=kv_cache[0],             # [*, pg, 1, L]
+            query_rope=q_pe,               # [T, N, R]
+            key_rope=kv_cache[1],          # [*, pg, 1, R]
+            sparse_indices=topk_idx,       # [T, 1, 2048]
             sparse_block_size=1,
             layout_query="TND",
             layout_kv="PA_BSND",
@@ -657,7 +773,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         if reorg:
             tp_size = get_tp_group().world_size
             assert self.o_proj.tp_size == tp_size
-            D = self.num_local_heads * self.v_head_dim
+            D = (self.num_heads // tp_size) * self.v_head_dim
             sp_out = out.view(-1, tp_size, D)                 # [T, n, NV]
             sp_out = sp_out.transpose(0, 1).contiguous() # [n, T, NV]
             tp_out = torch.empty_like(sp_out)
@@ -704,14 +820,20 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
             cur_stream.wait_stream(com_stream)
 
         latent_kv = self.kv_a_proj_with_mqa(x)[0] # TD
-        if self.compresskv_conv is not None:
-            kv_c, k_pe = latent_kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-            kv_c = self.compresskv_conv(kv_c, only_prefill=only_prefill) + kv_c
-            if not self.rope_interleaved:
-                k_pe = k_pe.view(-1, 2, self.qk_rope_head_dim // 2) \
-                        .transpose(-1, -2) \
-                        .reshape(-1, self.qk_rope_head_dim)
-            latent_kv = torch.cat([kv_c, k_pe], dim=-1)
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            if self.conv is not None:
+                kv_c, k_pe = latent_kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+                kv_c = self.conv(kv_c, state_indice=1, is_prefill=True)
+                latent_kv = torch.cat([kv_c, k_pe], dim=-1)
+        else:
+            if self.compresskv_conv is not None:
+                kv_c, k_pe = latent_kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+                kv_c = self.compresskv_conv(kv_c, only_prefill=only_prefill) + kv_c
+                if not self.rope_interleaved:
+                    k_pe = k_pe.view(-1, 2, self.qk_rope_head_dim // 2) \
+                            .transpose(-1, -2) \
+                            .reshape(-1, self.qk_rope_head_dim)
+                latent_kv = torch.cat([kv_c, k_pe], dim=-1)
 
         if sp_manager:
             com_stream.wait_stream(cur_stream)
@@ -719,8 +841,12 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 latent_kv = sp_manager.ag_tokens(latent_kv)
 
         q_lora = self.q_a_proj(x)[0]        # TD
-        if self.qa_conv is not None:
-            q_lora = self.qa_conv(q_lora, only_prefill=only_prefill) + q_lora
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            if self.conv is not None:
+                q_lora = self.conv(q_lora, state_indice=0, is_prefill=True)
+        else:
+            if self.qa_conv is not None:
+                q_lora = self.qa_conv(q_lora, only_prefill=only_prefill) + q_lora
         q_lora = self.q_a_layernorm(q_lora) # TD
 
         if sp_manager:
@@ -741,7 +867,10 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 ki = sp_manager.ag_tokens(ki)
             cur_stream.wait_stream(com_stream)
         if attn_metadata:
-            self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
+            if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[1])
+            else:
+                self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
 
         if sp_manager:
             with torch.npu.stream(com_stream):
@@ -755,9 +884,13 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 qi = sp_manager.ag_tokens(qi)
             cur_stream.wait_stream(com_stream)
         if attn_metadata:
-            topk_idx = self.indexer._apply_lightning_indexer(
-                wi, qi, kv_cache[2], q_cumlens, kv_lens, block_table)
-            if self.param_sink_number:
+            if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                topk_idx = self.indexer._apply_lightning_indexer(
+                    wi, qi, kv_cache[1], q_cumlens, kv_lens, block_table)
+            else:
+                topk_idx = self.indexer._apply_lightning_indexer(
+                    wi, qi, kv_cache[2], q_cumlens, kv_lens, block_table)
+            if self.param_sink_number and (not model_extra_config.operator_opt_config.use_noncontiguous_kv):
                 sink_indices = torch.arange(self.param_sink_number, device=topk_idx.device,
                                             dtype=topk_idx.dtype).expand(topk_idx.shape[0], 1, self.param_sink_number)
                 mask = (topk_idx != -1).to(topk_idx.dtype)
@@ -768,10 +901,10 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
 
         attn_out = self._apply_attention(
             q_nope, q_pe, # [T, N, D]
-            k_nope, k_pe, # [*, pg, 1, D]
             q_cumlens, kv_lens,
             topk_idx,    # int32 [T, 1, K]
             block_table, # int32 [T, *]
+            kv_cache,
             attn_metadata=attn_metadata,
         ) # [T, N, L]
 
@@ -779,9 +912,54 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
             attn_out = sp_manager.align_tokens(attn_out)
         
         out = self._mla_epilog(attn_out)
-        if self.o_conv is not None:
-            out = self.o_conv(out, only_prefill=only_prefill) + out
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            if self.conv is not None:
+                out = get_tp_group().all_gather(out, dim=1)
+                out = self.conv(out, state_indice=2, is_prefill=True)
+                if self.o_proj.tp_size > 1:
+                    out = split_tensor_along_last_dim(out, num_partitions=self.o_proj.tp_size)
+                    out = out[self.o_proj.tp_rank].contiguous()
+        else:
+            if self.o_conv is not None:
+                out = self.o_conv(out, only_prefill=only_prefill) + out
         return self.o_proj(out)[0]
+
+    def _apply_mome_prefill_cp(
+        self,
+        x: torch.Tensor,
+        state_indice: int,
+        sp_manager: Optional[SPManager] = None,
+    ) -> torch.Tensor:
+        assert not model_extra_config.operator_opt_config.merge_q_kv_conv, "merge_q_kv_conv is not supported when prefill cp is enabled"
+        assert model_extra_config.operator_opt_config.use_noncontiguous_kv, "use_noncontiguous_kv is required when prefill cp is enabled"
+
+        merged_x = sp_manager.mome_suffix_exchange(x)
+        merged_x = sp_manager.broadcast_mome_req_tails_from_rank0(merged_x)
+
+        forward_context = get_forward_context()
+        metadata = forward_context.attn_metadata
+        if metadata is None:
+            return x
+        kv_cache = self.conv.kv_cache[forward_context.virtual_engine]
+
+        mome_metadata = metadata[self.conv.prefix]
+        if mome_metadata.prefill is None:
+            return x
+
+        merge_conv = self.conv.qa_conv
+        if state_indice == 1:
+            merge_conv = self.conv.compresskv_conv
+        elif state_indice == 2:
+            merge_conv = self.conv.o_conv
+
+        merged_x = merge_conv.forward_prefill(
+            x=merged_x,
+            conv_states=kv_cache[state_indice][:, :self.conv.kernel_size - 1],
+            cache_indices=mome_metadata.prefill.cache_indices,
+            query_start_loc=sp_manager.cp_mome_query_start_loc,
+        )
+
+        return sp_manager.mome_split_and_cat(merged_x)
 
     def _forward_prefill_cp(
         self,
@@ -815,6 +993,8 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         cp_cos_sin = (sp_manager.cp_slice(cos, cached="cos"),
                       sp_manager.cp_slice(sin, cached="sin"))
         q_lora = self.q_a_proj(x)[0]     # TD, cp
+        if self.conv is not None:
+            q_lora = self._apply_mome_prefill_cp(q_lora, state_indice=0, sp_manager=sp_manager)
 
         sub_stream.wait_stream(cur_stream)
         with torch.npu.stream(sub_stream):
@@ -826,6 +1006,10 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         sub_stream.wait_stream(cur_stream)
         with torch.npu.stream(sub_stream):
             kv = sp_manager.ag_tokens(kv)         # TD
+            if self.conv is not None:
+                kv_c, k_pe = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+                kv_c = self.conv(kv_c, state_indice=1, is_prefill=True)
+                kv = torch.cat([kv_c, k_pe], dim=-1)
         
         q_nope, q_pe = self._q_absorb(q_lora, *cp_cos_sin) # TND, full head, cp
         
@@ -839,34 +1023,42 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         wi = sp_manager.sp_to_cp(wi)
 
         sub_stream.wait_stream(cur_stream)
-        with torch.npu.stream(sub_stream):
-            k_nope = sp_manager.page_align(k_nope) # [*, pg, 1, D]
-            k_pe = sp_manager.page_align(k_pe)     # [*, pg, 1, D]
+
         ki = sp_manager.ag_tokens(ki)
+        ki_cache = None
         if attn_metadata:
             if hasattr(attn_metadata.prefill, "cache_fn"):
-                attn_metadata.prefill.cache_fn(ki.view(-1, ki.size(-1)), kv_cache[2])
+                if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                    attn_metadata.prefill.cache_fn(ki.view(-1, ki.size(-1)), kv_cache[1])
+                else:
+                    attn_metadata.prefill.cache_fn(ki.view(-1, ki.size(-1)), kv_cache[2])
             else:
-                self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
-        ki = sp_manager.page_align(ki) # [*, pg, 1, D]
-        cur_stream.wait_stream(sub_stream)
-        q_cumlens, kv_lens, blk_table = sp_manager.cp_attn_meta()
+                if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                    self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[1])
+                else:
+                    self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
+            ki_cache = kv_cache[1] if model_extra_config.operator_opt_config.use_noncontiguous_kv else kv_cache[2]
+
+        q_cumlens, kv_lens, _, blk_table = sp_manager.cp_attn_meta()
+
         topk_idx = self.indexer._apply_lightning_indexer(
             wi, qi,             # TND, cp
-            ki,                 # [*, pg, 1, D]
+            ki_cache,
             q_cumlens, kv_lens, # int32 [2B]
             blk_table,          # int32 [T, *]
         ) # int32 [T, 1, K] or None for dummy_run
 
         attn_out = self._apply_attention(
             q_nope, q_pe,       # TND, full head, cp
-            k_nope, k_pe,       # [*, pg, 1, D]
             q_cumlens, kv_lens, # int32 [2B]
             topk_idx,           # int32 [T, 1, K]
             blk_table,          # int32 [T, *]
+            kv_cache,
         )
 
         cp_out = self._mla_epilog(attn_out, reorg=self.o_proj.tp_size > 1)
+        if self.conv is not None:
+            cp_out = self._apply_mome_prefill_cp(cp_out, state_indice=2, sp_manager=sp_manager)
         cp_out= self.o_proj(cp_out)[0]
         return sp_manager.cp_to_sp(cp_out) if attn_metadata else cp_out
 
@@ -919,9 +1111,10 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         sin: torch.Tensor, # BNSD
         attn_metadata: NPUDSAMetadata = None,
         kv_cache: tuple[torch.Tensor] = None,
-        force_decode: bool = False,
-        short_prefill: bool = False,
+        pd_mixed_flag: int = 0,
     ) -> torch.Tensor:
+        force_decode = True if pd_mixed_flag == 1 else False
+        short_prefill = True if pd_mixed_flag == 2 else False
         # TODO: support decode ena_seq_parallel in the future
         assert not model_extra_config.parall_config.ena_seq_parallel
 
@@ -930,26 +1123,39 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
                 x, cos, sin, kv_cache, attn_metadata)
         else:
             q_lora = self.q_a_proj(x)[0]        # TD
-            if self.qa_conv is not None:
-                q_lora = self.qa_conv(q_lora, force_decode=force_decode, short_prefill=short_prefill) + q_lora
+            if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                if self.conv is not None:
+                    q_lora = self.conv(q_lora, state_indice=0)
+            else:
+                if self.qa_conv is not None:
+                    q_lora = self.qa_conv(q_lora, force_decode=force_decode, short_prefill=short_prefill) + q_lora
             q_lora = self.q_a_layernorm(q_lora) # TD
             q_nope, q_pe = self._q_absorb(q_lora, cos, sin) # TND
 
             kv = self.kv_a_proj_with_mqa(x)[0]  # TD
-            if self.compresskv_conv is not None:
-                kv_c, k_pe = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-                kv_c = self.compresskv_conv(kv_c, force_decode=force_decode, short_prefill=short_prefill) + kv_c
-                if not self.rope_interleaved:
-                    k_pe = k_pe.view(-1, 2, self.qk_rope_head_dim // 2) \
-                        .transpose(-1, -2) \
-                        .reshape(-1, self.qk_rope_head_dim)
-                kv = torch.cat([kv_c, k_pe], dim=-1)
+            if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                if self.conv is not None:
+                    kv_c, k_pe = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+                    kv_c = self.conv(kv_c, state_indice=1)
+                    kv = torch.cat([kv_c, k_pe], dim=-1)
+            else:
+                if self.compresskv_conv is not None:
+                    kv_c, k_pe = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+                    kv_c = self.compresskv_conv(kv_c, force_decode=force_decode, short_prefill=short_prefill) + kv_c
+                    if not self.rope_interleaved:
+                        k_pe = k_pe.view(-1, 2, self.qk_rope_head_dim // 2) \
+                            .transpose(-1, -2) \
+                            .reshape(-1, self.qk_rope_head_dim)
+                    kv = torch.cat([kv_c, k_pe], dim=-1)
             k_nope, k_pe, _, _ = self._kv_norm_rope_cache(
                 kv, cos, sin, attn_metadata, kv_cache,
             ) # -> [*, pg, 1, D]
 
-        topk_idx = self.indexer(x, q_lora, cos, sin, attn_metadata, kv_cache[2])[0]
-        if self.param_sink_number:
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            topk_idx = self.indexer(x, q_lora, cos, sin, attn_metadata, kv_cache[1])[0]
+        else:
+            topk_idx = self.indexer(x, q_lora, cos, sin, attn_metadata, kv_cache[2])[0]
+        if self.param_sink_number and (not model_extra_config.operator_opt_config.use_noncontiguous_kv):
             sink_indices = torch.arange(self.param_sink_number, device=topk_idx.device,
                                         dtype=topk_idx.dtype).expand(topk_idx.shape[0], 1, self.param_sink_number)
             mask = (topk_idx != -1).to(topk_idx.dtype)
@@ -957,22 +1163,72 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
 
         attn_out = self._apply_attention(
             q_nope, q_pe, # [T, N, D]
-            k_nope, k_pe, # [*, pg, 1, D]
             q_cumlens=attn_metadata.query_cumlens.to(torch.int32),
             kv_lens=attn_metadata.seq_lens.to(torch.int32),
             block_table=attn_metadata.block_table,
             topk_idx=topk_idx, # int32 [T, 1, K]
+            kv_cache=kv_cache,
         ) # [T, N, L]
 
         out = self._mla_epilog(attn_out)
-        if self.o_conv is not None:
-            out = self.o_conv(out, force_decode=force_decode, short_prefill=short_prefill) + out
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            if self.conv is not None:
+                out = get_tp_group().all_gather(out, dim=1)
+                out = self.conv(out, state_indice=2)
+                if self.o_proj.tp_size > 1:
+                    out = split_tensor_along_last_dim(out, num_partitions=self.o_proj.tp_size)
+                    out = out[self.o_proj.tp_rank].contiguous()
+        else:
+            if self.o_conv is not None:
+                out = self.o_conv(out, force_decode=force_decode, short_prefill=short_prefill) + out
         return self.o_proj(out)[0]
 
     def post_weight_load(self) -> None:
+        if self._init_wuk_t_uv and getattr(self.attn.impl, "W_UK_T", None) is not None:
+            is_weight_nz = getattr(self.kv_b_proj.weight, "is_weight_nz", False)
+            if is_weight_nz:
+                self.kv_b_proj.weight.data = torch_npu.npu_format_cast(self.kv_b_proj.weight.data, torch_npu.Format.ND)
+            self.attn.impl.process_weights_after_loading(self.kv_b_proj.weight.dtype)
+            if is_weight_nz:
+                self.kv_b_proj.weight.data = torch_npu.npu_format_cast(self.kv_b_proj.weight.data, torch_npu.Format.FRACTAL_NZ)
+        else:
+            self._init_wuk_t_uv = True
         if getattr(self, 'param_sink_number', 0) > 0:
             if getattr(self, "kv_a_layernorm", None) is not None:
                 param_sink_compressed_kv = self.kv_a_layernorm(self.param_sink_compressed_kv)
             else:
                 param_sink_compressed_kv = self.param_sink_compressed_kv
             self.attn.update_sink_kv(self.param_sink_k_pe, param_sink_compressed_kv)
+
+    def sink_kv_weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        output_dim = getattr(param, "output_dim", None)
+        is_sharded_weight = getattr(param, "is_sharded_weight", False)
+        use_bitsandbytes_4bit = getattr(param, "use_bitsandbytes_4bit", False)
+        # bitsandbytes loads the weights of the specific portion
+        # no need to narrow
+        is_sharded_weight = is_sharded_weight or use_bitsandbytes_4bit
+        # Special case for GGUF
+        is_gguf_weight = getattr(param, "is_gguf_weight", False)
+        is_gguf_weight_type = getattr(param, "is_gguf_weight_type", False)
+        if is_gguf_weight_type:
+            param.weight_type = loaded_weight.item()
+        # Materialize GGUF UninitializedParameter
+        if is_gguf_weight and isinstance(param, nn.UninitializedParameter):
+            final_shape = list(loaded_weight.shape)
+            if output_dim is not None:
+                tp_size = getattr(self, "tp_size", 1)
+                assert final_shape[output_dim] % tp_size == 0
+                final_shape[output_dim] = final_shape[output_dim] // tp_size
+            param.materialize(final_shape, dtype=loaded_weight.dtype)
+        param_data = param.data
+        if output_dim is not None and not is_sharded_weight:
+            shard_size = param_data.shape[output_dim]
+            tp_rank = getattr(self, "tp_rank", 0)
+            start_idx = tp_rank * shard_size
+            loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
+        # Special case for loading scales off disk, which often do not
+        # have a shape (such as in the case of AutoFP8).
+        if len(loaded_weight.shape) == 0:
+            loaded_weight = loaded_weight.reshape(1)
+        assert param_data.shape == loaded_weight.shape
+        param_data.copy_(loaded_weight)

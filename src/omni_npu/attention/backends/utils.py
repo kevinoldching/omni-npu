@@ -9,14 +9,115 @@ from importlib.metadata import entry_points
 from vllm.utils.math_utils import cdiv
 from vllm.distributed import GroupCoordinator
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
+
 
 logger = init_logger(__name__)
 NPU_ATTENTION_BACKEND = {}
 
 
+def _maybe_padded_raw_tensor_to_strided_caches(
+    raw_tensor: torch.Tensor,
+    num_blocks: int,
+    block_size: int,
+    shapes: tuple[tuple[int, ...], ...],
+    dtypes: tuple[torch.dtype, ...],
+    page_size_bytes: int,
+) -> tuple[torch.Tensor, ...]:
+    """
+    Creates strided views of a raw memory tensor to represent heterogeneous,
+    padded KV cache blocks.
+
+    This function maps a flat 1D raw tensor into multiple multi-dimensional
+    cache tensors. It assumes the raw tensor is partitioned into `num_blocks`
+    pages of `page_size_bytes`. Within each page, the sub-tensors defined by
+    `shapes` and `dtypes` are packed sequentially, followed by potential padding
+    to fill the rest of the page.
+
+    Memory Layout per Page (Block):
+    [ Tensor 0 ] [ Tensor 1 ] ... [ Tensor N ] [ Padding (optional) ]
+    |<- bytes ->|<- bytes ->|    |<- bytes ->|
+    |<------------------- page_size_bytes ------------------------->|
+
+    Args:
+        raw_tensor (torch.Tensor): The underlying 1D memory pool.
+        num_blocks (int): The total number of memory blocks (pages) allocated.
+        block_size (int): The number of tokens each block can hold.
+        shapes (tuple[tuple[int, ...], ...]): A tuple containing the trailing
+            dimensions for each sub-tensor (excluding num_blocks and block_size).
+        dtypes (tuple[torch.dtype, ...]): The data types corresponding to each shape.
+        page_size_bytes (int): The fixed size of each memory block in bytes.
+
+    Returns:
+        cache_tensors (tuple[torch.Tensor, ...]): A tuple of strided tensors sharing the same
+            underlying storage as `raw_tensor`. Each tensor has the shape:
+            (num_blocks, block_size, *shape).
+
+    Raises:
+        AssertionError: If shapes and dtypes lengths mismatch, if type sizes don't
+            align, if the raw tensor is too small, or if the page size is insufficient.
+    """
+    assert len(shapes) == len(dtypes), f"Error! {len(shapes)=} while {len(dtypes)=}."
+
+    # Ensure the raw tensor has enough physical memory
+    total_required_bytes = num_blocks * page_size_bytes
+    actual_bytes = raw_tensor.numel() * raw_tensor.element_size()
+    assert actual_bytes >= total_required_bytes, (
+        f"Error! Raw tensor has {actual_bytes} bytes, "
+        f"but {total_required_bytes} bytes are required."
+    )
+
+    cache_tensors = []
+    storage_offset_bytes = 0
+
+    for shape, dtype in zip(shapes, dtypes):
+        dtype_size = dtype.itemsize
+        assert page_size_bytes % dtype_size == 0, (
+            f"Error! Page size {page_size_bytes} is not a multiple of dtype size {dtype_size}."
+        )
+        assert storage_offset_bytes % dtype_size == 0, (
+            f"Error! Offset {storage_offset_bytes} is not aligned for dtype size {dtype_size}."
+        )
+
+        num_element_per_page = page_size_bytes // dtype_size
+        target_shape = (num_blocks, block_size, *shape)
+
+        # Get contiguous strides. stride[0] will equal the total number
+        # of elements this specific tensor occupies within a single block.
+        stride = torch.empty(target_shape).stride()
+
+        # Override the 0th stride to jump by the full page size
+        target_stride = (num_element_per_page, *stride[1:])
+
+        tensor = torch.as_strided(
+            raw_tensor.view(dtype),
+            size=target_shape,
+            stride=target_stride,
+            storage_offset=storage_offset_bytes // dtype_size,
+        )
+        cache_tensors.append(tensor)
+
+        # Advance the byte offset by the size this tensor takes up in one block
+        storage_offset_bytes += stride[0] * dtype_size
+
+    # The crucial missing check: Did we exceed the allocated page size?
+    assert storage_offset_bytes <= page_size_bytes, (
+        f"Error! Sub-tensors require {storage_offset_bytes} bytes per block, "
+        f"which exceeds the allocated page_size_bytes of {page_size_bytes}."
+    )
+
+    return tuple(cache_tensors)
+
+
 def register_attention_backend(backend: str):
 
     def decorator(cls: type) -> type:
+        if not hasattr(cls, "reshape_kv_cache") or not callable(getattr(cls, "reshape_kv_cache")):
+            raise NotImplementedError(
+                f"Cannot register '{backend}': {cls.__name__} must implement the "
+                "`reshape_kv_cache` static method required by NPU backends."
+            )
+
         attn_module = f"{cls.__module__}.{cls.__qualname__}"
         logger.debug("Register attention %s with module %s", backend,
                      attn_module)
@@ -123,6 +224,8 @@ class SPManager:
         cumlens_np: np.ndarray = None, # [B + 1]
         page_size: int = 128,
         table_size: int = 128,
+        block_table_ref: torch.Tensor = None,
+        mome_kernel_width: int = 3,
     ):
         if cumlens_np is None:
             cumlens_np = np.array(cumlens.tolist(), dtype=np.int32)
@@ -132,11 +235,12 @@ class SPManager:
 
         sp_manager = SPManager(sp_group)
         sp_manager._scheme_sp_ctrl(cumlens_np[-1])
-        sp_manager._scheme_cp_attn(cumlens, page_size, table_size)
+        sp_manager._scheme_cp_attn(cumlens, block_table_ref, page_size, table_size)
         sp_manager._scheme_cp_slice(cumlens_np)
         sp_manager._scheme_cp_reorg(cumlens_np)
+        if mome_kernel_width > 1:
+            sp_manager._scheme_cp_mome(cumlens_np, mome_kernel_width)
         return sp_manager
-
 
     @lazy_init
     def _scheme_sp_ctrl(self, tok: int):
@@ -172,7 +276,6 @@ class SPManager:
     def ag_tokens(self, x: torch.Tensor) -> torch.Tensor:
         assert x.size(0) == self.sp_len
         return self.sp_group.all_gather(x, dim=0)[:self.tok]
-
 
     @lazy_init
     def _scheme_cp_reorg(self, cumlens: np.ndarray): # [B + 1]
@@ -296,7 +399,7 @@ class SPManager:
 
 
     @lazy_init
-    def _scheme_cp_attn(self, cumlens: torch.Tensor, pg: int, tab: int):
+    def _scheme_cp_attn(self, cumlens: torch.Tensor, blk_table_ref: torch.Tensor, pg: int, tab: int):
         frag_num = self.sp_size * 2
         cumlens = cumlens.to(torch.int32)    # [B + 1]
         seq_lens = cumlens.diff()            # [B]
@@ -316,7 +419,8 @@ class SPManager:
         blk_base = seq_blks.cumsum(dim=0, dtype=torch.int32) - seq_blks
         table0 = torch.arange(tab, dtype=torch.int32, device=cumlens.device)
         blk_table = (table0.view(1, -1) + blk_base.repeat_interleave(2, dim=0).view(-1, 1))
-        self.cp_attn_metadata = (q_cumlens, kv_lens, blk_table)
+        cp_block_table = blk_table_ref.repeat_interleave(2, dim=0)
+        self.cp_attn_metadata = (q_cumlens, kv_lens, blk_table, cp_block_table)
 
         tok = int(cumlens[-1])
         seq_lens = seq_lens.tolist()
@@ -342,6 +446,159 @@ class SPManager:
                 zip(y.split(align_lens), seq_lens)])
         return y.view(-1, pg, 1, x.size(-1))
 
+    def _scheme_cp_mome(self, cumlens: np.ndarray, mome_kernel_width: int):
+        """
+        TP4, req_num = 2 for example, 8 chunks per request in total
+        r0 means req0, c0 means chunk0
+        before mome hidden_states layout:
+        rank0: | r0 c0 | r0 c7 | r1 c0 | r1 c7 |
+        rank1: | r0 c1 | r0 c6 | r1 c1 | r1 c6 |
+        before mome suffix exchange suffix layout:
+        rank0: | r0 c0 suffix(2) | r0 c7 suffix(2) | r1 c0 suffix(2) | r1 c7 suffix(2) |
+        rank1: | r0 c1 suffix(2) | r0 c6 suffix(2) | r1 c1 suffix(2) | r1 c6 suffix(2) |
+        after mome suffix exchange suffix layout:
+        rank0: | r0 c6 suffix(2) | r1 c6 suffix(2) |
+        rank1: | r0 c0 suffix(2) | r0 c5 suffix(2) | r1 c0 suffix(2) | r1 c5 suffix(2) |
+        after rank0 mome suffix broadcast hidden_states layout:
+        rank0: | r0 c0 | r0 c6 suffix(2) | r0 c7 | r1 c0 | r1 c6 suffix(2) | r1 c7 |
+        rank1: | r0 c0 suffix(2) | r0 c1 | r0 c5 suffix(2) | r0 c6 | r0 c7 suffix(4) | r1 c0 suffix(2) | r1 c1 | r1 c5 suffix(2) | r1 c6 | r1 c7 suffix(4) |
+        after mome suffix exchange hidden_states layout:
+        rank0: | r0 c0 | r0 c6 suffix(2) | r0 c7 | r1 c0 | r1 c6 suffix(2) | r1 c7 |
+        rank1: | r0 c0 suffix(2) | r0 c1 | r0 c5 suffix(2) | r0 c6 | r0 c7 suffix(4) | r1 c0 suffix(2) | r1 c1 | r1 c5 suffix(2) | r1 c6 | r1 c7 suffix(4) |
+        rank 0 start_query_loc = [0, (2 *r0_chunk_len + 2), (2 * r0_chunk_len + 2) + (2 * r1_chunk_len + 2)]
+        rank 1 start_query_loc = [0, (2 * (r0_chunk_len + 2) + 4), (2 * (r0_chunk_len + 2) + 4) + (2 * (r1_chunk_len + 2) + 4)]
+        after mome restore layout:
+        rank0: | r0 c0 | r0 c7 | r1 c0 | r1 c7 |
+        rank1: | r0 c1 | r0 c6 | r1 c1 | r1 c6 | 
+        """
+
+        self.mome_prefix_size = mome_kernel_width - 1
+        cp_query_split_lens = cdiv(np.diff(cumlens), self.sp_size * 2)
+        self.cp_mome_phase_split_sizes = tuple(int(req_len) for req_len in cp_query_split_lens.tolist())
+        num_reqs = len(self.cp_mome_phase_split_sizes)
+
+        factor = 1 if self.sp_rank == 0 else 2
+        core_merged_query_lens = 2 * cp_query_split_lens + factor * self.mome_prefix_size
+        # Non-rank0 appends rank0's per-request 4 tail tokens after suffix exchange.
+        tail_append_len = 0 if self.sp_rank == 0 else 2 * self.mome_prefix_size
+        merged_query_lens = core_merged_query_lens + tail_append_len
+        mome_query_start_loc = np.zeros(num_reqs + 1, dtype=cp_query_split_lens.dtype)
+        mome_query_start_loc[1:] = np.cumsum(merged_query_lens)
+        self.cp_mome_query_start_loc = torch.tensor(
+            mome_query_start_loc,
+            dtype=torch.int32,
+            device=current_platform.device_type,
+        )
+
+        self.cp_mome_req_split_sizes = tuple(
+            2 * req_len for req_len in self.cp_mome_phase_split_sizes
+        )
+        self.cp_mome_merged_core_split_sizes = tuple(
+            int(merged_len) for merged_len in core_merged_query_lens.tolist()
+        )
+        self.cp_mome_merged_split_sizes = tuple(int(merged_len) for merged_len in merged_query_lens.tolist())
+        self.cp_mome_suffix_block_len = num_reqs * self.mome_prefix_size
+        self.cp_mome_local_suffix_len = self.cp_mome_suffix_block_len * 2
+
+    def mome_suffix_exchange(self, x: torch.Tensor) -> torch.Tensor:
+        # x layout is req-prior: [req0 chunk0][req0 chunk7][req1 chunk0][req1 chunk7]...
+        suffix_size = self.mome_prefix_size
+        req_chunks = x.split(self.cp_mome_req_split_sizes, dim=0)
+        phase0_chunks = [
+            req_chunk[:req_len]
+            for req_chunk, req_len in zip(req_chunks, self.cp_mome_phase_split_sizes)
+        ]
+        phase1_chunks = [
+            req_chunk[req_len:]
+            for req_chunk, req_len in zip(req_chunks, self.cp_mome_phase_split_sizes)
+        ]
+        local_suffixes = torch.cat(
+            [req_chunk[-suffix_size:] for req_chunk in phase0_chunks]
+            + [req_chunk[-suffix_size:] for req_chunk in phase1_chunks],
+            dim=0,
+        )
+        phase0_local_suffix = local_suffixes.narrow(0, 0, self.cp_mome_suffix_block_len)
+        all_suffixes = self.sp_group.all_gather(local_suffixes, dim=0)
+
+        local_suffix_len = self.cp_mome_local_suffix_len
+        suffix_block_len = self.cp_mome_suffix_block_len
+
+        if self.sp_rank == 0:
+            phase0_suffix_chunks = ()
+            phase1_suffix = all_suffixes.narrow(0, local_suffix_len + suffix_block_len, suffix_block_len)
+        else:
+            prev_rank_off = (self.sp_rank - 1) * local_suffix_len
+            phase0_suffix = all_suffixes.narrow(0, prev_rank_off, suffix_block_len)
+            phase0_suffix_chunks = phase0_suffix.split(suffix_size, dim=0)
+            if self.sp_rank == self.sp_size - 1:
+                phase1_suffix = phase0_local_suffix
+            else:
+                next_rank_off = (self.sp_rank + 1) * local_suffix_len + suffix_block_len
+                phase1_suffix = all_suffixes.narrow(0, next_rank_off, suffix_block_len)
+
+        phase1_suffix_chunks = phase1_suffix.split(suffix_size, dim=0)
+        merged_pieces = []
+        for idx, (phase0_chunk, phase1_suffix_chunk, phase1_chunk) in enumerate(zip(phase0_chunks, phase1_suffix_chunks, phase1_chunks)):
+            if self.sp_rank != 0:
+                merged_pieces.append(phase0_suffix_chunks[idx])
+            merged_pieces.extend([phase0_chunk, phase1_suffix_chunk, phase1_chunk])
+        return torch.cat(merged_pieces, dim=0)
+
+    def broadcast_mome_req_tails_from_rank0(
+        self,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        tail_len = self.mome_prefix_size + self.mome_prefix_size
+        req_core_sizes = self.cp_mome_merged_core_split_sizes
+        num_reqs = len(req_core_sizes)
+        tail_shape = (num_reqs, tail_len, *x.shape[1:])
+        tail_scratch = torch.empty(
+            tail_shape,
+            dtype=x.dtype,
+            device=x.device,
+        )
+
+        if self.sp_rank == 0:
+            for req_idx, (req_chunk, req_len) in enumerate(zip(x.split(req_core_sizes, dim=0), req_core_sizes)):
+                assert req_len >= tail_len, f"Expected req_len >= tail_len, got req_len={req_len}, tail_len={tail_len}"
+                tail_scratch[req_idx].copy_(req_chunk[-tail_len:])
+
+        torch.distributed.broadcast(
+            tail_scratch,
+            src=0,
+            group=self.sp_comm,
+        )
+        if self.sp_rank == 0:
+            return x
+
+        req_chunks = x.split(req_core_sizes, dim=0)
+        merged_pieces = []
+        for idx, req_chunk in enumerate(req_chunks):
+            merged_pieces.extend([req_chunk, tail_scratch[idx]])
+        return torch.cat(merged_pieces, dim=0)
+
+    def mome_split_and_cat(self, merged_output: torch.Tensor) -> torch.Tensor:
+        merged_chunks = merged_output.split(self.cp_mome_merged_split_sizes, dim=0)
+        restored_chunks = []
+        phase0_start = 0 if self.sp_rank == 0 else self.mome_prefix_size
+        phase1_base = self.mome_prefix_size if self.sp_rank == 0 else 2 * self.mome_prefix_size
+        for req_len, merged_chunk in zip(self.cp_mome_phase_split_sizes, merged_chunks):
+            phase0_end = phase0_start + req_len
+            phase0_chunk = merged_chunk[phase0_start:phase0_end]
+            phase1_start = phase1_base + req_len
+            phase1_chunk = merged_chunk[phase1_start:phase1_start + req_len]
+            restored_chunks.extend([phase0_chunk, phase1_chunk])
+        return torch.cat(restored_chunks, dim=0)
+
+    def __repr__(self):
+        return f"""SPManager(
+            sp_size={self.sp_size}, 
+            sp_rank={self.sp_rank}, 
+            init_zigzag={self.init_zigzag},
+            cp_mome_query_start_loc={self.cp_mome_query_start_loc},
+            cp_mome_req_split_sizes={self.cp_mome_req_split_sizes},
+        )"""
+
 
 class DummySPManager:
 
@@ -351,21 +608,36 @@ class DummySPManager:
 
     def sp_to_cp(self, x: torch.Tensor, cached=None):
         return x
+
     def cp_to_sp(self, x: torch.Tensor, cached=None):
         return x
+
     def align_tokens(self, x: torch.Tensor):
         return x
+
     def page_align(self, x: torch.Tensor):
         return x
 
     def slice_tokens(self, x: torch.Tensor, cached=None):
         return x[: x.size(0) // self.sp_size].clone()
+
     def cp_slice(self, x: torch.Tensor, cached=None):
         return x[: x.size(0) // self.sp_size].clone()
+
     def ag_tokens(self, x: torch.Tensor):
         return torch.cat([x] * self.sp_size)
+
     def cp_attn_meta(self) -> tuple:
-        return None, None, None
+        return None, None, None, None
+
+    def mome_suffix_exchange(self, x: torch.Tensor):
+        return x
+
+    def broadcast_mome_req_tails_from_rank0(self, x: torch.Tensor):
+        return x
+
+    def mome_split_and_cat(self, x: torch.Tensor):
+        return x
 
 
 def paged_scatter(

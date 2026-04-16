@@ -67,7 +67,8 @@ class NPUmHCModule(mHCModule):
                 weight_absorb_gamma,
                 self.branch_alpha, self.branch_beta,
                 gamma=None,
-                out_flag=0, norm_eps=self.hc_eps, hc_eps=self.hc_eps
+                out_flag=0, # 表示算子走推理和decode分支（默认为0）；outflag=1走训练和prefill的模板，性能会比较差
+                norm_eps=self.hc_eps, hc_eps=self.hc_eps
             )
             h_res, _, _ = torch.ops.custom.npu_sinkhorn(h_res, num_iters=self.mhc_recur_norm, eps=self.hc_eps)
         return hidden_state, h_post, h_res

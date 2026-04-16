@@ -18,164 +18,14 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 
-from omni_npu.attention.backends.utils import register_attention_backend
-from omni_npu.attention.backends.mla import NPUMLABackend
-from omni_npu.attention.backends.dsa import NPUDSABackend
+from omni_npu.attention.backends.utils import register_attention_backend, _maybe_padded_raw_tensor_to_strided_caches
 from omni_npu.attention.backends.attention import NPUAttentionBackendImpl
 
 
 logger = init_logger(__name__)
-NPUPanguMLA = "NPUPanguMLA"
-NPUPanguDSA = "NPUPanguDSA"
 NPUPanguMome = "NPUPanguMome"
-
-
-def _maybe_padded_raw_tensor_to_strided_caches(
-    raw_tensor: torch.Tensor,
-    num_blocks: int,
-    block_size: int,
-    shapes: tuple[tuple[int, ...], ...],
-    dtypes: tuple[torch.dtype, ...],
-    page_size_bytes: int,
-) -> tuple[torch.Tensor, ...]:
-    """
-    Creates strided views of a raw memory tensor to represent heterogeneous,
-    padded KV cache blocks.
-
-    This function maps a flat 1D raw tensor into multiple multi-dimensional
-    cache tensors. It assumes the raw tensor is partitioned into `num_blocks`
-    pages of `page_size_bytes`. Within each page, the sub-tensors defined by
-    `shapes` and `dtypes` are packed sequentially, followed by potential padding
-    to fill the rest of the page.
-
-    Memory Layout per Page (Block):
-    [ Tensor 0 ] [ Tensor 1 ] ... [ Tensor N ] [ Padding (optional) ]
-    |<- bytes ->|<- bytes ->|    |<- bytes ->|
-    |<------------------- page_size_bytes ------------------------->|
-
-    Args:
-        raw_tensor (torch.Tensor): The underlying 1D memory pool.
-        num_blocks (int): The total number of memory blocks (pages) allocated.
-        block_size (int): The number of tokens each block can hold.
-        shapes (tuple[tuple[int, ...], ...]): A tuple containing the trailing
-            dimensions for each sub-tensor (excluding num_blocks and block_size).
-        dtypes (tuple[torch.dtype, ...]): The data types corresponding to each shape.
-        page_size_bytes (int): The fixed size of each memory block in bytes.
-
-    Returns:
-        cache_tensors (tuple[torch.Tensor, ...]): A tuple of strided tensors sharing the same
-            underlying storage as `raw_tensor`. Each tensor has the shape:
-            (num_blocks, block_size, *shape).
-
-    Raises:
-        AssertionError: If shapes and dtypes lengths mismatch, if type sizes don't
-            align, if the raw tensor is too small, or if the page size is insufficient.
-    """
-    assert len(shapes) == len(dtypes), f"Error! {len(shapes)=} while {len(dtypes)=}."
-
-    # Ensure the raw tensor has enough physical memory
-    total_required_bytes = num_blocks * page_size_bytes
-    actual_bytes = raw_tensor.numel() * raw_tensor.element_size()
-    assert actual_bytes >= total_required_bytes, (
-        f"Error! Raw tensor has {actual_bytes} bytes, "
-        f"but {total_required_bytes} bytes are required."
-    )
-
-    cache_tensors = []
-    storage_offset_bytes = 0
-
-    for shape, dtype in zip(shapes, dtypes):
-        dtype_size = dtype.itemsize
-        assert page_size_bytes % dtype_size == 0, (
-            f"Error! Page size {page_size_bytes} is not a multiple of dtype size {dtype_size}."
-        )
-        assert storage_offset_bytes % dtype_size == 0, (
-            f"Error! Offset {storage_offset_bytes} is not aligned for dtype size {dtype_size}."
-        )
-
-        num_element_per_page = page_size_bytes // dtype_size
-        target_shape = (num_blocks, block_size, *shape)
-
-        # Get contiguous strides. stride[0] will equal the total number
-        # of elements this specific tensor occupies within a single block.
-        stride = torch.empty(target_shape).stride()
-
-        # Override the 0th stride to jump by the full page size
-        target_stride = (num_element_per_page, *stride[1:])
-
-        tensor = torch.as_strided(
-            raw_tensor.view(dtype),
-            size=target_shape,
-            stride=target_stride,
-            storage_offset=storage_offset_bytes // dtype_size,
-        )
-        cache_tensors.append(tensor)
-
-        # Advance the byte offset by the size this tensor takes up in one block
-        storage_offset_bytes += stride[0] * dtype_size
-
-    # The crucial missing check: Did we exceed the allocated page size?
-    assert storage_offset_bytes <= page_size_bytes, (
-        f"Error! Sub-tensors require {storage_offset_bytes} bytes per block, "
-        f"which exceeds the allocated page_size_bytes of {page_size_bytes}."
-    )
-
-    return tuple(cache_tensors)
-
-
-@register_attention_backend(NPUPanguMLA)
-class NPUPanguMLABackend(NPUMLABackend):
-    @staticmethod
-    def get_name() -> str:
-        return NPUPanguMLA
-
-    @staticmethod
-    def reshape_kv_cache(
-        raw_tensor: torch.Tensor,
-        num_blocks: int,
-        kv_cache_spec: "ShareKVSlidingWindowSpec",
-    ) -> tuple[torch.Tensor, ...]:
-        return _maybe_padded_raw_tensor_to_strided_caches(
-            raw_tensor,
-            num_blocks=num_blocks,
-            block_size=kv_cache_spec.block_size,
-            shapes=( (512,), (64,) ),
-            dtypes=(kv_cache_spec.dtype,) * 2,
-            page_size_bytes=kv_cache_spec.page_size_bytes,
-        )
-
-
-@register_attention_backend(NPUPanguDSA)
-class NPUPanguDSABackend(NPUDSABackend):
-    @staticmethod
-    def get_name() -> str:
-        return NPUPanguDSA
-
-    @staticmethod
-    def reshape_kv_cache(
-        raw_tensor: torch.Tensor,
-        num_blocks: int,
-        kv_cache_spec: "DSAAttentionSpec",
-    ) -> tuple[torch.Tensor, ...]:
-        if kv_cache_spec.cache_dtype_str == "fp8_ds_mla":
-            shapes = ( (656,), (132,) )
-            dtypes = (torch.fp8, torch.int8)  # TODO: replace fp8 with float8_e4m3fn or float8_e5m2
-        elif kv_cache_spec.cache_dtype_str == "int8_ds_mla":
-            shapes = ( (656,), (130,) )
-            dtypes = (torch.int8, torch.int8)
-        else:
-            shapes = ( (576,), (128,) )
-            dtypes = (torch.bfloat16, torch.bfloat16)
-
-        return _maybe_padded_raw_tensor_to_strided_caches(
-            raw_tensor,
-            num_blocks=num_blocks,
-            block_size=kv_cache_spec.block_size,
-            shapes=shapes,
-            dtypes=dtypes,
-            page_size_bytes=kv_cache_spec.page_size_bytes,
-        )
 
 
 @register_attention_backend(NPUPanguMome)
@@ -233,7 +83,7 @@ class NPUMomeAttentionMetadata:
     block_idx_last_scheduled_token: torch.Tensor | None = None  # shape: [batch,]
 
 
-class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionMetadata]):
+class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     reorder_batch_threshold: int = 1
     supports_update_block_table: bool = True
@@ -261,7 +111,13 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
         self.use_spec_decode = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 
-        self.decode_cudagraph_max_bs = self.vllm_config.scheduler_config.max_num_seqs
+        self.use_full_cuda_graph = (
+            self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+        )
+
+        self.decode_cudagraph_max_bs = (
+            self.vllm_config.scheduler_config.max_num_seqs * (self.num_spec + 1)
+        )
         if self.compilation_config.max_cudagraph_capture_size is not None:
             self.decode_cudagraph_max_bs = min(
                 self.decode_cudagraph_max_bs,
@@ -324,6 +180,7 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
         """
         num_computed_tokens = common_attn_metadata.compute_num_computed_tokens()
         # Block index of the last computed token
+        # TODO: fix block_idx_last_computed_token when APC enabled
         block_idx_last_computed_token = cdiv(num_computed_tokens, mome_block_size) - 1
         # which is <= block index for the first scheduled token
         block_idx_first_scheduled_token = (
@@ -355,6 +212,7 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
         num_accepted_tokens: torch.Tensor | None = None,
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
+        num_prompt_tokens: torch.Tensor | None = None,
     ) -> NPUMomeAttentionMetadata:
         """
         Build Mome attention metadata from common attention metadata.
@@ -368,15 +226,22 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
             )
         )
 
-        num_computed_tokens = None
+        num_computed_tokens = common_attn_metadata.compute_num_computed_tokens()
         block_idx_last_computed_token = None
         block_idx_first_scheduled_token = None
         block_idx_last_scheduled_token = None
 
+        # For graph capture, num_prompt_tokens is None
+        if num_accepted_tokens is not None and num_prompt_tokens is not None:
+            num_accepted_tokens = num_accepted_tokens.clone()
+            # if the previous schedule is prefill (computed <= prompt), we reset num_accepted_tokens = num_spec + 1
+            # so the MoME kernel reads the last few tokens from the cache
+            num_accepted_tokens.masked_fill_(num_computed_tokens <= num_prompt_tokens, self.num_spec + 1)
+
         # Get cache indices
-        if self.vllm_config.cache_config.enable_prefix_caching:
+        apc_enabled = self.vllm_config.cache_config.enable_prefix_caching
+        if apc_enabled:
             cache_indices = common_attn_metadata.block_table_tensor
-            num_computed_tokens = common_attn_metadata.compute_num_computed_tokens()
 
             (
                 block_idx_last_computed_token,
@@ -388,21 +253,30 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
         else:
             cache_indices = common_attn_metadata.block_table_tensor[:, 0]
 
-        if num_accepted_tokens is not None:
-            self.num_accepted_tokens[:num_decodes].copy_(
-                num_accepted_tokens, non_blocking=True
-            )
-            num_accepted_tokens = self.num_accepted_tokens[:num_decodes]
-
         # For cudagraph: copy to persistent buffer if applicable
         if (
             num_prefills == 0
             and num_decodes <= self.decode_cudagraph_max_bs
             and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         ):
-            self.cache_indices_tensor[:num_decodes].copy_(cache_indices, non_blocking=True)
+            self.cache_indices_tensor[:num_decodes].copy_(
+                cache_indices, non_blocking=True
+            )
             cache_indices = self.cache_indices_tensor[:num_decodes]  # NOTE: slice to num_decodes instead of num_decode_tokens
             self.cache_indices_tensor[num_decodes:].fill_(PAD_SLOT_ID)
+
+            self.num_computed_tokens[:num_decodes].copy_(
+                num_computed_tokens, non_blocking=True
+            )
+            num_computed_tokens = self.num_computed_tokens[
+                :num_decodes  # NOTE: slice to num_decodes instead of num_decode_tokens
+            ]
+
+            if num_accepted_tokens is not None:
+                self.num_accepted_tokens[:num_decodes].copy_(
+                    num_accepted_tokens, non_blocking=True
+                )
+                num_accepted_tokens = self.num_accepted_tokens[:num_decodes]
 
             if self.vllm_config.cache_config.enable_prefix_caching:
                 self.block_idx_last_computed_token[:num_decodes].copy_(
@@ -426,13 +300,6 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
                     :num_decodes  # NOTE: slice to num_decodes instead of num_decode_tokens
                 ]
 
-                self.num_computed_tokens[:num_decodes].copy_(
-                    num_computed_tokens, non_blocking=True
-                )
-                num_computed_tokens = self.num_computed_tokens[
-                    :num_decodes  # NOTE: slice to num_decodes instead of num_decode_tokens
-                ]
-
         max_query_len = common_attn_metadata.max_query_len
 
         attn_metadata = NPUMomeAttentionMetadata(
@@ -452,28 +319,89 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
             block_idx_last_scheduled_token=block_idx_last_scheduled_token,
             num_reqs=num_reqs,
         )
+
+        if num_prefills == 0:
+            attn_metadata.prefill = None
+        else:
+            prefill_query_start_loc = common_attn_metadata.query_start_loc[num_decodes:] \
+                - common_attn_metadata.query_start_loc[num_decodes]
+            attn_metadata.prefill = NPUMomeAttentionMetadata(
+                num_prefills=num_prefills, 
+                num_prefill_tokens=num_prefill_tokens, 
+                num_decodes=0, 
+                num_decode_tokens=0, 
+                num_reqs=num_prefills, 
+                query_start_loc=prefill_query_start_loc, 
+                cache_indices=cache_indices[num_decodes:], 
+                max_query_len=max_query_len, 
+                pad_slot_id=PAD_SLOT_ID, 
+                B_size=self.mome_block_size, 
+                num_accepted_tokens=None, 
+                num_computed_tokens=num_computed_tokens[num_decodes:],
+                block_idx_last_computed_token=block_idx_last_computed_token[num_decodes:] if apc_enabled else None, 
+                block_idx_first_scheduled_token=block_idx_first_scheduled_token[num_decodes:] if apc_enabled else None, 
+                block_idx_last_scheduled_token=block_idx_last_scheduled_token[num_decodes:] if apc_enabled else None, 
+            )
+        if num_decodes == 0:
+            attn_metadata.decode = None
+        else:
+            attn_metadata.decode = NPUMomeAttentionMetadata(
+                num_prefills=0, 
+                num_prefill_tokens=0, 
+                num_decodes=num_decodes, 
+                num_decode_tokens=num_decode_tokens, 
+                num_reqs=num_decodes, 
+                query_start_loc=common_attn_metadata.query_start_loc[:num_decodes+1], 
+                cache_indices=cache_indices[:num_decodes], 
+                max_query_len=max_query_len, 
+                pad_slot_id=PAD_SLOT_ID, 
+                B_size=self.mome_block_size, 
+                num_accepted_tokens=num_accepted_tokens[:num_decodes] if num_accepted_tokens is not None else None, 
+                num_computed_tokens=num_computed_tokens[:num_decodes],
+                block_idx_last_computed_token=block_idx_last_computed_token[:num_decodes] if apc_enabled else None, 
+                block_idx_first_scheduled_token=block_idx_first_scheduled_token[:num_decodes] if apc_enabled else None, 
+                block_idx_last_scheduled_token=block_idx_last_scheduled_token[:num_decodes] if apc_enabled else None, 
+            )
+
         return attn_metadata
+
+    def build_for_drafting(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        draft_index: int,
+        num_accepted_tokens: torch.Tensor | None = None,
+        num_prompt_tokens: torch.Tensor | None = None,
+    ) -> NPUMomeAttentionMetadata:
+        return self.build(
+            common_prefix_len=0,
+            common_attn_metadata=common_attn_metadata,
+            num_accepted_tokens=num_accepted_tokens,
+            fast_build=True,
+            num_prompt_tokens=num_prompt_tokens,
+        )
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ):
+        """
+        This method builds the metadata for full cudagraph capture.
+        Currently, only decode is supported for full cudagraphs with Mamba.
+        """
         m = common_attn_metadata
 
         assert (
             m.num_reqs <= self.decode_cudagraph_max_bs
             and m.num_actual_tokens <= self.decode_cudagraph_max_bs
         ), (
-            f"Mome only supports decode-only full CUDAGraph capture. "
+            f"GDN only supports decode-only full CUDAGraph capture. "
             f"Make sure batch size ({m.num_reqs}) <= "
             f"cudagraph capture sizes ({self.decode_cudagraph_max_bs}), "
             f"and number of tokens ({m.num_actual_tokens}) <= "
             f"cudagraph capture sizes ({self.decode_cudagraph_max_bs})."
         )
 
-        num_accepted_tokens = torch.diff(m.query_start_loc)
-        num_decode_draft_tokens_cpu = (num_accepted_tokens - 1).cpu()
-
-        return self.build(0, m, num_accepted_tokens, num_decode_draft_tokens_cpu)
+        num_accepted_tokens = None if self.num_spec == 0 else torch.diff(m.query_start_loc)
+        return self.build(0, m, num_accepted_tokens=num_accepted_tokens)
 
     def update_block_table(
         self,
@@ -484,6 +412,8 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
         new_metadata = copy.copy(metadata)
         prefix_caching = self.vllm_config.cache_config.enable_prefix_caching
         cache_indices = blk_table if prefix_caching else blk_table[:, 0]
+        num_accepted_tokens = metadata.num_accepted_tokens
+        num_computed_tokens = metadata.num_computed_tokens
         num_reqs = blk_table.shape[0]
 
         # For CUDA graphs, copy to persistent buffer
@@ -496,5 +426,33 @@ class NPUMomeAttentionMetadataBuilder(AttentionMetadataBuilder[NPUMomeAttentionM
             persistent_cache_indices.copy_(cache_indices, non_blocking=True)
             cache_indices = persistent_cache_indices
 
+            if num_computed_tokens is not None:
+                persistent_num_computed_tokens = self.num_computed_tokens[:num_reqs]
+                persistent_num_computed_tokens.copy_(num_computed_tokens, non_blocking=True)
+                num_computed_tokens = persistent_num_computed_tokens
+
+            if num_accepted_tokens is not None:
+                persistent_num_accepted_tokens = self.num_accepted_tokens[:num_reqs]
+                persistent_num_accepted_tokens.copy_(num_accepted_tokens, non_blocking=True)
+                num_accepted_tokens = persistent_num_accepted_tokens
+
         new_metadata.cache_indices = cache_indices
+        new_metadata.num_accepted_tokens = num_accepted_tokens
+        new_metadata.num_computed_tokens = num_computed_tokens
+
+        if new_metadata.prefill is not None:
+            new_metadata.prefill = copy.copy(metadata.prefill)
+            new_metadata.prefill.cache_indices = cache_indices[metadata.num_decodes:]
+            if num_computed_tokens is not None:
+                new_metadata.prefill.num_computed_tokens = num_computed_tokens[metadata.num_decodes:]
+            if num_accepted_tokens is not None:
+                new_metadata.prefill.num_accepted_tokens = num_accepted_tokens[metadata.num_decodes:]
+        if new_metadata.decode is not None:
+            new_metadata.decode = copy.copy(metadata.decode)
+            new_metadata.decode.cache_indices = cache_indices[:metadata.num_decodes]
+            if num_computed_tokens is not None:
+                new_metadata.decode.num_computed_tokens = num_computed_tokens[:metadata.num_decodes]
+            if num_accepted_tokens is not None:
+                new_metadata.decode.num_accepted_tokens = num_accepted_tokens[:metadata.num_decodes]
+
         return new_metadata

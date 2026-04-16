@@ -15,14 +15,10 @@ import math
 import torch
 import torch_npu
 
-from vllm.v1.attention.backend import (AttentionLayer, AttentionType,
-                                       AttentionCGSupport,
-                                       CommonAttentionMetadata)
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.distributed import get_tp_group
 from vllm.v1.attention.backends.mla.common import (
     MLACommonBackend,
     MLACommonDecodeMetadata,
@@ -32,9 +28,18 @@ from vllm.v1.attention.backends.mla.common import (
     MLACommonBaseImpl,
     QueryLenSupport,
 )
+from vllm.v1.attention.backend import (AttentionLayer, AttentionType,
+                                       AttentionCGSupport,
+                                       CommonAttentionMetadata)
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from omni_npu.attention.backends.utils import register_attention_backend, SPManager, paged_cache
+from omni_npu.attention.backends.utils import (
+    register_attention_backend,
+    _maybe_padded_raw_tensor_to_strided_caches,
+    SPManager,
+    paged_cache
+)
 from omni_npu.model_config.config_loader.loader import model_extra_config
 
 
@@ -61,24 +66,66 @@ class NPUDSABackend(MLACommonBackend):
         return NPUDSAImpl
 
     @staticmethod
+    def _reshape_kv_cache_noncontiguous(
+        raw_tensor: torch.Tensor,
+        num_blocks: int,
+        kv_cache_spec: "DSAAttentionSpec",
+    ) -> tuple[torch.Tensor, ...]:
+        if kv_cache_spec.cache_dtype_str == "fp8_ds_mla":
+            shapes = ( (656,), (132,) )
+            dtypes = (torch.fp8, torch.int8)  # TODO: replace fp8 with float8_e4m3fn or float8_e5m2
+        elif kv_cache_spec.cache_dtype_str == "int8_ds_mla":
+            shapes = ( (656,), (130,) )
+            dtypes = (torch.int8, torch.int8)
+        elif kv_cache_spec.cache_dtype_str == "hif8_ds_mla":
+            shapes = ( (656,), (128,), (1,))
+            dtypes = (torch.uint8, torch.uint8, torch.float32)
+        else:
+            shapes = ( (576,), (128,) )
+            dtypes = (torch.bfloat16, torch.bfloat16)
+
+        return _maybe_padded_raw_tensor_to_strided_caches(
+            raw_tensor,
+            num_blocks=num_blocks,
+            block_size=kv_cache_spec.block_size,
+            shapes=shapes,
+            dtypes=dtypes,
+            page_size_bytes=kv_cache_spec.page_size_bytes,
+        )
+
+    @staticmethod
     def reshape_kv_cache(
         raw_tensor: torch.Tensor,
         num_blocks: int,
         kv_cache_spec: AttentionSpec,
     ) -> Tuple[torch.Tensor, ...]:
-        kv_config = get_current_vllm_config().kv_transfer_config
-        is_prefill = kv_config is None or kv_config.kv_role != "kv_consumer"
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            return NPUDSABackend._reshape_kv_cache_noncontiguous(
+                raw_tensor,
+                num_blocks,
+                kv_cache_spec,
+            )
+        vllm_config = get_current_vllm_config()
+        if getattr(vllm_config, "kv_transfer_config", None) is not None:
+            is_prefill = (vllm_config.kv_transfer_config.kv_role != "kv_consumer")
+        else:
+            is_prefill = False
+        cache_dtype_str = vllm_config.cache_config.cache_dtype
         block_size = kv_cache_spec.block_size
         dtype = kv_cache_spec.dtype
         raw_tensor = raw_tensor.view(dtype=dtype)
-
-        shapes = [(num_blocks, block_size, 1, 512), (num_blocks, block_size, 1, 64), (num_blocks, block_size, 1, 128)]
+        if cache_dtype_str == 'hif8_ds_mla':
+            shapes = [(num_blocks, block_size, 1, 656), (num_blocks, block_size, 1, 128), (num_blocks, block_size, 1, 4)]
+            dtypes = [dtype, dtype, torch.float32]
+        else:
+            shapes = [(num_blocks, block_size, 1, 512), (num_blocks, block_size, 1, 64), (num_blocks, block_size, 1, 128)]
+            dtypes = [dtype, dtype, dtype]
         sizes = [math.prod(shape) for shape in shapes]
         if raw_tensor.numel() != sum(sizes):
             raise RuntimeError(f"Raw tensor has {raw_tensor.numel()} elements, while"
                                f" the expected sizes for KV cache are {sizes}.")
         tensors = torch.split(raw_tensor, sizes)
-        return tuple(t.view(shape) for t, shape in zip(tensors, shapes))
+        return tuple(t.view(shape).view(dt) for t, shape, dt in zip(tensors, shapes, dtypes))
 
 
 @dataclass
@@ -160,18 +207,20 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
         if metadata.decode is not None and self.vllm_config.kv_transfer_config is not None:
             # for pd-mixed, TP is used, no need to use mc2_mask
             metadata.decode.mc2_mask = self._generate_activate_mask(metadata.num_actual_tokens)
-            metadata.slot_mapping = self._align_slot_mapping(metadata.slot_mapping, self.vllm_config.scheduler_config.max_num_seqs)
 
         if metadata.prefill is not None:
-            metadata.prefill.query_cumlens = torch.cumsum(metadata.prefill.query_start_loc[1:] - metadata.prefill.query_start_loc[:-1], dim=0)
+            metadata.prefill.query_cumlens = torch.cumsum(metadata.prefill.query_start_loc[1:] - metadata.prefill.query_start_loc[:-1], dim=0, dtype=torch.int32)
             metadata.prefill.seq_lens = common_attn_metadata.seq_lens[-metadata.prefill.query_cumlens.shape[0]:]
 
             if model_extra_config.parall_config.ena_seq_parallel:
                 prefill = metadata.prefill
+                mome_kernel_width = getattr(self.vllm_config.model_config.hf_config, "router_sliding_window", 0)
                 prefill.sp_manager = SPManager.init_cp(
                     sp_group=get_tp_group(),
                     cumlens=prefill.query_start_loc, # [B + 1]
+                    block_table_ref=prefill.block_table,
                     table_size=prefill.block_table.size(1),
+                    mome_kernel_width=mome_kernel_width,
                 )
                 prefill.cache_fn = paged_cache(
                     metadata.slot_mapping,
@@ -184,13 +233,6 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
         self.mc2_mask.fill_(False)
         self.mc2_mask[:actual_seqs_num].fill_(True)
         return self.mc2_mask
-
-    def _align_slot_mapping(self, slot_mapping: torch.Tensor, num_reqs) -> torch.Tensor:
-        num_tokens_padded = num_reqs * self.uniform_decode_query_len
-        slot_mapping_numel = slot_mapping.numel()
-        if slot_mapping_numel < num_tokens_padded:
-            slot_mapping = torch.nn.functional.pad(slot_mapping, (0, num_tokens_padded - slot_mapping_numel), value=PAD_SLOT_ID)
-        return slot_mapping
 
 
 class NPUDSAImpl(MLACommonBaseImpl[NPUDSAMetadata]):

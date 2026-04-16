@@ -46,7 +46,7 @@ from vllm.model_executor.models.utils import (
 
 from omni_npu.v1.layers.fused_mlp.layer import FusedMLP
 from omni_npu.layers.fused_moe.layer import NPUSharedFusedMoE
-from omni_npu.attention.backends.utils  import SPManager
+from omni_npu.attention.backends.utils import SPManager
 from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
 from omni_npu.v1.layers.attention.npu_dsa import NPUDeepseekSparseAttention
 from omni_npu.v1.layers.vocab_parallel_embedding import (
@@ -336,7 +336,7 @@ class DeepseekV2Model(nn.Module):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        return self.embed_tokens(input_ids, enable_scatter=model_extra_config.parall_config.ena_seq_parallel)
 
     def forward(
         self,

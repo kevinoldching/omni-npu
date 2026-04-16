@@ -141,19 +141,12 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         self.assertTrue(torch.all(mask[:5]))
         self.assertTrue(torch.all(~mask[5:]))
 
-    def test_align_slot_mapping_pads_to_num_reqs_times_query_len(self):
+    def test_generate_activate_mask_reuses_builder_buffer(self):
         b = self._new_builder_minimal()
-        b.uniform_decode_query_len = 3
-        num_reqs = 4
-        target = num_reqs * b.uniform_decode_query_len  # 12
-
-        slot_mapping = torch.tensor([1, 2, 3], dtype=torch.long)
-        with patch.object(mla_mod, "PAD_SLOT_ID", 999, create=True):
-            out = b._align_slot_mapping(slot_mapping, num_reqs=num_reqs)
-
-        self.assertEqual(out.numel(), target)
-        self.assertTrue(torch.equal(out[:3], slot_mapping))
-        self.assertTrue(torch.all(out[3:] == 999))
+        mask = b._generate_activate_mask(actual_seqs_num=3)
+        self.assertIs(mask, b.mc2_mask)
+        self.assertTrue(torch.equal(mask[:3], torch.tensor([True, True, True])))
+        self.assertTrue(torch.equal(mask[3:8], torch.tensor([False, False, False, False, False])))
 
     def test_build_prefill_populates_seq_lens_and_query_cumlens(self):
         b = self._new_builder_minimal()
@@ -184,7 +177,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         self.assertTrue(torch.equal(out.prefill.seq_lens, torch.tensor([2, 3], dtype=torch.long)))
         self.assertTrue(torch.equal(out.prefill.query_cumlens, torch.tensor([2, 5], dtype=torch.long)))
 
-    def test_build_decode_aligns_slot_mapping_with_max_num_seqs(self):
+    def test_build_decode_sets_mc2_mask_without_aligning_slot_mapping(self):
         b = self._new_builder_minimal()
         b.vllm_config.kv_transfer_config = object()
         b.vllm_config.scheduler_config.max_num_seqs = 16
@@ -211,11 +204,6 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             [True] * 12 + [False] * 4,
             dtype=torch.bool,
         )
-        aligned_slot_mapping = torch.tensor(
-            [1, 2, 3] + [999] * 13,
-            dtype=torch.long,
-        )
-
         with patch.object(
             mla_mod.MLACommonMetadataBuilder,
             "build",
@@ -225,12 +213,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
                 b,
                 "_generate_activate_mask",
                 return_value=fake_mask,
-            ) as mock_gen_mask, \
-            patch.object(
-                b,
-                "_align_slot_mapping",
-                return_value=aligned_slot_mapping,
-            ) as mock_align:
+            ) as mock_gen_mask:
 
             out = b.build(
                 common_prefix_len=0,
@@ -242,14 +225,8 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         mock_super_build.assert_called_once()
         mock_gen_mask.assert_called_once_with(12)
 
-        mock_align.assert_called_once()
-        args, kwargs = mock_align.call_args
-        self.assertEqual(kwargs, {})
-        self.assertEqual(args[1], 16)
-        self.assertTrue(torch.equal(args[0], orig_slot_mapping))
-
         self.assertIs(fake_meta.decode.mc2_mask, fake_mask)
-        self.assertTrue(torch.equal(fake_meta.slot_mapping, aligned_slot_mapping))
+        self.assertTrue(torch.equal(fake_meta.slot_mapping, orig_slot_mapping))
 
 class TestNPUDSAImplInit(unittest.TestCase):
     def test_init_raises_for_unsupported_features(self):

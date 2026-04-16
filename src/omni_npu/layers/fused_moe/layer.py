@@ -21,6 +21,9 @@ from vllm.model_executor.layers.fused_moe.layer import (
     FusedMoeWeightScaleSupported,
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+    RoutedExpertsCapturer,
+)
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.shared_fused_moe import SharedFusedMoE
@@ -31,6 +34,7 @@ from omni_npu.layers.fused_moe.fused_moe import fused_experts_tp
 from omni_npu.layers.fused_moe.prepare_permute_unpermute_finalize import PreparePermuteResult
 from omni_npu.layers.fused_moe.fused_moe_method_base import NPUFusedMoEMethodBase
 from omni_npu.model_config.config_loader.loader import model_extra_config
+from omni_npu.compilation.acl_graph import set_aclgraph_recapture
 
 torch.npu.config.allow_internal_format = True
 logger = init_logger(__name__)
@@ -130,6 +134,16 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
             e_score_correction_bias=e_score_correction_bias,
         )
 
+        if (
+            getattr(layer, "vllm_config", None) is not None
+            and layer.vllm_config.model_config is not None
+            and getattr(layer.vllm_config.model_config, "enable_return_routed_experts", False)
+        ):
+            # In dummy/profile runs the capturer may not be initialized yet.
+            capturer = RoutedExpertsCapturer.get_instance()
+            if capturer is not None:
+                capturer.capture(layer_id=layer.layer_id, topk_ids=topk_ids)
+
         prepare_permute_result = self.apply_prepare_permute(
             strategy_impl, layer, x_slice, topk_ids
         )
@@ -191,11 +205,17 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
         super().process_weights_after_loading(layer)
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2).contiguous()
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2).contiguous()
-        current_method = multiprocessing.get_start_method()
-        multiprocessing.set_start_method('spawn', force=True)
-        layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 29)
-        layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, 29)
-        multiprocessing.set_start_method(current_method, force=True)
+        if model_extra_config.operator_opt_config.gmm_nz:
+            current_method = multiprocessing.get_start_method()
+            multiprocessing.set_start_method('spawn', force=True)
+            layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, torch_npu.Format.FRACTAL_NZ)
+            layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, torch_npu.Format.FRACTAL_NZ)
+            multiprocessing.set_start_method(current_method, force=True)
+            opt_raw = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") # bytes
+            allow_internal_format = opt_raw.strip().lower() == b"enable"
+            if allow_internal_format:
+                set_weight_attrs(layer.w13_weight, {"is_weight_nz": True})
+                set_weight_attrs(layer.w2_weight, {"is_weight_nz": True})
         set_weight_attrs(layer.w13_weight, {"is_weight_transposed": True})
         set_weight_attrs(layer.w2_weight, {"is_weight_transposed": True})
 
@@ -253,9 +273,16 @@ class NPUFusedMoE(FusedMoE):
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
+        # Some NPU-packed weights are kept transposed in memory for kernels.
+        # Temporarily switch to canonical layout for parent loading logic.
+        if getattr(param, "is_weight_nz", False):
+            param.data = torch_npu.npu_format_cast(param.data, torch_npu.Format.ND)
+        full_load = loaded_weight.ndim == 3
+        is_weight_transposed = getattr(param, "is_weight_transposed", False)
 
-        self._transpose_if_needed(param)
-        full_load = loaded_weight.dim() == FULL_LOAD_WEIGHT_NDIM
+        if is_weight_transposed:
+            param.data = param.data.transpose(1, 2)
+            
         if "bias" in weight_name or "int4_scale" in weight_name:
             shard_dim = 0 if "bias" in weight_name else 1
             quant_method = getattr(param, "quant_method", None)
@@ -283,14 +310,14 @@ class NPUFusedMoE(FusedMoE):
                 expert_id=expert_id,
                 return_success=return_success,
             )
-        self._transpose_if_needed(param)
 
-        return result
-
-    def _transpose_if_needed(self, param):
-        if getattr(param, "is_weight_transposed", False):
+        if is_weight_transposed:
             param.data = param.data.transpose(1, 2)
-
+        if getattr(param, "is_weight_nz", False):
+            param.data = torch_npu.npu_format_cast(param.data, torch_npu.Format.FRACTAL_NZ)
+            set_aclgraph_recapture(True)
+        return result
+        
     def maybe_all_reduce_tensor_model_parallel(self, final_hidden_states: torch.Tensor):
         """With NPU all-to-all, there is no need to perform all-reduce on final hidden states.
         """

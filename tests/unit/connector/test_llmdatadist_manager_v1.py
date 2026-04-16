@@ -404,8 +404,8 @@ class TestLLMDataDistManager:
         kv_cache_config.kv_cache_groups = [kv_cache_group]
         manager.register_memory(kv_cache, kv_cache_config)
         
-        # Verify the cache was registered
-        assert len(manager.registered_kv_caches) == 2
+        # New unzip/register behavior groups same-shape tensors into one cache desc.
+        assert len(manager.registered_kv_caches) == 1
 
     def test_register_memory_duplicate_call(self, mock_vllm_config, mock_llm_datadist, mock_world_group):
         manager = LLMDataDistManager(mock_vllm_config, "127.0.0.1", 8000)
@@ -444,13 +444,18 @@ class TestHelper:
         "kv_caches,expect_len",
         [
             ({"layer.0": torch.zeros(1)}, 1),
-            ({"layer.0": (torch.zeros(1), torch.ones(1))}, 2),
+            ({"layer.0": (torch.zeros(1), torch.ones(1))}, 1),
         ],
     )
     def test_unzip_kv_cache_dict_basic(self, kv_caches, expect_len):
         out = unzip_kv_cache_dict(kv_caches)
         assert len(out) == expect_len
-        assert out[0][0] in kv_caches["layer.0"] if isinstance(kv_caches["layer.0"], tuple) else out[0][0] == kv_caches["layer.0"]
+        if isinstance(kv_caches["layer.0"], tuple):
+            assert len(out[0]) == 2
+            assert out[0][0] in kv_caches["layer.0"]
+            assert out[0][1] in kv_caches["layer.0"]
+        else:
+            assert out[0][0] == kv_caches["layer.0"]
 
 
     def test_unzip_kv_cache_dict_not_implemented(self):
@@ -458,8 +463,9 @@ class TestHelper:
             "layer.0": torch.zeros(1),
             "layer.dup.0": torch.ones(1),
         }
-        with pytest.raises(NotImplementedError):
-            unzip_kv_cache_dict(kv_caches)
+        out = unzip_kv_cache_dict(kv_caches)
+        assert len(out) == 1
+        assert len(out[0]) == 2
 
 
     @pytest.mark.parametrize(

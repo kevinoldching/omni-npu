@@ -55,8 +55,10 @@ def load_model_extra_config(model_config, vllm_config, scheduler_config):
         hardware_platform = "A2"
     elif device_name.startswith("Ascend910"):
         hardware_platform = "A3"
+    elif device_name.startswith("Ascend950"):
+        hardware_platform = "A5"
     else:
-        raise ValueError(f"Unsupported device: {device_name}. Only Ascend910/Ascend910B are supported.")
+        raise ValueError(f"Unsupported device: {device_name}. Only Ascend910/Ascend910B/Ascend950 are supported.")
     
     update_task_config(
         model_name = model_name,
@@ -101,13 +103,17 @@ class ModelParallelConfig:
     input_split: bool = False
     ena_seq_parallel: bool = False # 模型内，全局序列并行（tp切分token，对齐到tp_size，从vocab_embbeding到最后一个layernorm之间）
     ena_context_parallel: bool = False # DSA的序列并行，依赖ena_seq_parallel开启
+    enable_flashcomm2: bool = False
 
+ 
 @dataclass
 class ModelOperatorOptConfig:
     enable_kv_rmsnorm_rope_cache: bool = False
+    enable_prefill_mla_absorb_pa: bool = False
     kv_nz: bool = True
+    gmm_nz: bool = True
     moe_multi_stream_tune: bool = False
-    unquant_bmm_nz: bool = False
+    unquant_bmm_nz: bool = True
     decode_moe_dispatch_combine: bool = False
     enable_super_kernel: bool = False
     enable_mlaprolog: bool = False
@@ -124,9 +130,9 @@ class ModelOperatorOptConfig:
     enable_round_pipeline_comm: bool = False
     enable_pipeline_comm: bool = False
     use_omni_cache: bool = False
-    enable_dsa: bool=True
 
     omni_disable_npu_add_rms_norm: bool = False
+    use_noncontiguous_kv: bool = False
     merge_q_kv_conv: bool = False # 是否合并qa_conv和compresskv_conv
     disable_npu_top_k_top_p_sample: bool = False
 
@@ -230,7 +236,7 @@ def parse_hf_config(hf_config):
     else:
         quantization_config = None
 
-    if quantization_config is not None and quantization_config['format'].strip() == 'int-quantized':
+    if quantization_config is not None and quantization_config.get('format', '').strip() == 'int-quantized':
         weights_type = quantization_config["config_groups"]["group_0"]["weights"]["num_bits"]
         if isinstance(weights_type, dict):
             num_bits_values = weights_type.values()
@@ -240,7 +246,7 @@ def parse_hf_config(hf_config):
         if isinstance(input_activations_type, dict):
             num_bits_values = input_activations_type.values()
             input_activations_type = f"{min(num_bits_values)}"
-        
+
         kv_cache_scheme_type = quantization_config["kv_cache_scheme"]
         quant_type = f"w{weights_type}a{input_activations_type}"
         if kv_cache_scheme_type == "Opti-C8":
@@ -250,6 +256,8 @@ def parse_hf_config(hf_config):
             quant_type = f"{quant_type}c{num_bits_values}"
         else:
             quant_type = f"{quant_type}c16"
+    elif quantization_config is not None and quantization_config.get('quant_method', '').strip() == 'hifloat8':
+        quant_type = "hif8"
     else:
         quant_type = "bf16"
 

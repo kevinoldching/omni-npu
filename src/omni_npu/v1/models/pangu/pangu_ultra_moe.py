@@ -9,8 +9,9 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import ParallelConfig, VllmConfig
+from vllm.config import ParallelConfig, VllmConfig, CacheConfig
 from vllm.distributed import (
+    divide,
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -22,13 +23,13 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
-    VocabParallelEmbedding,
-)
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+)
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    MambaStateDtypeCalculator,
+    MambaStateShapeCalculator,
 )
 from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
@@ -46,13 +47,16 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from omni_npu.model_config.config_loader.loader import model_extra_config
+from omni_npu.layers.mhc.npu_mhc import NPUmHC
+from omni_npu.plugin_decorators import post_model_forward_decorator
 from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
 from omni_npu.v1.layers.attention.npu_dsa import NPUDeepseekSparseAttention
-from omni_npu.layers.fused_moe.layer import NPUSharedFusedMoE
 from omni_npu.v1.layers.fused_mlp.layer import FusedMLP
-from omni_npu.v1.layers.vocab_parallel_embedding import NPUVocabParallelEmbedding
-from omni_npu.model_config.config_loader.loader import model_extra_config
-from omni_models.models.pangu.openpangu import OpenPanguMLAAttention, mHCModule
+from omni_npu.v1.layers.vocab_parallel_embedding import (
+    NPUParallelLMHead,
+    NPUVocabParallelEmbedding,
+)
 
 
 def check_ffn_act_fn(act_fn: str) -> None:
@@ -171,7 +175,7 @@ class OpenPanguMoE(nn.Module):
         else:
             self.shared_experts = None
 
-        if config.model_type == "openpangu_v2":
+        if config.model_type == "openpangu_v2" or config.model_type == "openpangu_mtp":
             self.experts = SharedFusedMoE(
                 shared_experts=self.shared_experts,
                 gate=self.gate,
@@ -197,7 +201,6 @@ class OpenPanguMoE(nn.Module):
         else:
             self.experts = SharedFusedMoE(
                 shared_experts=self.shared_experts,
-                gate=self.gate,
                 num_experts=config.n_routed_experts,
                 top_k=config.num_experts_per_tok,
                 hidden_size=config.hidden_size,
@@ -279,6 +282,7 @@ class OpenPanguDecoderLayer(nn.Module):
             attn_cls = NPUDeepseekSparseAttention
         else:
             attn_cls = NPUDeepseekMLAAttention
+
         self.self_attn = attn_cls(
             vllm_config=vllm_config,
             config=config,
@@ -337,12 +341,14 @@ class OpenPanguDecoderLayer(nn.Module):
         block_post_layernorm_hidden_size = config.hidden_size
         self.use_mhc = getattr(config, "use_mhc", False)
         if self.use_mhc:
-            self.attn_mhc_module = mHCModule(
+            self.attn_mhc_module = NPUmHC(
                 config=config,
+                pre_only=False,
                 prefix=f"{prefix}.attn_mhc_module",
             )
-            self.mlp_mhc_module = mHCModule(
+            self.mlp_mhc_module = NPUmHC(
                 config=config,
+                pre_only=False,
                 prefix=f"{prefix}.mlp_mhc_module",
             )
             block_post_layernorm_hidden_size *= getattr(config, "mhc_num_stream", 4)
@@ -401,25 +407,24 @@ class OpenPanguDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
     ) -> torch.Tensor:
         residual = hidden_states
-        hidden_states, h_post, h_res = self.attn_mhc_module.hc_pre(hidden_states)
+        hidden_states, h_post, h_res = self.attn_mhc_module.mhc_pre(hidden_states)
         hidden_states = self.input_layernorm(hidden_states)
-        
         hidden_states = self.self_attn(hidden_states, cos, sin)
         if self.sandwich_norm:
             hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.attn_mhc_module.hc_post(hidden_states, residual, h_post, h_res)
+        h_res = self.attn_mhc_module.mhc_sinkhorn(h_res)
+        hidden_states = self.attn_mhc_module.mhc_post(hidden_states, h_post, residual, h_res)
         
         residual = hidden_states
-        hidden_states, h_post, h_res = self.mlp_mhc_module.hc_pre(hidden_states)
+        hidden_states, h_post, h_res = self.mlp_mhc_module.mhc_pre(hidden_states)
 
         hidden_states = self.pre_mlp_layernorm(hidden_states)
         # Fully Connected
-        
         hidden_states = self.mlp(hidden_states)
-        
         if self.sandwich_norm:
             hidden_states = self.post_mlp_layernorm(hidden_states)
-        hidden_states = self.mlp_mhc_module.hc_post(hidden_states, residual, h_post, h_res)
+        h_res = self.mlp_mhc_module.mhc_sinkhorn(h_res)
+        hidden_states = self.mlp_mhc_module.mhc_post(hidden_states, h_post, residual, h_res)
         if self.has_block_post_layernorm:
             hidden_states = self.block_post_layernorm(hidden_states)
         
@@ -445,7 +450,7 @@ class OpenPanguModel(nn.Module):
         if get_pp_group().is_first_rank or (
             config.tie_word_embeddings and get_pp_group().is_last_rank
         ):
-            self.embed_tokens = VocabParallelEmbedding(
+            self.embed_tokens = NPUVocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
@@ -470,14 +475,14 @@ class OpenPanguModel(nn.Module):
         self.use_mhc = getattr(config, "use_mhc", False)
         if self.use_mhc:
             self.num_stream = getattr(config, "mhc_num_stream", 4)
-            self.merge_mhc_module = mHCModule(
+            self.merge_mhc_module = NPUmHC(
                 config=config,
-                merge_layer_only_pre=True,
-                prefix=f"{prefix}.attn_mhc_module",
+                pre_only=True,
+                prefix=f"{prefix}.merge_mhc_module",
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        return self.embed_tokens(input_ids, enable_scatter=model_extra_config.parall_config.ena_seq_parallel)
 
     def forward(
         self,
@@ -512,10 +517,13 @@ class OpenPanguModel(nn.Module):
                 {"hidden_states": hidden_states, "residual": residual}
             )
         if self.use_mhc:
-            hidden_states, _, _ = self.merge_mhc_module.hc_pre(hidden_states)
+            hidden_states, _, _ = self.merge_mhc_module.mhc_pre(hidden_states)
             hidden_states = self.norm(hidden_states)
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
+
+        if model_extra_config.parall_config.ena_seq_parallel:
+            hidden_states = tensor_model_parallel_all_gather(hidden_states, dim=0)
         return hidden_states
 
 
@@ -545,7 +553,7 @@ class OpenPanguModelBase(nn.Module, SupportsPP, SupportsLoRA):
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         if get_pp_group().is_last_rank:
-            self.lm_head = ParallelLMHead(
+            self.lm_head = NPUParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
@@ -563,6 +571,7 @@ class OpenPanguModelBase(nn.Module, SupportsPP, SupportsLoRA):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    @post_model_forward_decorator
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -759,7 +768,10 @@ class OpenPanguMoEModel(OpenPanguModelBase, MixtureOfExperts):
                 continue
 
             if "_conv" in remapped_name:
-                remapped_name = remapped_name.replace("_conv", "_conv.merge_conv")
+                if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+                    remapped_name = insert_conv_before(remapped_name)
+                else:
+                    remapped_name = remapped_name.replace("_conv", "_conv.merge_conv")
                 if model_extra_config.operator_opt_config.merge_q_kv_conv and "qa_conv" in remapped_name:
                     merge_conv_name = remapped_name.replace("qa_conv", "merge_conv")
                     if merge_conv_name not in record_conv_name:
@@ -781,9 +793,76 @@ class OpenPanguMoEModel(OpenPanguModelBase, MixtureOfExperts):
             if hasattr(module, "post_weight_load"):
                 module.post_weight_load()
 
+def insert_conv_before(name: str) -> str:
+    parts = name.split('.')
+    for i in range(len(parts) - 1, -1, -1):
+        if '_conv' in parts[i]:
+            parts.insert(i, 'conv')
+            break
+    return '.'.join(parts)
 
 class PanguUltraMoEForCausalLM(OpenPanguMoEModel):
-    pass
+    """
+    Hybrid architecture support (Attention + MOME conv states) for vLLM speculative 
+    decoding and Multi-Token Prediction (MTP) state management.
+
+    Key Functionalities:
+    1. State Synchronization: By setting `is_hybrid` and implementing `get_mamba_state_*` 
+       interfaces, the `GPUModelRunner` can automatically refresh `num_accepted_tokens` 
+       based on rejection-sampler outputs after model execution.
+    2. Memory Alignment: Block-size alignment for hybrid models utilizes 
+       `get_mamba_state_shape_from_config` as a footprint estimate for MambaSpec 
+       (refer to `MomeSpec` on attention layers).
+    3. Hybrid Detection Logic:
+       - If `hf_config.layer_types` exists and contains only "attention", 
+         `ModelConfig.is_hybrid` defaults to False.
+       - To enable hybrid features, use HF overrides to add non-attention markers 
+         or adjust `layer_types` accordingly.
+    """
+
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[torch.dtype, torch.dtype]:
+        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+            vllm_config.model_config.dtype,
+            vllm_config.cache_config.mamba_cache_dtype,
+        )
+
+    @classmethod
+    def get_mamba_state_shape_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+
+        hf = vllm_config.model_config.hf_text_config
+        tp = vllm_config.parallel_config.tensor_parallel_size
+        num_spec = (
+            vllm_config.speculative_config.num_speculative_tokens
+            if vllm_config.speculative_config
+            else 0
+        )
+
+        if not getattr(hf, "use_mome", False):
+            conv_shape = MambaStateShapeCalculator.short_conv_state_shape(
+                tp, divide(hf.hidden_size, tp), 2
+            )[0]
+            temporal_shape = (1, 1, 1)
+            return (conv_shape, temporal_shape)
+
+        kernel = int(getattr(hf, "router_sliding_window", 0) or 2)
+        state_len = kernel - 1 + num_spec
+        q_dim = getattr(hf, "q_lora_rank", hf.hidden_size)
+        kv_dim = hf.kv_lora_rank
+        o_dim = hf.num_attention_heads * hf.v_head_dim
+        combined = q_dim + kv_dim + o_dim
+        conv_shape = (state_len, divide(combined, tp))
+        temporal_shape = (
+            divide(hf.num_attention_heads, tp),
+            hf.v_head_dim,
+            1,
+        )
+        return (conv_shape, temporal_shape)
 
 
 def get_spec_layer_idx_from_weight_name(

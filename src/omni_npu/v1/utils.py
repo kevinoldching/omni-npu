@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+
+import functools
 from contextlib import contextmanager, nullcontext
 from typing import Optional
 
 import torch
+import torch_npu
 
 ACL_FORMAT_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
@@ -11,6 +14,12 @@ _current_stream = None
 
 _OMNI_STREAM = {}
 _OMNI_EVENT = {}
+
+
+@functools.lru_cache(maxsize=1)
+def on_ascend950() -> bool:
+    """Check if the device is an Ascend950 (A5) device."""
+    return torch_npu.npu.get_device_name(0).startswith("Ascend950")
 
 
 def get_nth_last_sep_pos(s: str, sep: str = '.', n: int = 2) -> int:

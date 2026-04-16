@@ -50,6 +50,9 @@ class DSAAttentionSpec(FullAttentionSpec):
         elif self.cache_dtype_str == "int8_ds_mla":
             # Quant case: 512 int8 + 64 bf16 + 4 fp32 + 128 int8 + 1 bf16
             return self.block_size * (656 + 128 + 2)
+        elif self.cache_dtype_str == "hif8_ds_mla":
+            # HiF8 with scale: 656 bytes KV data + 128 bytes indexer + 4 bytes fp32 scale
+            return self.block_size * (656 + 128 + 4)
         # Non-quant case: standard attention format
         return (
             self.block_size
@@ -79,9 +82,6 @@ class DSAAttentionSpec(FullAttentionSpec):
         return merged_spec
 
     def __post_init__(self):
-        assert self.page_size_padded is None, (
-            f"For DSAAttentionSpec, page size should not be padded, but got {self.page_size_padded}."
-        )
         assert self.sliding_window is None, (
             f"For DSAAttentionSpec, sliding window should not be enabled, but got {self.sliding_window}."
         )
@@ -92,6 +92,7 @@ class DSAAttentionSpec(FullAttentionSpec):
 
 @dataclass(frozen=True, kw_only=True)
 class ShareKVSlidingWindowSpec(SlidingWindowSpec):
+
     """
     A variant of SlidingWindowSpec that shares key and value in
     underlying storage, e.g., MLA and MQA.
@@ -138,14 +139,13 @@ class MomeSpec(MambaSpec):
         return page_size
 
     def max_memory_usage_bytes(self, vllm_config) -> int:
-        max_model_len = vllm_config.model_config.max_model_len
-        return cdiv(max_model_len, self.block_size) * self.page_size_bytes
+        return cdiv(self.num_total_tokens, self.block_size) * self.page_size_bytes
 
     def __post_init__(self):
         if len(self.shapes) != 3:
-            raise ValueError(f"Mome has three components, but got {len(self.shapes)} shapes.")
+            raise ValueError(f"Mome has 3 components, but got {len(self.shapes)} shapes.")
         if len(self.dtypes) != 3:
-            raise ValueError(f"Mome has three components, but got {len(self.dtypes)} dtypes.")
+            raise ValueError(f"Mome has 3 components, but got {len(self.dtypes)} dtypes.")
         if self.kernel_size <= 0:
             raise ValueError(f"Mome should have positive kernel_size, but got {self.kernel_size}.")
 
@@ -204,12 +204,42 @@ class UniformTypeKVCacheSpecsPatch(VLLMPatch):
                 f"Unsupported KV cache spec type: {type(one_spec)}"
             )
 
+from typing_extensions import Self
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
+@dataclass(frozen=True)
+class SinkMLAAttentionSpec(MLAAttentionSpec):
+    sink_len: int = 0
+
+    @classmethod
+    def merge(cls, specs: list[Self]) -> Self:
+        assert all(isinstance(spec, MLAAttentionSpec) for spec in specs), (
+            "All attention layers in the same KV cache group must be MLAAttentionSpec."
+        )
+        cache_dtype_str_set = set(spec.cache_dtype_str for spec in specs)
+        assert len(cache_dtype_str_set) == 1, (
+            "All attention layers in the same KV cache group must use the same "
+            "quantization method."
+        )
+        head_size_set = set(spec.head_size for spec in specs)
+        assert len(head_size_set) == 1, (
+            "All attention layers in the same KV cache group must use the same head_size."
+        )
+        return cls(
+            block_size=specs[0].block_size,
+            num_kv_heads=specs[0].num_kv_heads,
+            head_size=specs[0].head_size,
+            dtype=specs[0].dtype,
+            page_size_padded=specs[0].page_size_padded,
+            cache_dtype_str=cache_dtype_str_set.pop(),
+            sink_len=specs[0].sink_len,
+        )
 
 @register_patch("PanguNewKVCacheSpecsPatch", kv_cache_interface)
 class PanguNewKVCacheSpecsPatch(VLLMPatch):
     """Patch to add new kv cache specs."""
 
-    _attr_names_to_apply = ["DSAAttentionSpec", "ShareKVSlidingWindowSpec", "MomeSpec"]
+    _attr_names_to_apply = ["DSAAttentionSpec", "ShareKVSlidingWindowSpec", "MomeSpec","SinkMLAAttentionSpec"]
     DSAAttentionSpec = DSAAttentionSpec
     ShareKVSlidingWindowSpec = ShareKVSlidingWindowSpec
     MomeSpec = MomeSpec
+    SinkMLAAttentionSpec = SinkMLAAttentionSpec

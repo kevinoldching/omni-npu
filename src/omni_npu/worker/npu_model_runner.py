@@ -93,12 +93,10 @@ class NPUModelRunner(GPUModelRunner):
                 self.drafter.batch_desc = None
                 self.drafter.target_model_cuda_graph_mode = None
 
-        # NOTE:(runze) query_lens and seq_lens arguments need to be int64 in FIA op,
-        # otherwise an implicit conversion would happen which might hurt performance.
-        self.query_start_loc = self._make_buffer(self.max_num_reqs + 1,
-                                                 dtype=torch.int64)
-        self.seq_lens = self._make_buffer(self.max_num_reqs,
-                                          dtype=torch.int64)
+        # Overwrite num_accepted_tokens from GPUModelRunner to make it int32
+        self.num_accepted_tokens = self._make_buffer(
+            self.max_num_reqs, dtype=torch.int32
+        )
 
         # sampled_token_ids is int32 in npu, sampled_token_ids_pinned_cpu should
         # be same dtype to synchronize.
@@ -145,15 +143,9 @@ class NPUModelRunner(GPUModelRunner):
             self.router_sliding_window = 0
         if self.router_sliding_window > 0:
             self.req_cache_map = {self.max_num_reqs + 1: 0}
-            self.cache_slot_id = torch.zeros(self.max_num_reqs, 
+            self.cache_slot_id = torch.zeros(self.max_num_reqs,
                                     dtype=torch.long, device=self.device)
-            self.cache_length = self.router_sliding_window - 1
-            spec_token_num = 0
-            if self.speculative_config:
-                spec_token_num = self.speculative_config.num_speculative_tokens
-            self.cache_capacity = self.cache_length + spec_token_num
-            self.target_indices = torch.arange(self.cache_capacity).repeat(self.max_num_reqs, 1).to(self.device)
-            self.cache_range = torch.arange(self.cache_capacity, device=self.device)
+
         hf_config = vllm_config.model_config.hf_config
         if getattr(hf_config, "use_mhc", False) and hasattr(hf_config, "vision_config"):
             self.inputs_embeds.gpu=self.inputs_embeds.gpu.repeat(1,hf_config.mhc_num_stream)
@@ -171,41 +163,6 @@ class NPUModelRunner(GPUModelRunner):
             self.logits_indices = self._make_buffer(self.max_num_tokens, dtype=torch.int32)
             self.target_logits_indices = self._make_buffer(self.max_num_tokens, dtype=torch.int32)
             self.bonus_logits_indices = self._make_buffer(self.max_num_tokens, dtype=torch.int32)
-
-    def _bookkeeping_sync(
-        self,
-        scheduler_output: "SchedulerOutput",
-        sampler_output: SamplerOutput,
-        logits: torch.Tensor | None,
-        hidden_states: torch.Tensor,
-        num_scheduled_tokens: int,
-        spec_decode_metadata: SpecDecodeMetadata | None,
-    ) -> tuple[
-        dict[str, int],
-        LogprobsLists | None,
-        list[list[int]],
-        dict[str, LogprobsTensors | None],
-        list[str],
-        dict[str, int],
-        list[int],
-    ]:
-        ret = super()._bookkeeping_sync(scheduler_output, sampler_output, logits, hidden_states, num_scheduled_tokens, spec_decode_metadata)
-
-        if spec_decode_metadata and self.router_sliding_window > 0:
-            num_accepted_tokens = (sampler_output.sampled_token_ids != -1).sum(dim=-1)
-            num_reqs = self.input_batch.num_reqs
-            spec_shifts = num_accepted_tokens - 1
-            indices_to_copy = ((self.cache_range.unsqueeze(0) + spec_shifts.unsqueeze(1)) % self.cache_capacity)
-            self.target_indices[:num_reqs].copy_(indices_to_copy)
-            if self.supports_mm_inputs:
-                self.model.language_model.model.layer_cache_lmove(
-                    self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
-            else:
-                self.model.model.layer_cache_lmove(
-                    self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
-            self.drafter.model.model.layer_cache_lmove(
-                self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
-        return ret
 
     def _build_conv_context(self, dummy:bool = False):
         forward_context = get_forward_context()
@@ -353,56 +310,66 @@ class NPUModelRunner(GPUModelRunner):
         kernel_block_sizes: list[int],
     ) -> dict[str, torch.Tensor]:
         kv_caches: dict[str, torch.Tensor] = {}
-        has_attn, has_mamba = False, False
+        has_tensor, has_tuple = False, False
         for group in self._kv_cache_spec_attn_group_iterator():
             kv_cache_spec = group.kv_cache_spec
             attn_backend = group.backend
             for layer_name in group.layer_names:
                 if layer_name in self.runner_only_attn_layers:
                     continue
-                if isinstance(kv_cache_spec, MambaSpec):
-                    # Original page_size is padded, the actual applied size is the real required one,
-                    # refer to get_kv_cache_config_from_groups in KVCacheUtilsPatch.
-                    kv_cache_spec = replace(kv_cache_spec, page_size_padded=None)
                 raw_tensor = kv_cache_raw_tensors[layer_name]
-                assert raw_tensor.numel() % kv_cache_spec.page_size_bytes == 0
+                assert raw_tensor.numel() % kv_cache_spec.page_size_bytes == 0, \
+                    f"{kv_cache_spec=}, {raw_tensor.numel()=}, {kv_cache_spec.page_size_bytes=}"
                 num_blocks = (raw_tensor.numel() //
                               kv_cache_spec.page_size_bytes)
-                if isinstance(kv_cache_spec, AttentionSpec):
-                    has_attn = True
-                    kwargs = {}
-                    kv_cache_tensors = attn_backend.reshape_kv_cache(
-                        raw_tensor,
-                        num_blocks,
-                        kv_cache_spec,
-                        **kwargs,
-                    )
-                    kv_caches[layer_name] = kv_cache_tensors
-                elif isinstance(kv_cache_spec, MambaSpec):
-                    state_tensors = []
-                    offset = 0
-                    for shape, dtype in zip(kv_cache_spec.shapes, kv_cache_spec.dtypes):
-                        dtype_size = get_dtype_size(dtype)
-                        target_shape = (num_blocks, *shape)
-
-                        # Make contiguous tensor
-                        size_bytes = np.prod(target_shape) * dtype_size
-                        final_tensor = raw_tensor[offset:offset + size_bytes].view(dtype).view(target_shape)
-                        offset += size_bytes
-                        assert final_tensor.is_contiguous()
-                        state_tensors.append(final_tensor)
-
-                    kv_caches[layer_name] = tuple(state_tensors)
+                kwargs = {}
+                kv_cache_tensors = attn_backend.reshape_kv_cache(
+                    raw_tensor,
+                    num_blocks,
+                    kv_cache_spec,
+                    **kwargs,
+                )
+                if isinstance(kv_cache_tensors, torch.Tensor) and kv_cache_tensors.is_contiguous():
+                    has_tensor = True
+                elif isinstance(kv_cache_tensors, tuple) and len(kv_cache_tensors) > 1:
+                    has_tuple = True
                 else:
-                    raise NotImplementedError
-        # NPU kernels need contiguous layout
-        if has_attn and has_mamba:
+                    raise RuntimeError(
+                        f"Invalid case! Cache shouldn't be non-contiguous Tensor or single-element tuple."
+                    )
+                kv_caches[layer_name] = kv_cache_tensors
+
+        if has_tensor and has_tuple:
             self._update_hybrid_attention_mamba_layout(kv_caches)
 
         return kv_caches
 
+    def _update_hybrid_attention_mamba_layout(
+        self, kv_caches: dict[str, Union[torch.Tensor, tuple[torch.Tensor, ...]]]
+    ) -> None:
+        for group in self._kv_cache_spec_attn_group_iterator():
+            kv_cache_spec = group.kv_cache_spec
+            for layer_name in group.layer_names:
+                kv_cache = kv_caches[layer_name]
+                if (
+                    isinstance(kv_cache_spec, AttentionSpec)
+                    and isinstance(kv_cache, torch.Tensor)
+                    and kv_cache.shape[0] == 2
+                ):
+                    assert kv_cache.shape[1] != 2, (
+                        "Fail to determine whether the layout is "
+                        "(2, num_blocks, ...) or (num_blocks, 2, ...) for "
+                        f"a tensor of shape {kv_cache.shape}"
+                    )
+                    hidden_size = kv_cache.shape[2:].numel()
+                    kv_cache.as_strided_(
+                        size=kv_cache.shape,
+                        stride=(hidden_size, 2 * hidden_size, *kv_cache.stride()[2:]),
+                    )
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        if self.vllm_config.model_config.use_mla and hasattr(self.vllm_config.model_config.hf_config, "index_topk"):
+        is_pangu_hybrid = 'pangu_v2_hybrid' in os.getenv("OMNI_NPU_PATCHES_DIR", "")
+        if not is_pangu_hybrid and self.vllm_config.model_config.use_mla and hasattr(self.vllm_config.model_config.hf_config, "index_topk"):
             indexer_head_size = self.vllm_config.model_config.hf_config.index_head_dim
             kv_cache_spec: dict[str, KVCacheSpec] = {}
             layer_type = cast(type[Any], AttentionLayerBase)
@@ -412,15 +379,32 @@ class NPUModelRunner(GPUModelRunner):
                 is_dsa = not hasattr(config, "dsa_layers") or extract_layer_index(layer_name) in config.dsa_layers
                 head_size = (attn_module.head_size if hasattr(attn_module, 'head_size') else attn_module.head_dim) + \
                     (indexer_head_size if is_dsa else 0)
-                if not getattr(attn_module, 'sink_len', 0):
+                if is_dsa and self.vllm_config.cache_config.cache_dtype in ["hif8_ds_mla"]:
+                    # In the "HiF8 with scale" format, each token's KV cache is 656 Bytes
+                    # reference vllm/vllm/v1/attention/backends/mla/flashmla_sparse.py
+                    kv_cache_spec[layer_name] = MLAAttentionSpec(
+                        block_size=self.vllm_config.cache_config.block_size,
+                        num_kv_heads=1,
+                        head_size=656 + indexer_head_size + 4, # 4 bytes for one fp32 scale
+                        dtype=kv_cache_dtype_str_to_dtype(self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config),
+                        cache_dtype_str=self.vllm_config.cache_config.cache_dtype,
+                    )
+                elif not getattr(attn_module, 'sink_len', 0):
                     if int(os.getenv("ENABLE_OMNI_CACHE", "0")) and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer":
                         head_size = indexer_head_size
+                    # hif8_ds_mla kv quantization is only applied to DSA layers
+                    if self.vllm_config.cache_config.cache_dtype in ["hif8_ds_mla"] and not is_dsa:
+                        kv_dtype = kv_cache_dtype_str_to_dtype("auto", self.vllm_config.model_config)
+                        kv_dtype_str = "auto"
+                    else:  # keep original specified dtype
+                        kv_dtype = kv_cache_dtype_str_to_dtype(self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config)
+                        kv_dtype_str = self.vllm_config.cache_config.cache_dtype
                     kv_cache_spec[layer_name] = MLAAttentionSpec(
                         block_size=self.vllm_config.cache_config.block_size,
                         num_kv_heads=1,
                         head_size=head_size,
-                        dtype=kv_cache_dtype_str_to_dtype(self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config),
-                        cache_dtype_str=self.vllm_config.cache_config.cache_dtype,
+                        dtype=kv_dtype,
+                        cache_dtype_str=kv_dtype_str,
                     )
                 else:
                     from vllm.v1.kv_cache_interface import SinkMLAAttentionSpec
@@ -593,8 +577,9 @@ class NPUModelRunner(GPUModelRunner):
         super().load_model(eep_scale_up)
 
         if hasattr(self.model, "model"):
-            from omni_npu.layers.prefetch import setup_prefetch_for_model
-            setup_prefetch_for_model(self.model.model)
+            prefetch_post_load_hook = getattr(self.model.model, "prefetch_post_load", None)
+            if callable(prefetch_post_load_hook):
+                prefetch_post_load_hook()
 
         if hasattr(self, "drafter") and isinstance(self.drafter, EagleProposer):
             prepare_communication_buffer_for_model(self.drafter.model)
@@ -602,19 +587,13 @@ class NPUModelRunner(GPUModelRunner):
         # wrap the model with full graph wrapper if needed.
         logger.debug(f"<<< {self.compilation_config.cudagraph_mode.has_full_cudagraphs()=}")
         if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
-            self.update_stream: torch.npu.Stream = torch.npu.Stream()
-            self.draft_update_stream: torch.npu.Stream = torch.npu.Stream()
             set_graph_params(self.compilation_config.cudagraph_capture_sizes)
+            self.update_stream: torch.npu.Stream = torch.npu.Stream()
             
             attn_layer_names = set(get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase).keys())
-            drafter_attn_layer_names = list()
-            if (
-                hasattr(self, "drafter")
-                and isinstance(self.drafter, EagleProposer)
-                and hasattr(self.drafter, "attn_layer_names")
-            ):
-                drafter_attn_layer_names = self.drafter.attn_layer_names
-            attn_layer_names = list(attn_layer_names - set(drafter_attn_layer_names))
+            if hasattr(self, "drafter") and isinstance(self.drafter, EagleProposer):
+                attn_layer_names = attn_layer_names - set(self.drafter.attn_layer_names)
+            attn_layer_names = list(attn_layer_names)
 
             self.model = ACLGraphWrapper(self.model.runnable,
                                          self.vllm_config,
@@ -624,14 +603,37 @@ class NPUModelRunner(GPUModelRunner):
                                         )
             logger.debug("<<< Wrapped original model with ACLGraphWrapper")
             if hasattr(self, "drafter") and isinstance(self.drafter, EagleProposer):
-                self.drafter.model = ACLGraphWrapper(
-                    self.drafter.model,
-                    self.vllm_config,
-                    runtime_mode=CUDAGraphMode.FULL,
-                    update_stream=self.draft_update_stream,
-                    attn_layer_names=drafter_attn_layer_names,
-                )
-                logger.debug("<<< Wrapped drafter model with ACLGraphWrapper")
+                n_predict = getattr(self.drafter, "n_predict", 1)
+                if n_predict == 1:
+                    self.draft_update_stream: torch.npu.Stream = torch.npu.Stream()
+                    self.drafter.model = ACLGraphWrapper(
+                        self.drafter.model,
+                        self.vllm_config,
+                        runtime_mode=CUDAGraphMode.FULL,
+                        update_stream=self.draft_update_stream,
+                        attn_layer_names=self.drafter.attn_layer_names,
+                    )
+                    logger.debug("<<< Wrapped drafter model with ACLGraphWrapper")
+                else:
+                    mtp_start_layer_idx = self.drafter.model.config.num_hidden_layers
+                    self.draft_update_stream: torch.npu.Stream = torch.npu.Stream()
+                    
+                    wrapped_layers = dict()
+                    for i in range(n_predict):
+                        mtp_layer_i = mtp_start_layer_idx + i
+                        mtp_layer_i_attn_names = [
+                            item for item in self.drafter.attn_layer_names
+                            if self.drafter.model.get_spec_layer(item) == mtp_layer_i
+                        ]
+                        wrapped_layers[str(mtp_layer_i)] = ACLGraphWrapper(
+                            self.drafter.model.model.layers[str(mtp_layer_i)],
+                            self.vllm_config,
+                            runtime_mode=CUDAGraphMode.FULL,
+                            update_stream=self.draft_update_stream,
+                            attn_layer_names=mtp_layer_i_attn_names,
+                        )
+                    self.drafter.model.model.wrapped_layers = wrapped_layers
+                    logger.debug("<<< Wrapped multi mtp layers of drafter model with ACLGraphWrapper")
 
     def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
         if not (self.speculative_config and self.speculative_config.draft_model_config):
@@ -848,6 +850,8 @@ class NPUModelRunner(GPUModelRunner):
 
             cum_num_tokens, _ = self._get_cumsum_and_arange(num_scheduled_tokens)
             self.query_start_loc.np[1 : num_reqs + 1] = cum_num_tokens
+            #TODO check deepseek model 
+            self.query_start_loc.np[num_reqs + 1 :].fill(cum_num_tokens[-1])
             self.query_start_loc.copy_to_gpu()
 
             pad_attn = cudagraph_runtime_mode == CUDAGraphMode.FULL
@@ -1012,7 +1016,7 @@ class NPUModelRunner(GPUModelRunner):
         input_batch = super().prepare_inputs(scheduler_output, num_tokens_after_padding)
 
         return input_batch
-    
+
     @init_config_decorator
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         super().initialize_kv_cache(kv_cache_config)
@@ -1044,9 +1048,9 @@ class NPUModelRunner(GPUModelRunner):
         sink_kv_cache = getattr(module, "kv_cache")
 
         # populate_sink_kv in SinkAttention retrieves the `virtual_engine` value from `ForwardContext`
-        # but this value is unavailable here. 
+        # but this value is unavailable here.
         # Since `virtual_engine` is defaulted to 0 and will be deprecated, we directly set it to 0 here.
-        self_kv_cache = sink_kv_cache[0] 
+        self_kv_cache = sink_kv_cache[0]
         if self_kv_cache is not None and len(self_kv_cache) > 0:
             populate_sink_kv_method = getattr(module, "populate_sink_kv")
             populate_sink_kv_method(self_kv_cache[0], self_kv_cache[1])

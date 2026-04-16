@@ -119,6 +119,7 @@ def _logic_column_parallel_flash_comm_linear_quant(device, local_rank, world_siz
 
 def _logic_merged_column_parallel_flash_comm_linear(device, local_rank, world_size, dtype):
     from omni_npu.v1.layers.linear import MergedColumnParallelFlashCommLinear
+    from omni_npu.v1.distributed.communication_op_ext import layer_parallel_all_gather
 
     device = torch.device(f"npu:{device}")
     input_size = 6
@@ -163,9 +164,10 @@ def _logic_merged_column_parallel_flash_comm_linear(device, local_rank, world_si
     input_tensor = torch.randn(batch_size, input_size, dtype=dtype, device=device)
     out, out_bias = layer(input_tensor)
 
-    expected = torch.matmul(input_tensor, weight_shard.T) + bias_shard
+    expected_local = layer.quant_method.apply(layer, input_tensor, layer.bias, layer.x_transform, layer.x_dim)
+    expected = layer_parallel_all_gather(expected_local, layer.layer_name_inside_block, "y", dim=1)
     atol, rtol = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 1e-3)
-    assert torch.allclose(out[:,local_rank * 7:(local_rank + 1) * 7], expected, atol=atol, rtol=rtol)
+    assert torch.allclose(out, expected, atol=atol, rtol=rtol)
     assert out_bias is None
 
 def _logic_row_parallel_flash_comm_linear(device, local_rank, world_size, dtype):
@@ -262,6 +264,7 @@ def _logic_row_parallel_flash_comm_linear_rs(device, local_rank, world_size, dty
 
 def _logic_qkv_parallel_flash_comm_linear(device, local_rank, world_size, dtype):
     from omni_npu.v1.layers.linear import QKVParallelFlashCommLinear
+    from omni_npu.v1.distributed.communication_op_ext import layer_parallel_all_gather
 
     device = torch.device(f"npu:{device}")
     hidden_size = 8
@@ -316,14 +319,15 @@ def _logic_qkv_parallel_flash_comm_linear(device, local_rank, world_size, dtype)
     input_tensor = torch.randn(batch_size, hidden_size, dtype=dtype, device=device)
     out, out_bias = layer(input_tensor)
 
-    expected = torch.matmul(input_tensor, weight_shard.T) + bias_shard
+    expected_local = layer.quant_method.apply(layer, input_tensor, layer.bias, layer.x_transform, layer.x_dim)
+    expected = layer_parallel_all_gather(expected_local, layer.layer_name_inside_block, "y", dim=1)
     atol, rtol = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 1e-3)
-    assert torch.allclose(out[:,local_rank*8:(local_rank+1)*8], expected, atol=atol, rtol=rtol)
+    assert torch.allclose(out, expected, atol=atol, rtol=rtol)
     assert out_bias is None
 
 def _logic_qkv_parallel_flash_comm_linear_a2a_4q_4kv(device, local_rank, world_size, dtype):
     from omni_npu.v1.layers.linear import QKVParallelFlashCommLinear
-
+    from omni_npu.v1.distributed.communication_op_ext import layer_parallel_all2all_single
     device = torch.device(f"npu:{device}")
     hidden_size = 8
     head_size = 2
@@ -384,14 +388,15 @@ def _logic_qkv_parallel_flash_comm_linear_a2a_4q_4kv(device, local_rank, world_s
     input_tensor = torch.randn(batch_size, hidden_size, dtype=dtype, device=device)
     out, out_bias = layer(input_tensor)
 
-    expected = torch.matmul(input_tensor, weight_shard.T) + bias_shard
+    expected_local = layer.quant_method.apply(layer, input_tensor, layer.bias, layer.x_transform, layer.x_dim)
+    expected = layer_parallel_all2all_single(expected_local, layer.layer_name_inside_block, "y", dim=1)
     atol, rtol = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 1e-3)
-    final_expected = torch.cat([expected[:,local_rank*12:(local_rank+1)*12], expected[:,local_rank*12:(local_rank+1)*12]], dim=1)
-    assert torch.allclose(out, final_expected, atol=atol, rtol=rtol)
+    assert torch.allclose(out, expected, atol=atol, rtol=rtol)
     assert out_bias is None
 
 def _logic_qkv_parallel_flash_comm_linear_a2a_8q_4kv(device, local_rank, world_size, dtype):
     from omni_npu.v1.layers.linear import QKVParallelFlashCommLinear
+    from omni_npu.v1.distributed.communication_op_ext import layer_parallel_all2all_single
 
     device = torch.device(f"npu:{device}")
     hidden_size = 8
@@ -453,10 +458,10 @@ def _logic_qkv_parallel_flash_comm_linear_a2a_8q_4kv(device, local_rank, world_s
     input_tensor = torch.randn(batch_size, hidden_size, dtype=dtype, device=device)
     out, out_bias = layer(input_tensor)
 
-    expected = torch.matmul(input_tensor, weight_shard.T) + bias_shard
+    expected_local = layer.quant_method.apply(layer, input_tensor, layer.bias, layer.x_transform, layer.x_dim)
+    expected = layer_parallel_all2all_single(expected_local, layer.layer_name_inside_block, "y", dim=1)
     atol, rtol = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 1e-3)
-    final_expected = torch.cat([expected[:,local_rank*16:(local_rank+1)*16], expected[:,local_rank*16:(local_rank+1)*16]], dim=1)
-    assert torch.allclose(out, final_expected, atol=atol, rtol=rtol)
+    assert torch.allclose(out, expected, atol=atol, rtol=rtol)
     assert out_bias is None
 
 def get_test_configs_yag() -> Tuple[Mock, Dict]:
@@ -531,7 +536,7 @@ def test_column_parallel_flash_comm_linear_quant(distributed_worker_pool, dtype,
         config=config
     )
 
-@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_yag())])
+@pytest.mark.parametrize("dtype, config", [(torch.bfloat16, get_test_configs_yag())])
 def test_merged_column_parallel_flash_comm_linear(distributed_worker_pool, dtype, config):
     distributed_worker_pool(
         _logic_merged_column_parallel_flash_comm_linear,
@@ -555,7 +560,7 @@ def test_row_parallel_flash_comm_linear_rs(distributed_worker_pool, dtype, confi
         config=config
     )
 
-@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_yag())])
+@pytest.mark.parametrize("dtype, config", [(torch.bfloat16, get_test_configs_yag())])
 def test_qkv_parallel_flash_comm_linear(distributed_worker_pool, dtype, config):
     distributed_worker_pool(
         _logic_qkv_parallel_flash_comm_linear,
@@ -563,7 +568,7 @@ def test_qkv_parallel_flash_comm_linear(distributed_worker_pool, dtype, config):
         config=config
     )
 
-@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_ya2a())])
+@pytest.mark.parametrize("dtype, config", [(torch.bfloat16, get_test_configs_ya2a())])
 def test_qkv_parallel_flash_comm_linear_a2a_4q_4kv(distributed_worker_pool, dtype, config):
     distributed_worker_pool(
         _logic_qkv_parallel_flash_comm_linear_a2a_4q_4kv,
@@ -571,7 +576,7 @@ def test_qkv_parallel_flash_comm_linear_a2a_4q_4kv(distributed_worker_pool, dtyp
         config=config
     )
 
-@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_ya2a())])
+@pytest.mark.parametrize("dtype, config", [(torch.bfloat16, get_test_configs_ya2a())])
 def test_qkv_parallel_flash_comm_linear_a2a_8q_4kv(distributed_worker_pool, dtype, config):
     distributed_worker_pool(
         _logic_qkv_parallel_flash_comm_linear_a2a_8q_4kv,

@@ -33,6 +33,8 @@ def layer_module(monkeypatch):
         get_device_name=lambda _: "Ascend910C",
         current_stream=lambda: _DummyStream(),
     )
+    torch_npu.Format = SimpleNamespace(FRACTAL_NZ="FRACTAL_NZ", ND="ND")
+    torch_npu._C = SimpleNamespace(_npu_getOption=lambda _key: b"disable")
 
     context_holder = SimpleNamespace(attn_metadata={})
     monkeypatch.setattr(

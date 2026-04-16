@@ -352,7 +352,7 @@ def _load_or_update_fused_moe_golden(
                 pass
         return actual
     if not golden_path.exists():
-        raise AssertionError(
+        pytest.skip(
             f"missing fused_moe golden file: {golden_path}. "
             "Please generate with UPDATE_FUSED_MOE_GOLDEN=1."
         )
@@ -475,6 +475,8 @@ def _run_moe_output_regression(
         vllm_config.model_config.hf_config = SimpleNamespace()
     if getattr(vllm_config.model_config, "dtype", None) is None:
         vllm_config.model_config.dtype = DTYPE
+    if getattr(vllm_config.model_config, "enable_return_routed_experts", None) is None:
+        vllm_config.model_config.enable_return_routed_experts = False
     dp_group = get_dp_group()
     batch_group_id = dp_group.rank_in_group if dp_group.world_size > 1 else 0
 

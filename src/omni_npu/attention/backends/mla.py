@@ -15,13 +15,18 @@ import torch
 import torch_npu
 
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import (AttentionLayer, AttentionType,
-                                       AttentionCGSupport,
-                                       CommonAttentionMetadata)
 from vllm.forward_context import get_forward_context
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.forward_context import get_forward_context
+from vllm.distributed.parallel_state import get_tp_group
+from vllm.v1.attention.backend import (
+    AttentionLayer,
+	AttentionType,
+    AttentionCGSupport,
+    CommonAttentionMetadata
+)
 from vllm.v1.attention.backends.mla.common import (
     MLACommonBackend,
     MLACommonBaseImpl,
@@ -31,22 +36,31 @@ from vllm.v1.attention.backends.mla.common import (
     MLACommonPrefillMetadata,
     QueryLenSupport,
 )
-from vllm.distributed.parallel_state import get_tp_group
-from omni_npu.connector.utils import TP_Convertor
 from vllm.v1.kv_cache_interface import AttentionSpec
-from omni_npu.attention import ops
-from vllm.forward_context import get_forward_context
-from omni_npu.compilation.utils import (
-    capture_multi_fia_graph_size,
-    capture_multi_fia_sink_graph_size,
-)
-from omni_npu.attention.backends.utils import register_attention_backend
 
-import omni_training_custom_ops
-import omni_custom_ops
+from omni_npu.connector.utils import TP_Convertor
+from omni_npu.attention import ops
+from omni_npu.compilation.utils import (
+    capture_graph_task,
+    OP_FIA_V1,
+    OP_FIA_SINK,
+)
+from omni_npu.attention.backends.utils import register_attention_backend, _maybe_padded_raw_tensor_to_strided_caches
+from omni_npu.model_config.config_loader.loader import model_extra_config
+
+try:
+    import omni_training_custom_ops
+except:
+    logger.warning_once("Failed to import omni_training_custom_ops")
+try:
+    import omni_custom_ops
+except:
+    logger.warning_once("Failed to import omni_custom_ops")
 
 
 logger = init_logger(__name__)
+
+
 NPUMLA = "NPUMLA"
 
 
@@ -69,11 +83,32 @@ class NPUMLABackend(MLACommonBackend):
         return NPUMLAImpl
 
     @staticmethod
+    def _reshape_kv_cache_noncontiguous(
+        raw_tensor: torch.Tensor,
+        num_blocks: int,
+        kv_cache_spec: AttentionSpec,
+    ) -> Tuple[torch.Tensor, ...]:
+        return _maybe_padded_raw_tensor_to_strided_caches(
+            raw_tensor,
+            num_blocks=num_blocks,
+            block_size=kv_cache_spec.block_size,
+            shapes=( (512,), (64,) ),
+            dtypes=(kv_cache_spec.dtype,) * 2,
+            page_size_bytes=kv_cache_spec.page_size_bytes,
+        )
+
+    @staticmethod
     def reshape_kv_cache(
         raw_tensor: torch.Tensor,
         num_blocks: int,
         kv_cache_spec: AttentionSpec,
     ) -> Tuple[torch.Tensor, ...]:
+        if model_extra_config.operator_opt_config.use_noncontiguous_kv:
+            return NPUMLABackend._reshape_kv_cache_noncontiguous(
+                raw_tensor,
+                num_blocks,
+                kv_cache_spec,
+            )
         block_size = kv_cache_spec.block_size
         dtype = kv_cache_spec.dtype
         raw_tensor = raw_tensor.view(dtype=dtype)
@@ -267,7 +302,7 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
 class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
     can_return_lse_for_decode: bool = True
     SHARE_MASK_TRIL_SPARSE = None
-    MAX_WINDOW_SIZE = 2**31 - 1
+    MAX_WINDOW_SIZE = 2**20 - 1
 
     def __init__(
         self,
@@ -679,7 +714,7 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             q_pe_pad = decode_q_pe.new_empty((decode_q_pe.shape[0], pad_len, decode_q_pe.shape[-1]))
             decode_q_pe = torch.cat([decode_q_pe, q_pe_pad], dim=1)
         else:
-            query_heads = self.num_heads           
+            query_heads = self.num_heads
 
         # In graph/dummy-run mode, decode queries may be padded while
         # actual_seq_lengths still records real token count.
@@ -694,8 +729,8 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             else:
                 window_size = NPUMLAImpl.MAX_WINDOW_SIZE
             kwargs = {
-                "query": decode_ql_nope, 
-                "key": kv_cache[0], 
+                "query": decode_ql_nope,
+                "key": kv_cache[0],
                 "value": kv_cache[0],
                 "query_rope": decode_q_pe,
                 "key_rope": kv_cache[1],
@@ -717,11 +752,11 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             attn_output = torch.empty(attn_output_shape, dtype=decode_ql_nope.dtype, device=decode_ql_nope.device)
             softmax_lse = torch.empty(num_tokens, dtype=decode_ql_nope.dtype, device=decode_ql_nope.device)
             if forward_context.capturing:
-                capture_multi_fia_sink_graph_size(
-                    attn_output=attn_output,
-                    softmax_lse=softmax_lse ,
+                capture_graph_task(
+                    op_desc=OP_FIA_SINK,
+                    op_kwargs=kwargs,
+                    out_tensors=[attn_output, softmax_lse],
                     num_tokens=num_tokens,
-                    const_args=kwargs,
                     layer_name=layer.layer_name,
                 )
                 o = attn_output.transpose(0, 1).contiguous()
@@ -758,11 +793,11 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
                 "sparse_mode":  sparse_mode
             }
             if forward_context.capturing:
-                capture_multi_fia_graph_size(
-                    attn_output=attn_output,
-                    softmax_lse=softmax_lse ,
+                capture_graph_task(
+                    op_desc=OP_FIA_V1,
+                    op_kwargs=kwargs,
+                    out_tensors=[attn_output, softmax_lse],
                     num_tokens=num_tokens,
-                    const_args=kwargs,
                     layer_name=layer.layer_name,
                 )
                 o = attn_output

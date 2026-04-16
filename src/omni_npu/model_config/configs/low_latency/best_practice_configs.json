@@ -5,12 +5,12 @@
         "precision": "w8a8c16",
         "configs":{
             "1P1D": {
-                "prefill_config_file": "deepseek/ds_r1_w8a8c16_a3_1p1d_p.json",
-                "decode_config_file": "deepseek/ds_r1_w8a8c16_a3_1p1d_d.json"
+                "prefill_config_file": "deepseek/ds_r1_w8a8c16_a3_xp1d_p.json",
+                "decode_config_file": "deepseek/ds_r1_w8a8c16_a3_xp1d_d.json"
             },
             "4P1D":{
-                "prefill_config_file": "deepseek/ds_r1_w8a8c16_a3_4p1d_p.json",
-                "decode_config_file": "deepseek/ds_r1_w8a8c16_a3_4p1d_d.json"
+                "prefill_config_file": "deepseek/ds_r1_w8a8c16_a3_xp1d_p.json",
+                "decode_config_file": "deepseek/ds_r1_w8a8c16_a3_xp1d_d.json"
             },
             "pd_elastic_scaling":{
                 "prefill_config_file": "deepseek/ds_r1_w8a8c16_a3_xpyd_p.json",
@@ -58,6 +58,56 @@
         "configs": {
             "hybrid": {
                 "config_file": "gpt_oss/gpt_oss_w8a8c16_a2_hybrid.json"
+            }
+        }
+    },
+    {
+        "model": "pangu_v2_moe_505B",
+        "hardware": "A3",
+        "precision": "bf16",
+        "configs": {
+            "hybrid": {
+                "config_file": "openpangu_v2/pangu_v2_moe_bf16_a3_hybrid.json"
+            }
+        }
+    },
+    {
+        "model": "pangu_v2_moe_92B",
+        "hardware": "A3",
+        "precision": "bf16",
+        "configs": {
+            "hybrid": {
+                "config_file": "openpangu_v2/pangu_v2_moe_bf16_a3_hybrid.json"
+            }
+        }
+    },
+    {
+        "model": "pangu_v2_moe_92B",
+        "hardware": "A3",
+        "precision": "w8a8c16",
+        "configs": {
+            "hybrid": {
+                "config_file": "openpangu_v2/pangu_v2_moe_w8a8c16_a3_hybrid.json"
+            }
+        }
+    },
+    {
+        "model": "pangu_v2_moe_34B",
+        "hardware": "A3",
+        "precision": "bf16",
+        "configs": {
+            "hybrid": {
+                "config_file": "openpangu_v2/pangu_v2_moe_bf16_a3_hybrid.json"
+            }
+        }
+    },
+    {
+        "model": "pangu_v2_moe_92B",
+        "hardware": "A5",
+        "precision": "hif8",
+        "configs": {
+            "hybrid": {
+                "config_file": "openpangu_v2/pangu_v2_moe_hif8_a5_hybrid.json"
             }
         }
     }

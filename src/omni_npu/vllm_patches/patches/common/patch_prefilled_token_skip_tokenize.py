@@ -33,8 +33,39 @@ from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 _original_chat_completion_full_generator = OpenAIServingChat.chat_completion_full_generator
 _original_preprocess_chat = OpenAIServingChat._preprocess_chat
 _original_preprocess_chat_engine = OpenAIServing._preprocess_chat
-_original_update_waiting_for_remote_kv = Scheduler._update_waiting_for_remote_kv
 _original_generate = AsyncLLM.generate
+_ROUTED_EXPERT_KEYS = (
+    "routed_experts_shape",
+    "routed_experts_dtype",
+    "routed_experts_str_len",
+    "routed_experts_str",
+)
+
+def _update_waiting_for_remote_kv_patched(self: Scheduler, request: Request) -> bool:
+    assert self.connector is not None
+    if request.request_id not in self.finished_recving_kv_req_ids:
+        return False
+
+    if request.request_id in self.failed_recving_kv_req_ids:
+        # Request had KV load failures; num_computed_tokens was already
+        # updated in _update_requests_with_invalid_blocks
+        if request.num_computed_tokens:
+            # Cache any valid computed tokens.
+            self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
+        else:
+            # No valid computed tokens, release allocated blocks.
+            # There may be a local cache hit on retry.
+            self.kv_cache_manager.free(request)
+
+        self.failed_recving_kv_req_ids.remove(request.request_id)
+    else:
+        num_computed_tokens = request.num_tokens - 1
+        self.kv_cache_manager.cache_blocks(request, num_computed_tokens)
+        request.num_computed_tokens = num_computed_tokens
+
+    # Return that we are ready.
+    self.finished_recving_kv_req_ids.remove(request.request_id)
+    return True
 
 async def to_async_iterator(input: RequestOutput) -> AsyncIterator[RequestOutput]:
     yield input
@@ -95,9 +126,70 @@ class OpenAIServingChatPatch(VLLMPatch):
                     output.stop_reason for output in final_res.outputs
                 ]
 
+        request_kv_payload = None
+        if request.kv_transfer_params and all(
+            key in request.kv_transfer_params for key in _ROUTED_EXPERT_KEYS
+        ):
+            request_kv_payload = {
+                key: request.kv_transfer_params[key] for key in _ROUTED_EXPERT_KEYS
+            }
+
+        engine_client = getattr(self, "engine_client", None)
+        vllm_config = getattr(engine_client, "vllm_config", None)
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        is_prefill_node = False
+        if kv_transfer_config is not None and getattr(
+            kv_transfer_config, "is_kv_transfer_instance", False
+        ):
+            kv_role = getattr(kv_transfer_config, "kv_role", None)
+            if kv_role == "kv_producer" or getattr(
+                kv_transfer_config, "is_kv_producer", False
+            ):
+                is_prefill_node = True
+        elif os.getenv("ROLE") == "prefill":
+            is_prefill_node = True
+
+        if is_prefill_node:
+            for output in final_res.outputs:
+                routed_experts = getattr(output, "routed_experts", None)
+                if routed_experts is None or getattr(routed_experts, "shape", None) is None:
+                    continue
+                if routed_experts.shape[0] == 0:
+                    continue
+                if final_res.kv_transfer_params is None:
+                    final_res.kv_transfer_params = {}
+                self.add_ndarray_info_to_dict(
+                    routed_experts,
+                    final_res.kv_transfer_params,
+                )
+                break
+
         response = await _original_chat_completion_full_generator(self, request, to_async_iterator(final_res), request_id, model_name, conversation, tokenizer, request_metadata)
         if isinstance(response, ErrorResponse):
             return response
+
+        payloads = []
+        for output in final_res.outputs:
+            routed_experts = getattr(output, "routed_experts", None)
+            if routed_experts is not None and getattr(routed_experts, "shape", None) is not None:
+                if routed_experts.shape[0] == 0:
+                    routed_experts = None
+
+            if routed_experts is not None:
+                if request_kv_payload is not None:
+                    routed_experts = self.concatenate_dict_and_ndarray(
+                        request_kv_payload,
+                        routed_experts,
+                    )
+                payload = {}
+                self.add_ndarray_info_to_dict(routed_experts, payload)
+                payloads.append(payload)
+            else:
+                payloads.append(request_kv_payload)
+
+        for choice, payload in zip(response.choices, payloads):
+            if payload is not None:
+                choice.routed_experts = payload
         if reuse_prefilled_tokens:
             if request.kv_transfer_params and "prefilled_token" in request.kv_transfer_params:
                 response.usage.total_tokens += 1
@@ -181,17 +273,20 @@ class SchedulerPatch(VLLMPatch):
     _attr_names_to_apply = ['_update_waiting_for_remote_kv']
 
     def _update_waiting_for_remote_kv(self, request: Request) -> bool:
-        result = _original_update_waiting_for_remote_kv(self, request)
-        if result:
-            import os
-            reuse_prefilled_tokens = os.getenv("OMNI_REUSE_PREFILLED_TOKENS", "0") == "1"
-            if reuse_prefilled_tokens:
-                if request.sampling_params.extra_args['kv_transfer_params'] and "prefilled_token" in request.sampling_params.extra_args['kv_transfer_params']:
-                    request.prompt_token_ids.extend(
-                        request.sampling_params.extra_args['kv_transfer_params']['prefilled_token'])
-                    request.append_output_token_ids(
-                        request.sampling_params.extra_args['kv_transfer_params']['prefilled_token'])
-        return result
+        reuse_prefilled_tokens = os.getenv("OMNI_REUSE_PREFILLED_TOKENS", "0") == "1"
+        if (reuse_prefilled_tokens and
+                request.request_id in self.finished_recving_kv_req_ids and
+                request.request_id not in self.failed_recving_kv_req_ids):
+            extra_args = getattr(request.sampling_params, "extra_args", None) or {}
+            kv_params = extra_args.get("kv_transfer_params")
+            prefilled_token = kv_params.get("prefilled_token") if kv_params else None
+            if prefilled_token:
+                request.prompt_token_ids.extend(prefilled_token)
+                request.append_output_token_ids(prefilled_token)
+                # Consume once to avoid repeated append in subsequent scheduler ticks.
+                kv_params.pop("prefilled_token", None)
+
+        return _update_waiting_for_remote_kv_patched(self, request)
 
 
 @register_patch("PrefilledTokenSkipAsyncLLM", AsyncLLM)
@@ -212,30 +307,48 @@ class AsyncLLMPatch(VLLMPatch):
     )-> AsyncGenerator[RequestOutput, None]:
         import os
         reuse_prefilled_tokens = os.getenv("OMNI_REUSE_PREFILLED_TOKENS", "0") == "1"
-        if reuse_prefilled_tokens and not isinstance(prompt, EngineCoreRequest):
-            if "prefilled_token_ids" in prompt and prompt["prefilled_token_ids"] != []:
-                if sampling_params.n == 1:
-                    output = RequestOutput(request_id=request_id,
-                                           prompt=None, finished=False, prompt_logprobs=None,
-                                           prompt_token_ids=prompt["prompt_token_ids"],
-                                           outputs=[CompletionOutput(index=0,
-                                                                     cumulative_logprob=None, logprobs=None,
-                                                                     text=prompt["prefilled_texts"],
-                                                                     token_ids=prompt["prefilled_token_ids"])])
-                else:
-                    # Fan out child requests (for n>1).
-                    parent_request = ParentRequest(request_id, sampling_params)
-                    for idx in range(sampling_params.n):
-                        request_id_child, params = parent_request.get_child_info(idx)
-                        output = RequestOutput(request_id=request_id_child,
-                                               prompt=None, finished=False, prompt_logprobs=None,
-                                               prompt_token_ids=prompt["prompt_token_ids"],
-                                               outputs=[CompletionOutput(index=idx,
-                                                                         cumulative_logprob=None, logprobs=None,
-                                                                         text=prompt["prefilled_texts"],
-                                                                         token_ids=prompt["prefilled_token_ids"])])
-                prompt["prefilled_token_ids"] = []
-                yield output
+        if reuse_prefilled_tokens:
+            prefilled_token_ids: list[int] = []
+            prompt_token_ids: list[int] | None = None
+            prefilled_text = ""
+
+            if isinstance(prompt, EngineCoreRequest):
+                prompt_token_ids = prompt.prompt_token_ids
+                extra_args = getattr(sampling_params, "extra_args", None) or {}
+                kv_transfer_params = extra_args.get("kv_transfer_params", None)
+                if kv_transfer_params and "prefilled_token" in kv_transfer_params:
+                    prefilled_token_ids = kv_transfer_params["prefilled_token"] or []
+                    if prefilled_token_ids:
+                        tokenizer = getattr(self.input_processor, "tokenizer", None)
+                        if tokenizer is not None:
+                            token = tokenizer.convert_ids_to_tokens(prefilled_token_ids[0])
+                            prefilled_text = tokenizer.convert_tokens_to_string([token])
+            elif isinstance(prompt, Mapping):
+                if "prefilled_token_ids" in prompt:
+                    prefilled_token_ids = prompt["prefilled_token_ids"] or []
+                    prompt_token_ids = prompt.get("prompt_token_ids")
+                    prefilled_text = prompt.get("prefilled_texts", "")
+                    # Consume once to avoid repeated synthetic output.
+                    prompt["prefilled_token_ids"] = []
+
+            if prefilled_token_ids:
+                for idx in range(sampling_params.n):
+                    yield RequestOutput(
+                        request_id=request_id,
+                        prompt=None,
+                        finished=False,
+                        prompt_logprobs=None,
+                        prompt_token_ids=prompt_token_ids,
+                        outputs=[
+                            CompletionOutput(
+                                index=idx,
+                                cumulative_logprob=None,
+                                logprobs=None,
+                                text=prefilled_text,
+                                token_ids=prefilled_token_ids,
+                            )
+                        ],
+                    )
         async for res in _original_generate(self, prompt, sampling_params, request_id, prompt_text = prompt_text, lora_request=lora_request,
                                  tokenization_kwargs=tokenization_kwargs, trace_headers=trace_headers, priority=priority, data_parallel_rank=data_parallel_rank):
             yield res
