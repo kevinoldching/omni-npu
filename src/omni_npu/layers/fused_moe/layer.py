@@ -109,7 +109,7 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
                         router_logits, (0, 0, 0, num_pads), value=0
                     )
                 router_logits = router_logits[start:end]
-        
+
         enable_prefetch = model_extra_config.operator_opt_config.enable_prefetch
         cur_stream = torch_npu.npu.current_stream()
         if enable_prefetch:
@@ -389,5 +389,7 @@ class NPUFusedMoE(FusedMoE):
         return topk_weights, topk_ids
 
 @SharedFusedMoE.register_oot
-class NPUSharedFusedMoE(NPUFusedMoE, SharedFusedMoE):
-    pass
+class NPUSharedFusedMoE(SharedFusedMoE, NPUFusedMoE):
+    @property
+    def gate(self):
+        return self._gate
