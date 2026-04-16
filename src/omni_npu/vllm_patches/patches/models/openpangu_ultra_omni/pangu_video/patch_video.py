@@ -5,8 +5,32 @@ import tempfile
 import os
 import warnings
 import cv2
+from PIL import Image
 
 from vllm.multimodal.video import VIDEO_LOADER_REGISTRY, OpenCVVideoBackend
+
+
+def get_extracted_frame_indices(total_frames: int, original_fps: float, target_fps: float):
+    """
+    align with train extract image frames from video 
+    """
+    if total_frames <= 0:
+        return []
+
+    frame_step = original_fps / target_fps
+    frame_indices = []
+    idx = 0
+    count_float = 0.0
+
+    for raw_frame_idx in range(total_frames):
+        count = round(count_float)
+        idx += 1
+        if idx <= count:
+            continue
+        frame_indices.append(raw_frame_idx)
+        count_float += frame_step
+    return frame_indices
+
 
 class NPUOpenCVDynamicVideoBackend(OpenCVVideoBackend):
 
@@ -38,6 +62,14 @@ class NPUOpenCVDynamicVideoBackend(OpenCVVideoBackend):
         # `sample_fps` is the FPS parameter passed in for sampling,
         # -1 indicates that sampling can be performed directly without FPS limitation.
         if sample_fps > 0:
+            extracted_frame_indices = get_extracted_frame_indices(
+                total_frames=total_frames_num,
+                original_fps=original_fps,
+                target_fps=sample_fps,
+            )
+            extracted_total_frames = len(extracted_frame_indices)
+            # align with train
+            total_duration = (extracted_total_frames - 1) / sample_fps
             # Num_frames is the maximum number of frames to sample. 
             # If fewer frames are sampled at this sample_fps, the update duration will be longer.
             if num_frames >= int(total_duration * sample_fps) + 1:
@@ -45,11 +77,22 @@ class NPUOpenCVDynamicVideoBackend(OpenCVVideoBackend):
                 # Under the new maximum frame rate, the video duration of the rightmost frame,
                 # cannot be calculated for frame 0.
                 total_duration = min(total_duration, (num_frames - 1) / sample_fps) 
+            sample_frame_timestamps = np.linspace(0, total_duration, num_frames, dtype=float)
+            sampled_seq_indices = [
+                min(extracted_total_frames - 1, round(t * sample_fps))
+                for t in sample_frame_timestamps
+            ]
+            # align with train:get the train offline extract frame index
+            frames_indices = [extracted_frame_indices[idx] for idx in sampled_seq_indices]
+        elif sample_fps == -1:
+            # train sample_fps > 0,so keep the old logic 
+            sample_frame_timestamps = np.linspace(0, total_duration, num_frames, dtype=float)
+            frames_indices = [
+                min(total_frames_num - 1, round(t * original_fps))
+                for t in sample_frame_timestamps
+            ]
         elif sample_fps != -1:
             raise ValueError(f"requires dataset fps is -1 or greater than 0 but got {sample_fps}")
-
-        sample_frame_timestamps = np.linspace(0, total_duration, num_frames, dtype=float)
-        frames_indices = [min(total_frames_num - 1, round(t * original_fps)) for t in sample_frame_timestamps]
 
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
