@@ -41,6 +41,8 @@ def load_model_extra_config(model_config, vllm_config, scheduler_config):
 
     if model_config.enforce_eager:
         graph_mode = 'eager_mode'
+    elif vllm_config.npu_compilation_config.use_gegraph:
+        graph_mode = 'ge_graph'
     else:
         graph_mode = 'acl_graph'
 

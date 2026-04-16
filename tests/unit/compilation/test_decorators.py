@@ -10,6 +10,7 @@ import vllm.compilation.decorators as _dec_mododule
 from vllm.config import VllmConfig, CUDAGraphMode
 
 from omni_npu.compilation.decorators import (
+    support_ge_compile,
     _bypass_prefill,
     _wrap_call,
     patch_compile_decorators,
@@ -22,8 +23,13 @@ def setup_teardown():
     After the test, restore them to avoid environmental contamination between test cases.
     """
     original_support_compile = _dec_mododule._support_torch_compile
+    original_ge_env = os.environ.get("TORCH_COMPILE_GE", None)
     yield
     _dec_mododule._support_torch_compile = original_support_compile
+    if original_ge_env:
+        os.environ["TORCH_COMPILE_GE"] = original_ge_env
+    else:
+        os.environ.pop("TORCH_COMPILE_GE", None)
 
 
 class TestModel(nn.Module):
@@ -50,6 +56,21 @@ class TestModelWithList(nn.Module):
 
     def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
         return [x * 2]
+
+
+def test_support_ge_compile():
+    """Test the GE compilation patch: dynamic inheritance + overriding init/call, no duplicate inheritance"""
+    dynamic_arg_dims = {"x": 0}
+    from omni_npu.compilation.ge_wrapper import TorchNpuCompilerWrapperWithCustomDispatcher
+
+    with patch("vllm.compilation.counter.compilation_counter") as mock_counter:
+        # first execution, dynamically applying patches
+        patched_cls = support_ge_compile(TestModel, dynamic_arg_dims)
+        # check whether to dynamically add the parent class
+        assert TorchNpuCompilerWrapperWithCustomDispatcher in patched_cls.__bases__
+        # The second execution: Pass in the patched class to avoid duplicate inheritance
+        patched_cls_2 = support_ge_compile(patched_cls, dynamic_arg_dims)
+        assert patched_cls_2 is patched_cls
 
 
 @pytest.mark.parametrize(
@@ -80,6 +101,53 @@ def test_bypass_prefill(num_prefills, cudagraph_runtime_mode, expected_hit):
             assert retval is None
 
 
+def test_patch_compile_decorators_ge_compile():
+    """Test set TORCH_COMPILE_GE to True and replace it with the GE compilation function."""
+    os.environ["TORCH_COMPILE_GE"] = "True"
+    with patch("omni_npu.compilation.decorators.support_ge_compile") as mock_ge_compile_func:
+        patch_compile_decorators()
+        assert _dec_mododule._support_torch_compile == mock_ge_compile_func
+
+
+def test_patch_compile_decorators_no_ge_compile():
+    """Test set TORCH_COMPILE_GE to False and replace it with the native wrapper function."""
+    os.environ["TORCH_COMPILE_GE"] = "False"
+    mock_original_decorator = MagicMock(return_value = TestModel)
+    _dec_mododule._support_torch_compile = mock_original_decorator
+
+    with patch("omni_npu.compilation.decorators._patched_mark_dynamic") as mock_patched_mark_dynamic:
+        with patch("omni_npu.compilation.decorators._wrap_call", MagicMock(side_effect=lambda x: x)) as mock_wrap:
+            patch_compile_decorators()
+
+            patched_cls = _dec_mododule._support_torch_compile(TestModel)
+
+            mock_original_decorator.assert_called_once()
+            mock_patched_mark_dynamic.assert_called_once()
+            mock_wrap.assert_called_once_with(TestModel.__call__)
+            assert issubclass(patched_cls, nn.Module)
+
+
+@pytest.mark.parametrize("env", ["True", "TRUE", "true", "False", "FALSE", "false"])
+def test_patch_compile_decorators_ge_env(env):
+    """Test the case-insensitivity of the TORCH_COMPILE_GE size."""
+    os.environ["TORCH_COMPILE_GE"] = env
+    with patch("omni_npu.compilation.decorators.support_ge_compile") as mock_ge_compile_func:
+        with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+            patch_compile_decorators()
+            if env.lower() == "true":
+                assert _dec_mododule._support_torch_compile == mock_ge_compile_func
+            else:
+                assert _dec_mododule._support_torch_compile.__name__ == "_patched_support_torch_compile"
+
+
+def test_patch_compile_decorators_no_env():
+    """Test not set the TORCH_COMPILE_GE, default uses the native packaging branch."""
+    os.environ.pop("TORCH_COMPILE_GE", None)
+    with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        patch_compile_decorators()
+        assert _dec_mododule._support_torch_compile.__name__ == "_patched_support_torch_compile"
+
+
 def test_patched_call_with_tensor_args():
     """Test patched call processes tensor args correctly: gets range entry, compiles, and runs."""
     import vllm.compilation.piecewise_backend as _piecewise_module
@@ -93,6 +161,7 @@ def test_patched_call_with_tensor_args():
     test_tensor = torch.randn(16, 32)
 
     with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        os.environ["TORCH_COMPILE_GE"] = "False"
         patch_compile_decorators()
 
         # Call patched __call__
@@ -111,6 +180,7 @@ def test_patched_call_no_tensor_fallback_compile_sizes():
     mock_backend.compile_ranges = []
 
     with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        os.environ["TORCH_COMPILE_GE"] = "False"
         patch_compile_decorators()
 
         # Call with non-tensor args
@@ -129,6 +199,7 @@ def test_patched_call_fallback_to_compile_ranges():
     mock_backend.compile_ranges = [range1]
 
     with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        os.environ["TORCH_COMPILE_GE"] = "False"
         patch_compile_decorators()
 
         # Call with non-tensor args
@@ -145,6 +216,7 @@ def test_patched_call_no_fallback_raises_error():
     mock_backend.compile_ranges = []
 
     with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
+        os.environ["TORCH_COMPILE_GE"] = "False"
         patch_compile_decorators()
 
         # Should raise RuntimeError
