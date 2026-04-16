@@ -53,6 +53,9 @@ def register_models():
     ModelRegistry.register_model(
         "MiniMaxM2ForCausalLM",
         "omni_npu.v1.models.minimax.minimax_m2:MiniMaxM2ForCausalLM")
+    ModelRegistry.register_model(
+        "Eagle3MiniMaxM2ForCausalLM",
+        "vllm.model_executor.models.llama_eagle3:Eagle3LlamaForCausalLM")
     import os
 
     if (

@@ -17,6 +17,10 @@ def test_get_patch_dir_names_for_manual_legacy_alias():
     ]
 
 
+def test_get_patch_dir_names_for_minimax_m2():
+    assert vllm_patches._get_patch_dir_names("minimax_m2") == ["minimax"]
+
+
 def test_find_patch_dir_exact_supports_multiple_manual_dirs():
     models_root = Path(vllm_patches.patches.__file__).parent / "models"
 

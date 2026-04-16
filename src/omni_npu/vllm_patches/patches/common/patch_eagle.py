@@ -792,7 +792,8 @@ class EagleProposerPatch(VLLMPatch):
         # Only apply this adjustment when we have rejected tokens
         # (i.e., not the first proposal).
         if self.num_speculative_tokens > 1 and num_rejected_tokens_gpu is not None:
-            common_attn_metadata.seq_lens -= num_rejected_tokens_gpu
+            actual_batch_size = num_rejected_tokens_gpu.shape[0]
+            common_attn_metadata.seq_lens[:actual_batch_size] -= num_rejected_tokens_gpu
             # Invalidate the CPU-side shadows to avoid H<>D sync.
             common_attn_metadata._seq_lens_cpu = None
             common_attn_metadata._num_computed_tokens_cpu = None
