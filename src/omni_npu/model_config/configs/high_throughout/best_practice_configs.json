@@ -78,7 +78,7 @@
         "precision": "w8a8c16",
         "configs":{
             "hybrid": {
-                "config_file": "qwen3/qwen3_next_w8a8c16_a2_hybrid.json"
+                "config_file": "qwen3/qwen3_vl_w8a8c16_a2_hybrid.json"
             }
         }
     },
