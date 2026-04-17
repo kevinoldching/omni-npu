@@ -25,7 +25,8 @@ class GraphPassManager(PostGradPassManager):
         super().__init__()
 
     def __call__(self, graph: fx.Graph, example_inputs, config) -> fx.Graph:
-        runtime_shape = get_pass_context().runtime_shape
+        pass_context = get_pass_context()
+        runtime_shape = getattr(pass_context, 'runtime_shape', None) or pass_context.compile_range
         for pass_ in self.passes:
             if pass_.is_applicable(runtime_shape):
                 pass_(graph)

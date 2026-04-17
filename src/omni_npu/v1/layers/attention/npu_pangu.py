@@ -1675,8 +1675,16 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         # get KV cache for this layer
         kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
+        is_decode = attn_metadata.decode is not None or self.is_dsa_layer
+        # Multi-stream only for SWA decode (not DSA, indexer has complex deps)
+        use_side = self.side_stream is not None and not self.is_dsa_layer and is_decode
 
-        ### Q stream begins ###
+        if use_side:
+            main_stream = torch.npu.current_stream()
+            kv_pre_event = torch.npu.Event()
+            kv_pre_event.record()
+
+        ### Q stream (main) ###
         q_lora = self.q_a_proj(hidden_states)
         if self.use_mome:
             q_lora = self._apply_MOME(
@@ -1684,7 +1692,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 self.qa_conv,
                 0,
                 attn_metadata,
-                mome_metadata, 
+                mome_metadata,
             )
         q_lora = self.q_a_layernorm(q_lora)
         q = self.q_b_proj(q_lora)
@@ -1695,67 +1703,119 @@ class NPUPanguSparseAttention(torch.nn.Module):
             dim=-1,
         )
 
-        if attn_metadata.decode is not None or self.is_dsa_layer:
-            q_nope = q_nope.transpose(0, 1) \
-                        .reshape(self.num_local_heads, -1, self.qk_nope_head_dim)
-            q_nope = (
-                torch.matmul(q_nope, self.attn.impl.W_UK_T)
-                    .transpose(1, 0)
-                    .reshape(-1, self.num_local_heads, self.kv_lora_rank)
-            )
+        if use_side:
+            # Signal q_nope ready for W_UK_T on side stream
+            q_split_event = torch.npu.Event()
+            q_split_event.record()
+            q_nope.record_stream(self.side_stream)
 
-        q_pe = torch_npu.npu_rotary_mul(
-            q_pe.view(-1, 1, self.num_local_heads, self.qk_rope_head_dim),
-            cos.view(-1, 1, 1, self.qk_rope_head_dim),
-            sin.view(-1, 1, 1, self.qk_rope_head_dim),
-            rotary_mode="half" if not self.rope_interleaved else "interleave",
-        ).squeeze(1)
-        q_nope = q_nope.contiguous()
-        q_pe = q_pe.contiguous()
-        ### Q stream ends ###
+            # Q RoPE on main (parallel with side's KV + W_UK_T)
+            q_pe = torch_npu.npu_rotary_mul(
+                q_pe.view(-1, 1, self.num_local_heads, self.qk_rope_head_dim),
+                cos.view(-1, 1, 1, self.qk_rope_head_dim),
+                sin.view(-1, 1, 1, self.qk_rope_head_dim),
+                rotary_mode="half" if not self.rope_interleaved else "interleave",
+            ).squeeze(1)
+            q_pe = q_pe.contiguous()
 
+            # Side stream: KV + W_UK_T
+            with torch.npu.stream(self.side_stream):
+                kv_pre_event.wait(self.side_stream)
+                hidden_states.record_stream(self.side_stream)
 
-        ### Indexer stream begins ###
-        if self.is_dsa_layer:
-            topk_indices = self.indexer(
-                hidden_states,
-                q_lora,
-                cos,
-                sin,
-                attn_metadata,
-                kv_cache,
-            )
+                kv = self.kv_a_proj_with_mqa(hidden_states)
+                k_nope, k_pe = torch.split(
+                    kv,
+                    [self.kv_lora_rank, self.qk_rope_head_dim],
+                    dim=-1,
+                )
+                if self.use_mome:
+                    k_nope = self._apply_MOME(
+                        k_nope,
+                        self.compresskv_conv,
+                        1,
+                        attn_metadata,
+                        mome_metadata,
+                    )
+
+                ret = self._npu_kvrmsnorm_rope_cache(
+                    k_nope, k_pe, kv_cache, cos, sin, attn_metadata, None,
+                )
+
+                # W_UK_T absorb (wait for q_nope from main)
+                q_split_event.wait(self.side_stream)
+                q_nope = q_nope.transpose(0, 1) \
+                            .reshape(self.num_local_heads, -1, self.qk_nope_head_dim)
+                q_nope = (
+                    torch.matmul(q_nope, self.attn.impl.W_UK_T)
+                        .transpose(1, 0)
+                        .reshape(-1, self.num_local_heads, self.kv_lora_rank)
+                )
+
+                side_done = torch.npu.Event()
+                side_done.record()
+
+            # Main waits for side
+            side_done.wait(main_stream)
+            # Protect side-created tensors before main reads them
+            q_nope.record_stream(main_stream)
+            for t in ret:
+                if isinstance(t, torch.Tensor):
+                    t.record_stream(main_stream)
+            q_nope = q_nope.contiguous()
+
         else:
-            topk_indices = None
-        ### Indexer stream ends ###
+            # Original sequential path (prefill / DSA / no side_stream)
+            if is_decode:
+                q_nope = q_nope.transpose(0, 1) \
+                            .reshape(self.num_local_heads, -1, self.qk_nope_head_dim)
+                q_nope = (
+                    torch.matmul(q_nope, self.attn.impl.W_UK_T)
+                        .transpose(1, 0)
+                        .reshape(-1, self.num_local_heads, self.kv_lora_rank)
+                )
 
+            q_pe = torch_npu.npu_rotary_mul(
+                q_pe.view(-1, 1, self.num_local_heads, self.qk_rope_head_dim),
+                cos.view(-1, 1, 1, self.qk_rope_head_dim),
+                sin.view(-1, 1, 1, self.qk_rope_head_dim),
+                rotary_mode="half" if not self.rope_interleaved else "interleave",
+            ).squeeze(1)
+            q_nope = q_nope.contiguous()
+            q_pe = q_pe.contiguous()
 
-        ### KV stream begins ###
-        kv = self.kv_a_proj_with_mqa(hidden_states)
-        k_nope, k_pe = torch.split(
-            kv,
-            [self.kv_lora_rank, self.qk_rope_head_dim],
-            dim=-1,
-        )
-        if self.use_mome:
-            k_nope = self._apply_MOME(
-                k_nope,
-                self.compresskv_conv,
-                1, 
-                attn_metadata,
-                mome_metadata,
+            ### Indexer (DSA only) ###
+            if self.is_dsa_layer:
+                topk_indices = self.indexer(
+                    hidden_states,
+                    q_lora,
+                    cos,
+                    sin,
+                    attn_metadata,
+                    kv_cache,
+                )
+            else:
+                topk_indices = None
+
+            ### KV ###
+            kv = self.kv_a_proj_with_mqa(hidden_states)
+            k_nope, k_pe = torch.split(
+                kv,
+                [self.kv_lora_rank, self.qk_rope_head_dim],
+                dim=-1,
             )
+            if self.use_mome:
+                k_nope = self._apply_MOME(
+                    k_nope,
+                    self.compresskv_conv,
+                    1,
+                    attn_metadata,
+                    mome_metadata,
+                )
 
-        ret = self._npu_kvrmsnorm_rope_cache(
-            k_nope,
-            k_pe,
-            kv_cache,
-            cos,
-            sin,
-            attn_metadata,
-            topk_indices,
-        )
-        ### KV stream ends ###
+            ret = self._npu_kvrmsnorm_rope_cache(
+                k_nope, k_pe, kv_cache, cos, sin, attn_metadata, topk_indices,
+            )
 
         output = (q_nope, q_pe, *ret)
         return output
