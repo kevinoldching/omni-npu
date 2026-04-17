@@ -205,8 +205,9 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
         kv_sharing_target_layer_name: Optional[str] = None,
         sinks: torch.Tensor | None = None,
         head_size_v: int | None = None,
-        sink_len: int = 0,
+        sink_len: int | None = None,
     ) -> None:
+        # setting sink_len = 0 enables the swa custom op, to improve performance on long context.
         self.num_heads = num_heads
         self.head_size = head_size
         self.head_size_v = self.head_size if head_size_v is None else head_size_v
@@ -300,7 +301,7 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
 
         actual_seq_qlen = attn_metadata.query_start_loc[1:]
         forward_context = get_forward_context()
-        if self.sink_len > 0:
+        if self.sink_len is not None:
             input_layout = "TND"
             next_tokens = 0
             kwargs = {

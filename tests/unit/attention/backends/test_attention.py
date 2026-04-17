@@ -385,6 +385,79 @@ class TestNPUAttentionBackendDefaultImpl(unittest.TestCase):
             self.assertAlmostEqual(kwargs['softmax_scale'], 0.125)
             self.assertIs(result, output)
 
+    def test_forward_calls_npu_fused_infer_attention_sink_full_attention(self):
+        impl = self.impl_cls(
+            num_heads=8,
+            head_size=128,
+            scale=0.125,
+            num_kv_heads=4,
+            attn_type=self.AttentionType.DECODER,
+            sink_len=0,
+        )
+
+        layer = MagicMock()
+        layer._k_scale_float = 1.0
+        layer._v_scale_float = 1.0
+
+        batch_size = 10
+        query = torch.randn(batch_size, 8 , 128).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device)
+        key = torch.randn(batch_size, 4 , 128).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device)
+        value = torch.randn(batch_size, 4 , 128).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device)
+        kv_cache = (torch.zeros(batch_size ** 2, 16, 4 * 128).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device), torch.zeros(100, 16, 4 * 128).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device))
+
+        metadata = self.metadata_cls(
+            num_actual_tokens=10,
+            block_tables=torch.randint(0, 100, (2, 10)).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device),
+            query_start_loc=[0, 10],
+            seq_lens=[10],
+            max_query_len=1,
+            slot_mapping=torch.arange(10).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device),
+            num_prefills=0,
+            num_decode_tokens=8,
+            num_decodes=2,
+        )
+
+        attn_output = torch.randn(batch_size, 8, 128).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device)
+        output = torch.empty_like(attn_output).to(self.impl_cls.SHARE_MASK_TRIL_SPARSE.device)
+        prefill_output=output.clone()
+
+        def fake_scatter_nd_update_(tensor, indices, updates):
+            if indices.ndim == 2 and indices.shape[1] == 1:
+                indices = indices.squeeze(1)
+            elif indices.ndim > 1:
+                raise NotImplementedError("Only 1D or [N,1] indices supported in mock")
+
+            num_indices = indices.shape[0]
+            if updates.shape[0] != num_indices:
+                updates = updates[:num_indices]
+
+            tensor[indices] = updates
+            return tensor
+
+        with patch('torch_npu.npu_scatter_nd_update_', side_effect=fake_scatter_nd_update_), \
+         patch('torch.ops.custom.npu_fused_infer_attention_sink', return_value=(prefill_output,)) as mock_decode:
+            result = impl.forward(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                kv_cache=kv_cache,
+                attn_metadata=metadata,
+                output=output,
+            )
+
+            # self.assertEqual(mock_scatter.call_count, 2)
+            mock_decode.assert_called_once()
+            args, kwargs = mock_decode.call_args
+            self.assertEqual(kwargs["sparse_mode"], 3)
+            self.assertEqual(kwargs["sink_number"], 0)
+            self.assertEqual(kwargs["actual_seq_qlen"], [10])
+            self.assertEqual(kwargs['num_query_heads'], 8)
+            self.assertEqual(kwargs['num_key_value_heads'], 4)
+            self.assertEqual(kwargs['input_layout'], "TND")
+            self.assertAlmostEqual(kwargs['softmax_scale'], 0.125)
+            self.assertIs(result, output)
+
     def test_forward_calls_npu_fused_infer_attention_sink(self):
         sink = torch.randn(8)
         impl = self.impl_cls(
