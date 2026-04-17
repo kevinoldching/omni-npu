@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch, PropertyMock
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe import FusedMoE
+from vllm.model_executor.models.interfaces import supports_eagle3
 
 
 class _FakeExperts:
@@ -340,6 +341,144 @@ class TestMiniMaxM2ModelForward:
         assert out.shape == (2, 8)
         fake_embed.assert_called_once()
 
+    def test_forward_returns_aux_hidden_states_for_eagle3_layers(self, minimax_module):
+        m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
+        m.start_layer = 0
+        m.end_layer = 2
+        m.aux_hidden_state_layers = (0, 2)
+
+        initial_hidden = torch.full((2, 8), 1.0)
+        hidden_after_first = torch.full((2, 8), 11.0)
+        residual_after_first = torch.full((2, 8), 101.0)
+        hidden_after_second = torch.full((2, 8), 31.0)
+        residual_after_second = torch.full((2, 8), 301.0)
+
+        m.embed_tokens = MagicMock(return_value=initial_hidden)
+        m.layers = [
+            MagicMock(return_value=(hidden_after_first, residual_after_first)),
+            MagicMock(return_value=(hidden_after_second, residual_after_second)),
+        ]
+        m.norm = MagicMock(side_effect=lambda h, r: (h + 1000.0, r))
+
+        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+            mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+            out = m.forward(
+                input_ids=torch.zeros(2, dtype=torch.long),
+                positions=torch.zeros(2),
+                intermediate_tensors=None,
+            )
+
+        assert isinstance(out, tuple)
+        final_hidden, aux_hidden_states = out
+        assert torch.equal(final_hidden, hidden_after_second + 1000.0)
+        assert len(aux_hidden_states) == 2
+        assert torch.equal(aux_hidden_states[0], initial_hidden)
+        assert torch.equal(
+            aux_hidden_states[1],
+            hidden_after_second + residual_after_second,
+        )
+
+    def test_forward_collects_aux_hidden_states_from_inputs_embeds(
+        self, minimax_module
+    ):
+        m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
+        m.start_layer = 0
+        m.end_layer = 0
+        m.aux_hidden_state_layers = (0,)
+        m.layers = []
+        m.norm = MagicMock(side_effect=lambda h, r: (h + 1.0, r))
+
+        embeds = torch.full((2, 8), 5.0)
+        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+            mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+            out = m.forward(
+                input_ids=torch.zeros(2, dtype=torch.long),
+                positions=torch.zeros(2),
+                intermediate_tensors=None,
+                inputs_embeds=embeds,
+            )
+
+        final_hidden, aux_hidden_states = out
+        assert torch.equal(final_hidden, embeds + 1.0)
+        assert len(aux_hidden_states) == 1
+        assert torch.equal(aux_hidden_states[0], embeds)
+
+    def test_forward_collects_aux_hidden_states_from_intermediate_tensors(
+        self, minimax_module
+    ):
+        m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
+        m.start_layer = 0
+        m.end_layer = 0
+        m.aux_hidden_state_layers = (0,)
+        m.layers = []
+        m.norm = MagicMock(side_effect=lambda h, r: (h + 1.0, r))
+
+        hidden_states = torch.full((2, 8), 7.0)
+        residual = torch.full((2, 8), 11.0)
+        intermediate = minimax_module.IntermediateTensors({
+            "hidden_states": hidden_states,
+            "residual": residual,
+        })
+
+        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+            mock_pp.return_value = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+            out = m.forward(
+                input_ids=torch.zeros(2, dtype=torch.long),
+                positions=torch.zeros(2),
+                intermediate_tensors=intermediate,
+            )
+
+        final_hidden, aux_hidden_states = out
+        assert torch.equal(final_hidden, hidden_states + 1.0)
+        assert len(aux_hidden_states) == 1
+        assert torch.equal(aux_hidden_states[0], hidden_states + residual)
+
+    def test_forward_without_eagle3_layers_returns_plain_hidden_states(
+        self, minimax_module
+    ):
+        m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
+        m.start_layer = 0
+        m.end_layer = 1
+        m.aux_hidden_state_layers = ()
+        m.embed_tokens = MagicMock(return_value=torch.ones(2, 8))
+        m.layers = [
+            MagicMock(return_value=(torch.full((2, 8), 3.0), torch.ones(2, 8))),
+        ]
+        m.norm = MagicMock(side_effect=lambda h, r: (h + 1.0, r))
+
+        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+            mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+            out = m.forward(
+                input_ids=torch.zeros(2, dtype=torch.long),
+                positions=torch.zeros(2),
+                intermediate_tensors=None,
+            )
+
+        assert isinstance(out, torch.Tensor)
+        assert out.shape == (2, 8)
+
+    def test_forward_middle_pp_rank_keeps_intermediate_tensor_contract(
+        self, minimax_module
+    ):
+        m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
+        m.start_layer = 0
+        m.end_layer = 1
+        m.aux_hidden_state_layers = (0, 1)
+        m.embed_tokens = MagicMock(return_value=torch.ones(2, 8))
+        m.layers = [
+            MagicMock(return_value=(torch.full((2, 8), 3.0), torch.ones(2, 8))),
+        ]
+
+        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+            mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=False)
+            out = m.forward(
+                input_ids=torch.zeros(2, dtype=torch.long),
+                positions=torch.zeros(2),
+                intermediate_tensors=None,
+            )
+
+        assert isinstance(out, minimax_module.IntermediateTensors)
+
     def test_forward_with_inputs_embeds(self, minimax_module):
         m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
         m.start_layer = 0
@@ -406,6 +545,23 @@ class TestMiniMaxM2ModelForward:
 
 
 class TestMiniMaxM2ForCausalLM:
+    def test_supports_eagle3_protocol(self, minimax_module):
+        causal = minimax_module.MiniMaxM2ForCausalLM.__new__(
+            minimax_module.MiniMaxM2ForCausalLM
+        )
+        assert supports_eagle3(causal)
+
+    def test_aux_hidden_state_layer_helpers(self, minimax_module):
+        causal = minimax_module.MiniMaxM2ForCausalLM.__new__(
+            minimax_module.MiniMaxM2ForCausalLM
+        )
+        causal.model = SimpleNamespace(aux_hidden_state_layers=(), layers=[object()] * 10)
+
+        causal.set_aux_hidden_state_layers((1, 4, 7))
+
+        assert causal.model.aux_hidden_state_layers == (1, 4, 7)
+        assert causal.get_eagle3_aux_hidden_state_layers() == (2, 5, 7)
+
     def test_forward_delegates_to_model(self, minimax_module):
         causal = minimax_module.MiniMaxM2ForCausalLM.__new__(minimax_module.MiniMaxM2ForCausalLM)
         model_out = torch.randn(2, 8)
@@ -442,6 +598,26 @@ class TestMiniMaxM2ForCausalLM:
 
         mapping = causal.get_expert_mapping()
         assert mapping == [("a", "b", 0, "0")]
+
+
+def test_register_models_includes_eagle3_minimax_drafter():
+    import omni_npu.v1.models as models_mod
+
+    with patch.dict(
+        "os.environ",
+        {
+            "RANDOM_MODE": "0",
+            "CAPTURE_MODE": "0",
+            "REPLAY_MODE": "0",
+        },
+        clear=False,
+    ), patch.object(models_mod.ModelRegistry, "register_model") as register_model:
+        models_mod.register_models()
+
+    register_model.assert_any_call(
+        "Eagle3MiniMaxM2ForCausalLM",
+        "vllm.model_executor.models.llama_eagle3:Eagle3LlamaForCausalLM",
+    )
 
 
 class _FakeParam:

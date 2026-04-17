@@ -117,6 +117,7 @@ def _get_patch_dir_names(model_type: str) -> list[str]:
         "openpangu_ultra_omni": "pangu_v2_base,openpangu_ultra_omni",
         "pangu_sink_swa_mla": "pangu_v2_base,pangu_sink_swa_mla",
         "kimi_k25": "kimi",
+        "minimax_m2": "minimax",
     }
     return _split_patch_dir_names(patch_dir_map.get(model_type.lower(), ""))
 
