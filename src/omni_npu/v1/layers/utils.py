@@ -6,7 +6,6 @@ from contextlib import nullcontext
 
 import torch
 import torch_npu
-import torchair
 from transformers import PretrainedConfig
 
 from vllm.config import CacheConfig
@@ -17,6 +16,8 @@ def get_npu_execution_type(stream_label):
         return nullcontext()
     # Using strings to determine whether to include an item in the image, and later we will use logical differentiation based on parameters.
     elif isinstance(stream_label, str):
+        import torchair
+
         return torchair.scope.npu_stream_switch(stream_label)  # Graph GE/ACL
     elif isinstance(stream_label,torch.npu.Stream):
         return torch.npu.stream(stream_label)  # eager

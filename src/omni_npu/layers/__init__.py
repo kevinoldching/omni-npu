@@ -5,6 +5,7 @@ import os
 from vllm.logger import init_logger
 logger = init_logger(__name__)
 
+from omni_npu.layers.attention.mm_encoder_attention import NPUMMEncoderAttention
 from omni_npu.layers.quantization.compressed_tensors.compressed_tensors import NPUCompressedTensorsConfig
 from omni_npu.layers.quantization.hifloat8 import Hifloat8Config
 from omni_npu.layers.fused_moe.layer import NPUUnquantizedFusedMoEMethod, NPUFusedMoE
@@ -31,4 +32,3 @@ if any(
     from omni_npu.layers.mome.mome import NPUAggregateConv
 else:
     pass
-

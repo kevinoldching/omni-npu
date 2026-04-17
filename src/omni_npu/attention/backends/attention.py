@@ -10,7 +10,7 @@ with the following adjustments:
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import List, Optional, Tuple, ClassVar
+from typing import ClassVar, List, Optional, Tuple
 import math
 import os
 import torch
@@ -140,6 +140,10 @@ class NPUAttentionBackend(AttentionBackend):
     def get_builder_cls():
         return NPUAttentionMetadataBuilder
 
+    @classmethod
+    def supports_attn_type(cls, attn_type: str) -> bool:
+        return attn_type in (AttentionType.DECODER, AttentionType.ENCODER_DECODER)
+
     @staticmethod
     def get_kv_cache_shape(
         num_blocks: int,
@@ -217,14 +221,15 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
             )
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
+        self.is_cross_attention = attn_type == AttentionType.ENCODER_DECODER
         self.attn_sinks = sinks
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
-        if attn_type != AttentionType.DECODER:
-            raise NotImplementedError(f"Only support decoder models, but {attn_type=}.")
-
         if self.num_heads % self.num_kv_heads != 0:
             raise RuntimeError("self.num_heads must be divisible by self.num_kv_heads")
+
+        if attn_type not in (AttentionType.DECODER, AttentionType.ENCODER_DECODER):
+            raise NotImplementedError(f"Only support decoder and encoder-decoder models, but {attn_type=}.")
 
         if NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE is None:
             NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE = ~torch.tril(
@@ -237,8 +242,8 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
         self,
         layer: AttentionLayer,
         query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
         kv_cache: Tuple,
         attn_metadata: NPUMetadata,
         output: Optional[torch.Tensor] = None,
@@ -254,16 +259,40 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
 
         if not (layer._k_scale_float == 1.0 and layer._v_scale_float == 1.0):
             raise RuntimeError("layer._k_scale_float and layer._v_scale_float must both be 1.0")
+        if self.is_cross_attention:
+            # This path is for Whisper-like encoder-decoder models, which are
+            # likely the only encoder-decoder models this backend will support.
+            if (key is None) != (value is None):
+                raise NotImplementedError(
+                    "NPU encoder-decoder attention requires key and value to be both present or both absent."
+                )
+            has_key_value = key is not None and value is not None
+            has_slot_mapping = (
+                attn_metadata.slot_mapping is not None
+                and attn_metadata.slot_mapping.numel() > 0
+            )
+            if has_key_value and not has_slot_mapping:
+                raise NotImplementedError(
+                    "NPU encoder-decoder attention requires slot_mapping when populating KV cache."
+                )
 
         # View q to TND, kv to TH.
         query = query.view(-1, self.num_heads, self.head_size).contiguous()
-        key = key.view(-1, self.num_kv_heads * key.shape[-1]).contiguous()
-        value = value.reshape(-1, self.num_kv_heads * value.shape[-1])
+        key = (key.view(-1, self.num_kv_heads * key.shape[-1]).contiguous()
+               if key is not None else None)
+        value = (value.reshape(-1, self.num_kv_heads * value.shape[-1])
+                 if value is not None else None)
 
         # npu kv rmsnorm not enable, use the default methods
         has_custom_models = "omni_custom_models" in os.environ.get("VLLM_PLUGINS", "")
         kv_rmsnorm_enabled = getattr(model_extra_config.operator_opt_config, 'enable_kv_rmsnorm_rope_cache', False)
-        if self.kv_sharing_target_layer_name is None and not (kv_rmsnorm_enabled and has_custom_models):
+        if (
+            self.kv_sharing_target_layer_name is None
+            and key is not None
+            and value is not None
+            and attn_metadata.slot_mapping is not None
+            and not (kv_rmsnorm_enabled and has_custom_models)
+        ):
             # update kv cache
             slots = attn_metadata.slot_mapping.view(-1, 1)
             torch_npu.npu_scatter_nd_update_(kv_cache[0].view(-1, key.shape[-1]), slots, key)
@@ -288,7 +317,7 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
                 "pre_tokens": self.sliding_window if self.sliding_window is not None else 0,
                 "next_tokens": next_tokens,
                 "sink_number": self.sink_len,
-                "atten_mask": NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE,
+                "atten_mask": None if self.is_cross_attention else NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE,
                 "actual_seq_qlen": actual_seq_qlen,
                 "actual_seq_kvlen": attn_metadata.seq_lens,
             }
@@ -314,7 +343,7 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
         use_bsnd = self.head_size == 256
         if use_bsnd:
             forward_context = get_forward_context()
-            
+
             # 1: Pure Decode Phase with no prefills (Graph capture is active here)
             if attn_metadata.num_prefills == 0:
                 query_decode = query.unsqueeze(1)
@@ -322,7 +351,7 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
                 value_cache = kv_cache[1]
                 block_table = attn_metadata.block_tables
                 block_size = kv_cache[0].shape[1]
-                
+
                 kwargs = {
                     "query": query_decode,
                     "key": key_cache,
@@ -337,10 +366,10 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
                     "atten_mask": None,
                     "actual_seq_lengths_kv": attn_metadata.seq_lens,
                 }
-                
+
                 attn_output_shape = query_decode.shape[:-1] + (self.head_size, )
                 attn_output = torch.empty(attn_output_shape, dtype=query.dtype, device=query.device)
-                
+
                 if forward_context.capturing:
                     softmax_lse = torch.empty(num_tokens, dtype=query.dtype, device=query.device)
                     capture_graph_task(
@@ -352,12 +381,12 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
                     )
                 else:
                     attn_output = torch_npu.npu_fused_infer_attention_score(**kwargs)[0]
-                
+
                 output.copy_(attn_output.view(-1, self.num_heads, self.head_size))
                 return output
 
             # 2 & 3: Hybrid / Prefill Phase (Graph capture is not active here)
-            
+
             # 2: Decode portion of a hybrid batch
             if attn_metadata.num_decode_tokens > 0:
                 query_decode = query[:attn_metadata.num_decode_tokens].unsqueeze(1)
@@ -383,6 +412,7 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
             for i in range(attn_metadata.num_decodes, attn_metadata.num_decodes + attn_metadata.num_prefills):
                 if attn_metadata.seq_lens[i] == 0:
                     continue
+                assert key is not None and value is not None
                 one_query = query[cu_q_lens[i] : cu_q_lens[i + 1]].unsqueeze(0)
                 one_key = key[cu_q_lens[i] : cu_q_lens[i + 1]].view(1, -1, self.num_kv_heads, self.head_size)
                 one_value = value[cu_q_lens[i] : cu_q_lens[i + 1]].view(1, -1, self.num_kv_heads, self.head_size)
@@ -396,18 +426,18 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
                     "scale": self.scale,
                     "block_table": None,
                     "block_size": 0,
-                    "sparse_mode": 3,
-                    "atten_mask": NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE,
+                    "sparse_mode": 0 if self.is_cross_attention else 3,
+                    "atten_mask": None if self.is_cross_attention else NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE,
                     "actual_seq_lengths_kv": attn_metadata.seq_lens[i : i +1],
                 }
                 attn_output = torch_npu.npu_fused_infer_attention_score(**kwargs)[0].view(-1, self.num_heads, self.head_size)
                 output[cu_q_lens[i] : cu_q_lens[i + 1]].copy_(attn_output)
-            
+
             return output
-        
+
         input_layout = "TND"
-        sparse_mode = 3
-        atten_mask = NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE
+        sparse_mode = 0 if self.is_cross_attention else 3
+        atten_mask = None if self.is_cross_attention else NPUAttentionBackendImpl.SHARE_MASK_TRIL_SPARSE
         next_tokens = 0
         kwargs = {
             "query": query[:actual_seq_qlen[-1]],
@@ -428,14 +458,14 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
             "actual_seq_qlen": actual_seq_qlen,
             "actual_seq_kvlen": attn_metadata.seq_lens,
         })
-        if self.sliding_window:
+        if self.sliding_window and not self.is_cross_attention:
             sparse_mode = 4
             kwargs.update({
                 "sparse_mode": sparse_mode,
                 "pre_tokens": self.sliding_window,
                 "next_tokens": next_tokens,
             })
-        if getattr(self, "attn_sinks", None) is not None:
+        if getattr(self, "attn_sinks", None) is not None and not self.is_cross_attention:
             kwargs.update({
                 "learnable_sink": self.attn_sinks.view(self.num_heads),
             })
@@ -456,7 +486,6 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
 
         output[:actual_seq_qlen[-1]].copy_(attn_output)
         return output
-
 class AscendAttentionState(Enum):
     PrefillNoCache = 0
     PrefillCacheHit = 1

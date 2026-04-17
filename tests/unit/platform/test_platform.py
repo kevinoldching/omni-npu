@@ -34,6 +34,56 @@ class TestNPUPlatform:
         platform = NPUPlatform()
         assert isinstance(platform, NPUPlatform)
 
+    def test_is_cuda_alike_is_false_for_normal_npu_callers(self, monkeypatch):
+        monkeypatch.setattr(
+            "omni_npu.platform.traceback.format_stack",
+            lambda: ["root", "caller", "is_cuda_alike"],
+        )
+        monkeypatch.setattr(
+            "omni_npu.platform.traceback.extract_stack",
+            lambda limit: [SimpleNamespace(filename="/tmp/normal.py", name="caller")],
+        )
+
+        assert NPUPlatform().is_cuda_alike() is False
+
+    def test_is_cuda_alike_is_true_for_parallel_config_callsite(self, monkeypatch):
+        monkeypatch.setattr(
+            "omni_npu.platform.traceback.format_stack",
+            lambda: [
+                "root",
+                "/opt/vllm/vllm/config/parallel.py current_platform.is_cuda_alike()",
+                "is_cuda_alike",
+            ],
+        )
+        monkeypatch.setattr(
+            "omni_npu.platform.traceback.extract_stack",
+            lambda limit: [
+                SimpleNamespace(
+                    filename="/tmp/moved/parallel.py",
+                    name="__post_init__",
+                )
+            ],
+        )
+
+        assert NPUPlatform().is_cuda_alike() is True
+
+    def test_is_cuda_alike_is_true_for_bind_kv_cache_callsite(self, monkeypatch):
+        monkeypatch.setattr(
+            "omni_npu.platform.traceback.format_stack",
+            lambda: ["root", "caller", "is_cuda_alike"],
+        )
+        monkeypatch.setattr(
+            "omni_npu.platform.traceback.extract_stack",
+            lambda limit: [
+                SimpleNamespace(
+                    filename="/opt/vllm/vllm/v1/worker/utils.py",
+                    name="bind_kv_cache",
+                )
+            ],
+        )
+
+        assert NPUPlatform().is_cuda_alike() is True
+
     def test_torch_npu_proxy_methods(self, monkeypatch):
         """Test all methods that directly proxy to torch.npu (consolidated test).
         

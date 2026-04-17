@@ -667,6 +667,27 @@ class NPUModelRunner(GPUModelRunner):
         with switch_torch_device():
             super().capture_model()
 
+    def _execute_mm_encoder(self, scheduler_output: "SchedulerOutput"):
+        # Mitigation for the upstream VLLM bug where the MM encoder output
+        # cache is never freed after _execute_mm_encoder, causing the cache to
+        # grow indefinitely and eventually OOM. The encoder cache is redundant
+        # for cross-attention models like Whisper and BART because the encoder
+        # output is passed directly to the decoder. The better fix is to avoid
+        # populating the cache in the first place, but that requires a larger
+        # upstream change.
+        encoder_outputs = super()._execute_mm_encoder(scheduler_output)
+        if not self.model_config.is_encoder_decoder:
+            return encoder_outputs
+
+        scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
+        for req_id, encoder_input_ids in scheduled_encoder_inputs.items():
+            req_state = self.requests[req_id]
+            for mm_input_id in encoder_input_ids:
+                mm_hash = req_state.mm_features[mm_input_id].identifier
+                self.encoder_cache.pop(mm_hash, None)
+
+        return encoder_outputs
+
     @torch.inference_mode()
     def execute_model(
         self,

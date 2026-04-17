@@ -21,12 +21,8 @@ import torch.nn.functional as F
 from transformers.activations import GELUActivation
 from transformers.configuration_utils import PretrainedConfig
 
-from vllm.v1.attention.ops.vit_attn_wrappers import (
-    vit_torch_sdpa_wrapper,
-)
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -34,6 +30,7 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.models.vision import (
     run_dp_sharded_mrope_vision_model,
@@ -107,97 +104,6 @@ def is_vit_use_data_parallel() -> bool:
         else None
     )
     return mm_encoder_tp_mode == "data"
-
-
-# ── MMEncoderAttention ─────────────────────────────────────────────────────
-
-
-@CustomOp.register("mm_encoder_attn")
-class MMEncoderAttention(CustomOp):
-    """Multi-headed attention without any cache, used for multimodal encoder."""
-
-    def __init__(
-        self,
-        num_heads: int,
-        head_size: int,
-        scale: float | None = None,
-        num_kv_heads: int | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__()
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.scale = scale
-        self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
-        self.layer_name = prefix
-
-        assert self.num_heads % self.num_kv_heads == 0
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
-
-        logger.info_once("Using SDPA for MMEncoderAttention on NPU.")
-
-    @classmethod
-    def enabled(cls) -> bool:
-        return True
-
-    def _maybe_expand_gqa(self, query, key, value):
-        if self.num_kv_heads == self.num_heads:
-            return query, key, value
-        key = key.repeat_interleave(self.num_queries_per_kv, dim=2)
-        value = value.repeat_interleave(self.num_queries_per_kv, dim=2)
-        return query, key, value
-
-    def view_qkv_to_4d(self, query, key, value, bsz, q_len, kv_len):
-        query = query.view(bsz, q_len, self.num_heads, self.head_size)
-        key = key.view(bsz, kv_len, self.num_kv_heads, self.head_size)
-        value = value.view(bsz, kv_len, self.num_kv_heads, self.head_size)
-        return self._maybe_expand_gqa(query, key, value)
-
-    def _apply_scale(self, query):
-        if self.scale is None:
-            return query
-        return query * self.scale
-
-    def _forward_sdpa(self, query, key, value, cu_seqlens=None):
-        bsz, q_len = query.size()[:2]
-        kv_len = key.size(1)
-        is_reshaped = query.dim() != 4
-        query, key, value = self.view_qkv_to_4d(query, key, value, bsz, q_len, kv_len)
-        # NOTE: vLLM 0.16.0 passes self.scale to SDPA so it only scales once.
-        # vLLM 0.12.0's vit_torch_sdpa_wrapper doesn't accept scale param,
-        # so we pass scale directly to F.scaled_dot_product_attention here.
-        if cu_seqlens is None:
-            q = query.transpose(1, 2)
-            k = key.transpose(1, 2)
-            v = value.transpose(1, 2)
-            out = F.scaled_dot_product_attention(
-                q, k, v, dropout_p=0.0, is_causal=False, scale=self.scale
-            )
-            out = out.transpose(1, 2)
-        else:
-            import einops
-            outputs = []
-            for i in range(1, len(cu_seqlens)):
-                start_idx = cu_seqlens[i - 1]
-                end_idx = cu_seqlens[i]
-                q_i = query[:, start_idx:end_idx]
-                k_i = key[:, start_idx:end_idx]
-                v_i = value[:, start_idx:end_idx]
-                q_i, k_i, v_i = (
-                    einops.rearrange(x, "b s h d -> b h s d") for x in [q_i, k_i, v_i]
-                )
-                output_i = F.scaled_dot_product_attention(
-                    q_i, k_i, v_i, dropout_p=0.0, scale=self.scale
-                )
-                output_i = einops.rearrange(output_i, "b h s d -> b s h d")
-                outputs.append(output_i)
-            out = torch.cat(outputs, dim=1)
-        if is_reshaped:
-            out = out.reshape(bsz, q_len, -1)
-        return out
-
-    def forward_native(self, query, key, value, cu_seqlens=None, max_seqlen=None):
-        return self._forward_sdpa(query, key, value, cu_seqlens)
 
 
 # ── Vision helpers ─────────────────────────────────────────────────────────

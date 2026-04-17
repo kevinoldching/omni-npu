@@ -159,6 +159,7 @@ def npu_attention_classes(monkeypatch):
 
         # Yield a dictionary with all the classes
         yield {
+            'attention_module': attn_mod,
             'NPUAttentionBackendImpl': _impl,
             'NPUMetadata': _meta,
             'NPUAttentionBackend': _backend,
@@ -188,6 +189,10 @@ class TestNPUAttentionBackendDefault(unittest.TestCase):
         self.assertIs(backend.get_impl_cls(), self.npu_attention_classes['NPUAttentionBackendImpl'])
         self.assertIs(backend.get_metadata_cls(), self.npu_attention_classes['NPUMetadata'])
         self.assertIs(backend.get_builder_cls(), self.npu_attention_classes['NPUAttentionMetadataBuilder'])
+        self.assertTrue(backend.supports_attn_type(AttentionType.DECODER))
+        self.assertTrue(backend.supports_attn_type(AttentionType.ENCODER_DECODER))
+        self.assertFalse(backend.supports_attn_type(AttentionType.ENCODER))
+        self.assertFalse(backend.supports_attn_type(AttentionType.ENCODER_ONLY))
 
     def test_kv_cache_shape_and_reshape(self):
         shape = self.impl_interface_cls.get_kv_cache_shape(
@@ -732,3 +737,232 @@ class TestNPUAttentionBackendDefaultImpl(unittest.TestCase):
             impl.forward(layer=layer, query=query, key=key, value=value, kv_cache=kv_cache, attn_metadata=metadata_hybrid, output=output)
             # 1 decode call + 1 valid prefill call (the 0-length prefill is bypassed)
             self.assertEqual(mock_decode.call_count, 2)
+
+@pytest.mark.unit
+class TestNPUAttentionBackendCrossAttention(unittest.TestCase):
+
+    @pytest.fixture(autouse=True)
+    def setup_classes(self, npu_attention_classes, monkeypatch):
+        self.backend_cls = npu_attention_classes['NPUAttentionBackend']
+        self.impl_cls = npu_attention_classes['NPUAttentionBackendImpl']
+        self.metadata_cls = npu_attention_classes['NPUMetadata']
+        self.AttentionType = npu_attention_classes['AttentionType']
+        self.attention_module = npu_attention_classes['attention_module']
+        mock_forward_ctx = MagicMock()
+        mock_forward_ctx.capturing = False
+        mock_forward_ctx.batch_descriptor = None
+        monkeypatch.setattr(
+            self.attention_module,
+            "get_forward_context",
+            MagicMock(return_value=mock_forward_ctx),
+        )
+
+    def test_backend_supports_cross_attention(self):
+        backend = self.backend_cls()
+        self.assertTrue(backend.supports_attn_type(self.AttentionType.ENCODER_DECODER))
+
+    def test_init_encoder_only_raises(self):
+        with self.assertRaises(NotImplementedError):
+            self.impl_cls(
+                num_heads=8,
+                head_size=128,
+                scale=0.125,
+                num_kv_heads=4,
+                attn_type=self.AttentionType.ENCODER_ONLY,
+            )
+
+    def test_cross_attention_first_step_uses_non_causal_settings(self):
+        impl = self.impl_cls(
+            num_heads=8,
+            head_size=128,
+            scale=0.125,
+            num_kv_heads=4,
+            attn_type=self.AttentionType.ENCODER_DECODER,
+        )
+        self.assertTrue(impl.is_cross_attention)
+
+        layer = MagicMock()
+        layer._k_scale_float = 1.0
+        layer._v_scale_float = 1.0
+
+        batch_size = 10
+        device = self.impl_cls.SHARE_MASK_TRIL_SPARSE.device
+        query = torch.randn(batch_size, 8, 128, device=device)
+        key = torch.randn(batch_size, 4, 128, device=device)
+        value = torch.randn(batch_size, 4, 128, device=device)
+        kv_cache = (
+            torch.zeros(batch_size ** 2, 16, 4 * 128, device=device),
+            torch.zeros(batch_size ** 2, 16, 4 * 128, device=device),
+        )
+        output = torch.empty_like(query)
+        prefill_output = output.clone()
+        metadata = self.metadata_cls(
+            num_actual_tokens=10,
+            block_tables=torch.randint(0, 100, (2, 10), device=device),
+            query_start_loc=[0, 10],
+            seq_lens=[1500],
+            max_query_len=1,
+            slot_mapping=torch.arange(10, device=device),
+            num_prefills=0,
+            num_decode_tokens=8,
+            num_decodes=2,
+        )
+
+        def fake_scatter_nd_update_(tensor, indices, updates):
+            if indices.ndim == 2 and indices.shape[1] == 1:
+                indices = indices.squeeze(1)
+            tensor[indices] = updates[:indices.shape[0]]
+            return tensor
+
+        with patch('torch_npu.npu_scatter_nd_update_', side_effect=fake_scatter_nd_update_), \
+         patch('torch_npu.npu_fused_infer_attention_score_v2', return_value=(prefill_output,)) as mock_decode:
+            impl.forward(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                kv_cache=kv_cache,
+                attn_metadata=metadata,
+                output=output,
+            )
+            kwargs = mock_decode.call_args.kwargs
+            self.assertEqual(kwargs["sparse_mode"], 0)
+            self.assertIsNone(kwargs["atten_mask"])
+            self.assertEqual(kwargs["actual_seq_kvlen"], [1500])
+
+    def test_cross_attention_later_step_skips_cache_write(self):
+        impl = self.impl_cls(
+            num_heads=8,
+            head_size=128,
+            scale=0.125,
+            num_kv_heads=4,
+            attn_type=self.AttentionType.ENCODER_DECODER,
+        )
+
+        layer = MagicMock()
+        layer._k_scale_float = 1.0
+        layer._v_scale_float = 1.0
+
+        batch_size = 10
+        device = self.impl_cls.SHARE_MASK_TRIL_SPARSE.device
+        query = torch.randn(batch_size, 8, 128, device=device)
+        kv_cache = (
+            torch.zeros(batch_size ** 2, 16, 4 * 128, device=device),
+            torch.zeros(batch_size ** 2, 16, 4 * 128, device=device),
+        )
+        output = torch.empty_like(query)
+        decode_output = output.clone()
+        metadata = self.metadata_cls(
+            num_actual_tokens=10,
+            block_tables=torch.randint(0, 100, (2, 10), device=device),
+            query_start_loc=[0, 10],
+            seq_lens=[1500],
+            max_query_len=1,
+            slot_mapping=torch.empty(0, dtype=torch.int64, device=device),
+            num_prefills=0,
+            num_decode_tokens=8,
+            num_decodes=2,
+        )
+
+        with patch('torch_npu.npu_scatter_nd_update_') as mock_scatter, \
+         patch('torch_npu.npu_fused_infer_attention_score_v2', return_value=(decode_output,)) as mock_decode:
+            result = impl.forward(
+                layer=layer,
+                query=query,
+                key=None,
+                value=None,
+                kv_cache=kv_cache,
+                attn_metadata=metadata,
+                output=output,
+            )
+            mock_scatter.assert_not_called()
+            mock_decode.assert_called_once()
+            self.assertIs(result, output)
+
+    def test_cross_attention_rejects_mismatched_key_value(self):
+        impl = self.impl_cls(
+            num_heads=8,
+            head_size=128,
+            scale=0.125,
+            num_kv_heads=4,
+            attn_type=self.AttentionType.ENCODER_DECODER,
+        )
+
+        layer = MagicMock()
+        layer._k_scale_float = 1.0
+        layer._v_scale_float = 1.0
+
+        device = self.impl_cls.SHARE_MASK_TRIL_SPARSE.device
+        query = torch.randn(1, 8, 128, device=device)
+        key = torch.randn(1, 4, 128, device=device)
+        output = torch.empty_like(query)
+        metadata = self.metadata_cls(
+            num_actual_tokens=1,
+            block_tables=torch.randint(0, 16, (1, 1), device=device),
+            query_start_loc=[0, 1],
+            seq_lens=[1],
+            max_query_len=1,
+            slot_mapping=torch.empty(0, dtype=torch.int64, device=device),
+            num_prefills=0,
+            num_decode_tokens=1,
+            num_decodes=1,
+        )
+
+        with self.assertRaisesRegex(NotImplementedError, "key and value"):
+            impl.forward(
+                layer=layer,
+                query=query,
+                key=key,
+                value=None,
+                kv_cache=(
+                    torch.empty(1, device=device),
+                    torch.empty(1, device=device),
+                ),
+                attn_metadata=metadata,
+                output=output,
+            )
+
+    def test_cross_attention_unsupported_input_fails_hard(self):
+        impl = self.impl_cls(
+            num_heads=8,
+            head_size=128,
+            scale=0.125,
+            num_kv_heads=4,
+            attn_type=self.AttentionType.ENCODER_DECODER,
+        )
+
+        layer = MagicMock()
+        layer._k_scale_float = 1.0
+        layer._v_scale_float = 1.0
+
+        device = self.impl_cls.SHARE_MASK_TRIL_SPARSE.device
+        query = torch.randn(4, 8, 128, device=device)
+        key = torch.randn(4, 4, 128, device=device)
+        value = torch.randn(4, 4, 128, device=device)
+        kv_cache = (
+            torch.zeros(16, 16, 4 * 128, device=device),
+            torch.zeros(16, 16, 4 * 128, device=device),
+        )
+        output = torch.empty_like(query)
+        metadata = self.metadata_cls(
+            num_actual_tokens=4,
+            block_tables=torch.randint(0, 16, (1, 4), device=device),
+            query_start_loc=[0, 4],
+            seq_lens=[4],
+            max_query_len=4,
+            slot_mapping=torch.empty(0, dtype=torch.int64, device=device),
+            num_prefills=0,
+            num_decode_tokens=0,
+            num_decodes=1,
+        )
+
+        with self.assertRaises(NotImplementedError):
+            impl.forward(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                kv_cache=kv_cache,
+                attn_metadata=metadata,
+                output=output,
+            )

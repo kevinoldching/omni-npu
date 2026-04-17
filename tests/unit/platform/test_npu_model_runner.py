@@ -68,6 +68,59 @@ class TestNPUModelRunner:
             assert torch.cuda is torch.npu
         assert torch.cuda is not torch.npu
 
+    def test_encoder_decoder_mm_encoder_cache_removed_after_execute(
+        self, monkeypatch
+    ):
+        runner = object.__new__(NPUModelRunner)
+        runner.model_config = SimpleNamespace(is_encoder_decoder=True)
+        runner.encoder_cache = {}
+        runner.requests = {
+            "req-1": SimpleNamespace(
+                mm_features=[
+                    SimpleNamespace(identifier="audio-hash"),
+                ],
+            ),
+        }
+        scheduler_output = SimpleNamespace(
+            scheduled_encoder_inputs={"req-1": [0]},
+        )
+        encoder_outputs = [torch.empty(1)]
+
+        def fake_execute_mm_encoder(self, scheduler_output):
+            self.encoder_cache["audio-hash"] = encoder_outputs[0]
+            return encoder_outputs
+
+        monkeypatch.setattr(
+            GPUModelRunner,
+            "_execute_mm_encoder",
+            fake_execute_mm_encoder,
+        )
+
+        assert runner._execute_mm_encoder(scheduler_output) is encoder_outputs
+        assert "audio-hash" not in runner.encoder_cache
+
+    def test_non_encoder_decoder_mm_encoder_cache_kept(self, monkeypatch):
+        runner = object.__new__(NPUModelRunner)
+        runner.model_config = SimpleNamespace(is_encoder_decoder=False)
+        runner.encoder_cache = {}
+        scheduler_output = SimpleNamespace(
+            scheduled_encoder_inputs={"req-1": [0]},
+        )
+        encoder_outputs = [torch.empty(1)]
+
+        def fake_execute_mm_encoder(self, scheduler_output):
+            self.encoder_cache["audio-hash"] = encoder_outputs[0]
+            return encoder_outputs
+
+        monkeypatch.setattr(
+            GPUModelRunner,
+            "_execute_mm_encoder",
+            fake_execute_mm_encoder,
+        )
+
+        assert runner._execute_mm_encoder(scheduler_output) is encoder_outputs
+        assert runner.encoder_cache["audio-hash"] is encoder_outputs[0]
+
     def test_npu_runner_init(self, monkeypatch):
         """Test NPUModelRunner initialization.
 

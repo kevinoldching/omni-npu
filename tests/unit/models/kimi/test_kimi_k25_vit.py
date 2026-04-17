@@ -11,7 +11,6 @@ from omni_npu.vllm_patches.patches.models.kimi.kimi_k25_vit import (
     KimiK25VisionConfig,
     KimiK25MultiModalProjector,
     Learnable2DInterpPosEmbDivided_fixed,
-    MMEncoderAttention,
     MLP2,
     MoonVision3dPatchEmbed,
     MoonViT3dEncoder,
@@ -54,33 +53,12 @@ class _FakeQKVParallelLinear(nn.Module):
         return self.linear(x), None
 
 
-def _fake_vit_torch_sdpa_wrapper(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-) -> torch.Tensor:
-    """CPU-friendly stand-in for vit_torch_sdpa_wrapper.
+class _FakeMMEncoderAttention(nn.Module):
+    def __init__(self, *args, **kwargs):
+        super().__init__()
 
-    Returns tensor shaped as [seq, batch, hidden], matching vLLM wrapper API.
-    """
-    bsz, seq_len, num_heads, head_dim = q.shape
-    out = torch.empty((bsz, seq_len, num_heads, head_dim), dtype=q.dtype, device=q.device)
-
-    for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist()):
-        q_seg = q[:, start:end].transpose(1, 2)
-        k_seg = k[:, start:end].transpose(1, 2)
-        v_seg = v[:, start:end].transpose(1, 2)
-        seg_out = torch.nn.functional.scaled_dot_product_attention(
-            q_seg,
-            k_seg,
-            v_seg,
-            dropout_p=0.0,
-            is_causal=False,
-        )
-        out[:, start:end] = seg_out.transpose(1, 2)
-
-    return out.permute(1, 0, 2, 3).reshape(seq_len, bsz, num_heads * head_dim)
+    def forward(self, query, key, value, **kwargs):
+        return query
 
 
 @pytest.fixture
@@ -93,9 +71,9 @@ def mock_parallel_layers(monkeypatch):
     monkeypatch.setattr(vit_mod, "QKVParallelLinear", _FakeQKVParallelLinear)
     monkeypatch.setattr(vit_mod, "ReplicatedLinear",
                         lambda in_f, out_f, **kw: _FakeParallelLinear(in_f, out_f, **kw))
+    monkeypatch.setattr(vit_mod, "MMEncoderAttention", _FakeMMEncoderAttention)
     monkeypatch.setattr(vit_mod, "is_vit_use_data_parallel", lambda: False)
     monkeypatch.setattr(vit_mod, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(vit_mod, "vit_torch_sdpa_wrapper", _fake_vit_torch_sdpa_wrapper)
 
 
 # ── is_vit_use_data_parallel tests ────────────────────────────────────────
@@ -145,70 +123,6 @@ class TestIsVitUseDataParallel:
         )
         monkeypatch.setattr(config_mod, "get_current_vllm_config", lambda: fake_config)
         assert is_vit_use_data_parallel() is False
-
-
-# ── MMEncoderAttention tests ─────────────────────────────────────────────
-
-
-@pytest.mark.usefixtures("default_vllm_config")
-class TestMMEncoderAttention:
-
-    def test_init_basic(self):
-        attn = MMEncoderAttention(num_heads=4, head_size=64)
-        assert attn.num_heads == 4
-        assert attn.head_size == 64
-        assert attn.num_kv_heads == 4
-        assert attn.num_queries_per_kv == 1
-        assert attn.scale is None
-
-    def test_init_with_gqa(self):
-        attn = MMEncoderAttention(num_heads=8, head_size=64, num_kv_heads=2)
-        assert attn.num_kv_heads == 2
-        assert attn.num_queries_per_kv == 4
-
-    def test_init_invalid_gqa_raises(self):
-        with pytest.raises(AssertionError):
-            MMEncoderAttention(num_heads=7, head_size=64, num_kv_heads=3)
-
-    def test_apply_scale_none(self):
-        attn = MMEncoderAttention(num_heads=1, head_size=4, scale=None)
-        q = torch.randn(1, 2, 4)
-        out = attn._apply_scale(q)
-        assert torch.equal(out, q)
-
-    def test_apply_scale_value(self):
-        attn = MMEncoderAttention(num_heads=1, head_size=4, scale=0.5)
-        q = torch.ones(1, 2, 4)
-        out = attn._apply_scale(q)
-        assert torch.allclose(out, torch.full_like(q, 0.5))
-
-    def test_maybe_expand_gqa_no_expand(self):
-        attn = MMEncoderAttention(num_heads=4, head_size=8)
-        q = torch.randn(1, 2, 4, 8)
-        k = torch.randn(1, 2, 4, 8)
-        v = torch.randn(1, 2, 4, 8)
-        qo, ko, vo = attn._maybe_expand_gqa(q, k, v)
-        assert torch.equal(qo, q)
-        assert torch.equal(ko, k)
-        assert torch.equal(vo, v)
-
-    def test_maybe_expand_gqa_expand(self):
-        attn = MMEncoderAttention(num_heads=4, head_size=8, num_kv_heads=2)
-        q = torch.randn(1, 2, 4, 8)
-        k = torch.randn(1, 2, 2, 8)
-        v = torch.randn(1, 2, 2, 8)
-        qo, ko, vo = attn._maybe_expand_gqa(q, k, v)
-        assert ko.shape == (1, 2, 4, 8)
-        assert vo.shape == (1, 2, 4, 8)
-
-    def test_forward_native_sdpa_no_cu_seqlens(self):
-        attn = MMEncoderAttention(num_heads=2, head_size=4, scale=0.5)
-        bsz, seq_len, hidden = 1, 3, 8
-        q = torch.randn(bsz, seq_len, hidden)
-        k = torch.randn(bsz, seq_len, hidden)
-        v = torch.randn(bsz, seq_len, hidden)
-        out = attn.forward_native(q, k, v)
-        assert out.shape == (bsz, seq_len, hidden)
 
 
 # ── apply_rope tests ─────────────────────────────────────────────────────
@@ -668,37 +582,6 @@ class TestKimiK25MultiModalProjector:
         out = proj(x)
         # Projector merges each (kh*kw) patch group into one embedding.
         assert out.shape == (3, 16)
-
-
-# ── MMEncoderAttention extended tests ────────────────────────────────────
-
-
-@pytest.mark.usefixtures("default_vllm_config")
-class TestMMEncoderAttentionExtended:
-
-    def test_forward_sdpa_with_cu_seqlens(self, monkeypatch):
-        monkeypatch.setattr(vit_mod, "vit_torch_sdpa_wrapper", _fake_vit_torch_sdpa_wrapper)
-        attn = MMEncoderAttention(num_heads=2, head_size=4, scale=0.5)
-        bsz, seq_len, hidden = 1, 6, 8
-        q = torch.randn(bsz, seq_len, hidden)
-        k = torch.randn(bsz, seq_len, hidden)
-        v = torch.randn(bsz, seq_len, hidden)
-        cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
-        out = attn._forward_sdpa(q, k, v, cu_seqlens=cu_seqlens)
-        assert out.shape == (bsz, seq_len, hidden)
-
-    def test_enabled(self):
-        assert MMEncoderAttention.enabled() is True
-
-    def test_view_qkv_to_4d(self):
-        attn = MMEncoderAttention(num_heads=2, head_size=4)
-        bsz, q_len, kv_len = 1, 3, 3
-        q = torch.randn(bsz, q_len, 8)
-        k = torch.randn(bsz, kv_len, 8)
-        v = torch.randn(bsz, kv_len, 8)
-        qo, ko, vo = attn.view_qkv_to_4d(q, k, v, bsz, q_len, kv_len)
-        assert qo.shape == (bsz, q_len, 2, 4)
-        assert ko.shape == (bsz, kv_len, 2, 4)
 
 
 # ── Learnable2DInterpPosEmbDivided_fixed extended tests ──────────────────

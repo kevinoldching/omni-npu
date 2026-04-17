@@ -108,9 +108,16 @@ class NPUPlatform(Platform):
     def is_cuda_alike(self) -> bool:
         """Stateless version of [torch.cuda.is_available][]."""
         scope = traceback.format_stack()[-2]
+        caller = traceback.extract_stack(limit=2)[0]
+        caller_file = caller.filename.replace("\\", "/")
         is_npu = getattr(self, "device_type", None) == "npu"
         if is_npu:
             if "parallel.py" in scope and "is_cuda_alike" in scope:
+                return True
+            if (
+                caller.name == "bind_kv_cache"
+                and caller_file.endswith("vllm/v1/worker/utils.py")
+            ):
                 return True
         return self._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM)
 

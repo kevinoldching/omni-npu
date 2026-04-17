@@ -3,8 +3,6 @@
 import importlib
 import sys
 
-import pytest
-
 
 def test_injects_config_into_vllm_configs():
     """After import, KimiK25Config should be on vllm.transformers_utils.configs."""
