@@ -1,3 +1,4 @@
+import copy
 import os
 import socket
 import struct
@@ -23,6 +24,7 @@ from omni_npu.connector.llmdatadist_manager_v1 import (
     LINK_TIMEOUT,
     RETRYABLE_CODES,
     NUM_DIE_PER_MACH,
+    get_pp_partition,
     ip_port_to_int,
     unzip_kv_cache_dict,
     unzip_kv_cache_list,
@@ -65,6 +67,7 @@ def mock_vllm_config():
     config.parallel_config.data_parallel_rank = 0
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.data_parallel_size = 1
+    config.parallel_config.pipeline_parallel_size = 1
     yield config
 
 
@@ -141,7 +144,7 @@ class TestLLMDataDistManager:
         mock_llm_datadist.link_clusters.return_value = LLMStatusCode.LLM_SUCCESS, None
 
         with patch.object(manager, '_get_cluster_id_list', return_value=[12345]):
-            with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 0)):
+            with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 1, 0)):
                 with patch.object(manager, '_get_local_ip', return_value="127.0.0.1"):
                     manager.register_link((12345,), 0, 0)
         
@@ -153,7 +156,7 @@ class TestLLMDataDistManager:
         mock_llm_datadist.link_clusters.return_value = (1, "error")
         
         with patch.object(manager, '_get_cluster_id_list', return_value=[12345]):
-            with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 0)):
+            with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 1, 0)):
                 with patch.object(manager, '_get_local_ip', return_value="127.0.0.1"):
                     with pytest.raises(Exception, match="link failed"):
                         manager.register_link((12345,), 0, 0)
@@ -165,7 +168,7 @@ class TestLLMDataDistManager:
         mock_llm_datadist.unlink_clusters.return_value = LLMStatusCode.LLM_SUCCESS, None
         
         with patch.object(manager, '_get_cluster_id_list', return_value=[12345]):
-            with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 0)):
+            with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 1, 0)):
                 with patch.object(manager, '_get_local_ip', return_value="127.0.0.1"):
                     manager.close_link((12345, ), 0, 0, 0)
         
@@ -177,7 +180,7 @@ class TestLLMDataDistManager:
         mock_llm_datadist.unlink_clusters.return_value = (1, "error")  # Non-success status
         
         with patch.object(manager, '_get_cluster_id_list', return_value=[12345]):
-            with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 0)):
+            with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 1, 0)):
                 with patch.object(manager, '_get_local_ip', return_value="127.0.0.1"):
                     with pytest.raises(Exception, match="unlink failed"):
                         manager.close_link(12345, 0, 0, 0)
@@ -257,20 +260,20 @@ class TestLLMDataDistManager:
 
         with patch.object(manager, "_refresh_link"):
             with pytest.raises(RuntimeError):
-                manager.pull_kv([0], [0], 12345, 0)
+                manager.pull_kv([0], [0], 12345, 0, None)
 
         mock_llm_datadist.cache_manager.pull_blocks.side_effect = ValueError
 
         with patch.object(manager, "_refresh_link"):
             with pytest.raises(RuntimeError):
-                manager.pull_kv([0], [0], 12345, 0)
+                manager.pull_kv([0], [0], 12345, 0, None)
 
         from omni_npu.connector import llmdatadist_manager_v1
         llmdatadist_manager_v1.KV_CACHE_RETRY_TIMES = 0
 
         with patch.object(manager, "_refresh_link"):
             with pytest.raises(RuntimeError):
-                manager.pull_kv([0], [0], 12345, 0)
+                manager.pull_kv([0], [0], 12345, 0, None)
 
     def test_pull_kv_success(self, mock_vllm_config, mock_llm_datadist, mock_world_group):
         manager = LLMDataDistManager(mock_vllm_config, "127.0.0.1", 8000)
@@ -278,13 +281,28 @@ class TestLLMDataDistManager:
         # Mock registered_kv_caches
         mock_cache = MagicMock()
         manager.registered_kv_caches = [mock_cache]
-        
         # Mock _pull_blocks to return True
         with patch.object(manager, '_pull_blocks', return_value=True):
-            manager.pull_kv([0], [0], 12345, 0)
+            manager.pull_kv([0], [0], 12345, 0, None)
         
             # Verify _pull_blocks was called
             manager._pull_blocks.assert_called_once()
+
+    def test_pull_kv_success_pp(self, mock_vllm_config, mock_llm_datadist, mock_world_group):
+        mock_vllm_config_pp = copy.deepcopy(mock_vllm_config)
+        mock_vllm_config_pp.kv_transfer_config.kv_role = "kv_consumer"
+        manager = LLMDataDistManager(mock_vllm_config_pp, "127.0.0.1", 8000)
+        
+        # Mock registered_kv_caches
+        mock_cache = MagicMock()
+        manager.registered_kv_caches = [mock_cache]
+        manager.registered_kv_caches_tensor = [(torch.ones(1), torch.ones(1))]
+        # Mock _pull_blocks to return True
+        with patch.object(manager, '_pull_blocks', return_value=True):
+            manager.pull_kv([0], [0], 12345, 0, [1, 1])
+        
+            # Verify _pull_blocks was called
+            assert manager._pull_blocks.call_count == 2
 
     def test_pull_kv_failure_then_success_with_refresh(self, mock_vllm_config, mock_llm_datadist, mock_world_group):
         manager = LLMDataDistManager(mock_vllm_config, "127.0.0.1", 8000)
@@ -296,7 +314,7 @@ class TestLLMDataDistManager:
         # Mock _pull_blocks to fail first, then succeed
         with patch.object(manager, '_pull_blocks', side_effect=[False, True]):
             with patch.object(manager, '_refresh_link'):
-                manager.pull_kv([0], [0], 12345, 0)
+                manager.pull_kv([0], [0], 12345, 0, None)
         
             # _pull_blocks should be called twice (first fail, then success after refresh)
             assert manager._pull_blocks.call_count == 2
@@ -312,7 +330,7 @@ class TestLLMDataDistManager:
         with patch.object(manager, '_pull_blocks', return_value=False):
             with patch.object(manager, '_refresh_link'):
                 with pytest.raises(RuntimeError, match="Failed to pull kv even if rebuild the kv link!"):
-                    manager.pull_kv([0], [0], 12345, 0)
+                    manager.pull_kv([0], [0], 12345, 0, None)
 
     def test_refresh_link_success(self, mock_vllm_config, mock_llm_datadist, mock_world_group):
         manager = LLMDataDistManager(mock_vllm_config, "127.0.0.1", 8000)
@@ -356,13 +374,13 @@ class TestLLMDataDistManager:
         manager = LLMDataDistManager(mock_vllm_config, "127.0.0.1", 8000)
         
         # Mock cluster_id_to_ip_port
-        with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 0)):
+        with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 1, 0)):
             result = manager._get_cluster_id_list([12345], 0, 0, 0)
         
         assert len(result) == 1
         assert isinstance(result[0], int)
 
-        with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 0)):
+        with patch.object(manager, 'cluster_id_to_ip_port', return_value=("127.0.0.1:8000", 1, 1, 0)):
             result = manager._get_cluster_id_list(12345, 0, 0, 0)
 
         assert len(result) == 1
@@ -407,6 +425,29 @@ class TestLLMDataDistManager:
         # New unzip/register behavior groups same-shape tensors into one cache desc.
         assert len(manager.registered_kv_caches) == 1
 
+    def test_register_memory_pp(self, mock_vllm_config, mock_llm_datadist, mock_world_group, mock_block_cache_key):
+        manager = LLMDataDistManager(mock_vllm_config, "127.0.0.1", 8000)
+        manager.data_dist_config.is_prefill = False # only decode support registering remote pp kv blocks
+        # Create mock KV caches with tuple
+        kv_cache = {
+            'layer.0': (torch.randn(4, 8, 16, dtype=torch.float16), torch.randn(4, 8, 16, dtype=torch.float16)),
+            'layer.1': (torch.randn(4, 8, 16, dtype=torch.float16), torch.randn(4, 8, 16, dtype=torch.float16))
+        }
+        
+        mock_cache = MagicMock()
+        mock_llm_datadist.cache_manager.register_blocks_cache.return_value = mock_cache
+        kv_cache_config = MagicMock()
+        kv_cache_group = MagicMock()
+        kv_cache_group.layer_names = ['layer.0', 'layer.1']
+        kv_cache_config.kv_cache_groups = [kv_cache_group]
+        manager.register_memory(kv_cache, kv_cache_config)
+        
+        # Verify the cache was registered
+        assert len(manager.registered_kv_caches) == 1
+
+        manager._register_remote_pp_partition([1, 1])
+
+
     def test_register_memory_duplicate_call(self, mock_vllm_config, mock_llm_datadist, mock_world_group):
         manager = LLMDataDistManager(mock_vllm_config, "127.0.0.1", 8000)
         
@@ -424,12 +465,13 @@ class TestLLMDataDistManager:
         manager = LLMDataDistManager(mock_vllm_config, "127.0.0.1", 8000)
         
         # Create a test cluster_id
-        cluster_id = ip_port_to_int("127.0.0.1:8000", 2)
+        cluster_id = ip_port_to_int("127.0.0.1:8000", 2, 4)
         
-        ip_port, tp_size, tp_rank = manager.cluster_id_to_ip_port(cluster_id)
+        ip_port, tp_size, pp_size, tp_rank = manager.cluster_id_to_ip_port(cluster_id)
         
         assert ip_port == "127.0.0.1:8000"
         assert tp_size == 2
+        assert pp_size == 4
         assert tp_rank == 0
 
     def test_cluster_id_to_ip_port_invalid_type(self, mock_vllm_config, mock_llm_datadist, mock_world_group):
@@ -511,21 +553,33 @@ class TestHelper:
 
 
     @pytest.mark.parametrize(
-        "ip_port,tp_size",
+        "ip_port,tp_size,pp_size",
         [
-            ("127.0.0.1:8000", 1),
-            ("0.0.0.0:0", 65535),
+            ("127.0.0.1:8000", 1, 1),
+            ("0.0.0.0:0", 256, 1),
+            ("127.0.0.1:8000", 1, 256),
         ],
     )
-    def test_ip_port_to_int(self, ip_port, tp_size):
-        val = ip_port_to_int(ip_port, tp_size)
+    def test_ip_port_to_int(self, ip_port, tp_size, pp_size):
+        val = ip_port_to_int(ip_port, tp_size, pp_size)
         assert isinstance(val, int)
 
 
     def test_ip_port_to_int_invalid_port(self):
         with pytest.raises(ValueError):
-            ip_port_to_int("127.0.0.1:70000", 1)
+            ip_port_to_int("127.0.0.1:70000", 1, 1)
 
+    def test_get_pp_partition(self):
+        val = get_pp_partition(num_hidden_layers=61, pp_size=2, partition="31,30")
+        assert val == [31,30]
+        val = get_pp_partition(num_hidden_layers=61, pp_size=3, partition=None)
+        assert val == [20, 21, 20]
+        with pytest.raises(ValueError):
+            val = get_pp_partition(num_hidden_layers=61, pp_size=2, partition="a,b")
+        with pytest.raises(ValueError):
+            val = get_pp_partition(num_hidden_layers=61, pp_size=3, partition="31,30")
+        with pytest.raises(ValueError):
+            val = get_pp_partition(num_hidden_layers=61, pp_size=2, partition="30,30")
 
 class TestLLMDataDistConfig:
     @pytest.fixture
@@ -535,6 +589,7 @@ class TestLLMDataDistConfig:
         mock_vllm_config.kv_transfer_config.kv_role = "kv_producer"
         mock_vllm_config.parallel_config.data_parallel_rank = 0
         mock_vllm_config.parallel_config.tensor_parallel_size = 2
+        mock_vllm_config.parallel_config.pipeline_parallel_size = 2
         mock_vllm_config.parallel_config.data_parallel_size = 2
         mock_vllm_config.kv_transfer_config.kv_parallel_size = 2
         mock_vllm_config.kv_transfer_config.kv_connector_extra_config = {"kv_producer_dp_size": 1}

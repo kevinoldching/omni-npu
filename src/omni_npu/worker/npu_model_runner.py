@@ -56,6 +56,7 @@ from omni_npu.worker.npu_mem_pool import NpuMemAllocator
 from omni_npu.sample.sampler import NPUSamplerV1
 from omni_npu.sample.rejection_sampler import NPURejectionSampler
 from omni_npu.compilation.acl_graph import ACLGraphWrapper, set_graph_params
+from omni_npu.model_config.config_loader.loader import model_extra_config
 from omni_npu.plugin_decorators import (
     init_config_decorator,
     prepare_inputs_decorator,
@@ -747,6 +748,38 @@ class NPUModelRunner(GPUModelRunner):
         return self.model
 
     @torch.inference_mode()
+    def sync_and_slice_intermediate_tensors(
+        self,
+        num_tokens: int,
+        intermediate_tensors: IntermediateTensors | None,
+        sync_self: bool,
+    ) -> IntermediateTensors:
+        assert sync_self == True
+        return intermediate_tensors
+
+    @torch.inference_mode()
+    def sync_and_slice_intermediate_tensors_dummy_run(
+        self,
+        num_tokens: int,
+        intermediate_tensors: IntermediateTensors | None,
+        sync_self: bool,
+    ) -> IntermediateTensors:
+        assert sync_self == False
+        assert self.intermediate_tensors is not None
+
+        tp = self.vllm_config.parallel_config.tensor_parallel_size
+        is_rs = model_extra_config.parall_config.ena_seq_parallel
+
+        return IntermediateTensors(
+            {
+                k: v[: num_tokens // tp]
+                if is_rs
+                else v[:num_tokens]
+                for k, v in self.intermediate_tensors.items()
+            }
+        )
+        return intermediate_tensors
+    @torch.inference_mode()
     def _dummy_run(
         self,
         num_tokens: int,
@@ -968,7 +1001,7 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     )
 
-                intermediate_tensors = self.sync_and_slice_intermediate_tensors(
+                intermediate_tensors = self.sync_and_slice_intermediate_tensors_dummy_run(
                     num_tokens_padded, None, False
                 )
 

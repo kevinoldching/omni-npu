@@ -27,6 +27,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
     get_dcp_group,
+    get_pp_group,
 )
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -60,6 +61,7 @@ class ReqMeta:
     remote_block_ids: list[int]
     remote_host: str
     remote_cluster_id: str
+    remote_pp_partition: Optional[list[int]]
     spec_token_ids: Optional[list[int]]
     remote_dp_rank: Optional[int]
     remote_request_id: Optional[str]
@@ -89,6 +91,7 @@ class DatadistConnectorMetadata(KVConnectorMetadata):
             remote_cluster_id=kv_transfer_params["remote_cluster_id"],
             spec_token_ids=kv_transfer_params["spec_token_ids"],
             remote_dp_rank=kv_transfer_params.get("remote_dp_rank", 0),
+            remote_pp_partition=kv_transfer_params.get("remote_pp_partition", None),
             remote_request_id=kv_transfer_params.get("remote_request_id", None),
             token_num=token_num,
         )
@@ -130,13 +133,14 @@ class LLMDataDistConnector(KVConnectorBase_V1, SupportsHMA):
         self.host_port = get_config_from_dict_or_env(vllm_config.kv_transfer_config, "kv_port",
                                                      "VLLM_LLMDATADIST_ZMQ_PORT", "5568", int)
         dp_rank = vllm_config.parallel_config.data_parallel_rank
+        pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.host_port += dp_rank
         self.is_prefill = vllm_config.kv_transfer_config.kv_role == "kv_producer"
         self._connector_metadata: Optional[DatadistConnectorMetadata] = DatadistConnectorMetadata()
-
+        self.pp_partition = self.datadist_config.pp_partition
         if role == KVConnectorRole.SCHEDULER:
             if self.is_prefill:
-                self.connector_scheduler = PrefillConnectorScheduler(vllm_config, self.host_cluster_id, self.host_ip, str(self.host_port))
+                self.connector_scheduler = PrefillConnectorScheduler(vllm_config, self.host_cluster_id, self.pp_partition, self.host_ip, str(self.host_port))
             else:
                 self.connector_scheduler = DecodeConnectorScheduler(vllm_config)
             self.connector_worker = None
@@ -248,9 +252,10 @@ class LLMDataDistConnector(KVConnectorBase_V1, SupportsHMA):
 class PrefillConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
-    def __init__(self, vllm_config, host_cluster_id: str, host_ip: str, host_port: str):
+    def __init__(self, vllm_config, host_cluster_id: str, pp_partition: list[int], host_ip: str, host_port: str):
         self.vllm_config = vllm_config
         self.host_cluster_id = host_cluster_id
+        self.pp_partition = pp_partition
         self.host_ip = host_ip
         self.host_port = host_port
         logger.info("Initializing LLMDataDist Scheduler %s %s %s", host_cluster_id, host_ip, host_port)
@@ -300,6 +305,7 @@ class PrefillConnectorScheduler:
             remote_block_ids=block_ids,
             remote_cluster_id=self.host_cluster_id,
             remote_host_ip=f"tcp://{self.host_ip}:{self.host_port}",
+            remote_pp_partition=self.pp_partition,
             spec_token_ids=spec_token_ids,
             remote_dp_rank=self.vllm_config.parallel_config.data_parallel_rank,
             remote_request_id=request.request_id,
@@ -315,6 +321,8 @@ class PrefillConnectorWorker:
         self.host_ip = host_ip
         self.host_port = host_port
         self.rank = get_tensor_model_parallel_rank()
+        self.pp_rank = get_pp_group().rank_in_group
+        self.host_port = str(int(self.host_port) + self.pp_rank)
         self.remote_hb_info_lock = threading.Lock()
         self.remote_hb_info = {}
         self.ctx = zmq.Context()
@@ -323,8 +331,7 @@ class PrefillConnectorWorker:
         datadist_host_port = LLMDATADIST_BASE_PORT
         self.datadist_manager = manager_cls(vllm_config, self.host_ip, datadist_host_port)
         self.kv_cache_config = kv_cache_config
-
-        if self.rank == 0:
+        if self.rank == 0 and self.pp_rank == 0:
             self.input_socket = self.ctx.socket(zmq.constants.PULL)
             self.input_socket.bind(f"tcp://{self.host_ip}:{self.host_port}")
             logger.info(f"ConnectWorker bind tcp://{self.host_ip}:{self.host_port}")
@@ -364,7 +371,7 @@ class PrefillConnectorWorker:
 
             for remote_cluster_id in tmp_hb_info:
                 # cluster id of other instance needs
-                ip_port, tp_size, tp_rank = self.datadist_manager.cluster_id_to_ip_port(int(remote_cluster_id))
+                ip_port, tp_size, pp_size, tp_rank = self.datadist_manager.cluster_id_to_ip_port(int(remote_cluster_id))
                 logger.warning(f"remote heartbeat timeout: {ip_port=}, {remote_cluster_id=}")
                 port = int(ip_port.split(":")[1])
                 if port == 0:
@@ -414,12 +421,13 @@ class PrefillConnectorWorker:
         """
         all_done_sending: set[str] = set()
         all_done_recving: set[str] = set()
-        if self.rank == 0:
+        if self.rank == 0 and self.pp_rank == 0:
             # Update requests_finish_time with new finish times from metadata
             with self._transfer_lock:
                 self.requests_finish_time.update(
                     {req_id: meta.finish_time for req_id, meta in metadata.requests.items()}
                 )
+                
                 current_time = time.monotonic()
                 # Identify requests whose finish time exceeds BLOCK_RELEASE_DELAY
                 out_date_reqs = []
@@ -440,13 +448,14 @@ class PrefillConnectorWorker:
                 return all_done_sending, all_done_recving
 
             with self._transfer_lock:
-                for req_id in self.receive_req_list:
+                for req_idx in range(len(self.receive_req_list) - 1, -1, -1):
+                    req_id = self.receive_req_list[req_idx]
                     logger.debug(f"Get_finished: request {req_id}")
-                    all_done_sending.add(req_id)
-                    # if the request's kv has been received, remove it from requests_finish_time
                     if req_id in self.requests_finish_time:
+                        all_done_sending.add(req_id)
+                        # if the request's kv has been received, remove it from requests_finish_time
                         del self.requests_finish_time[req_id]
-                self.receive_req_list.clear()
+                        self.receive_req_list.remove(req_id)
 
         return all_done_sending, all_done_recving
 
@@ -461,7 +470,7 @@ class PrefillConnectorWorker:
                         cluster_id_str = id_list[0].split(":", 1)[1]
                         try:
                             cluster_id = int(cluster_id_str)
-                            ip_port, tp_size, tp_rank = self.datadist_manager.cluster_id_to_ip_port(cluster_id)
+                            ip_port, tp_size, pp_size, tp_rank = self.datadist_manager.cluster_id_to_ip_port(cluster_id)
                             logger.debug(f"get heartbeat {ip_port=}, {cluster_id_str=}")
                             # update timestamp
                             with self.remote_hb_info_lock:
@@ -663,10 +672,10 @@ class DecodeConnectorWorker:
             tmp_sub_ips = []
             with self.datadist_manager.registered_link_infos_lock:
                 for host_cluster_id, dp_rank, d_rank in self.datadist_manager.registered_link_infos:
-                    remote_ip_port, tp_size, tp_rank = self.datadist_manager.cluster_id_to_ip_port(host_cluster_id[1])
+                    remote_ip_port, tp_size, pp_size, tp_rank = self.datadist_manager.cluster_id_to_ip_port(host_cluster_id[1])
                     hb_sub_ip = remote_ip_port.split(":")[0]
-                    hb_sub_port = int(os.environ.get("VLLM_LLMDATADIST_HEARTBEAT_PORT", int(remote_ip_port.split(":")[1]) - 1))
-                    hb_ip_port = f"tcp://" + hb_sub_ip + f":{hb_sub_port}"
+                    hb_sub_port = int(os.environ.get("VLLM_LLMDATADIST_HEARTBEAT_PORT", int(remote_ip_port.split(":")[1]) - 100))
+                    hb_ip_port = f"tcp://" + hb_sub_ip + f":{hb_sub_port + dp_rank}"
                     if hb_ip_port in self.hb_server_info.keys():
                         socket, ts = self.hb_server_info[hb_ip_port]
                         try:
@@ -808,6 +817,7 @@ class DecodeConnectorWorker:
                 request_id=req_id,
                 remote_request_id=meta.remote_request_id,
                 remote_host_ip=meta.remote_host,
+                remote_pp_partition=meta.remote_pp_partition,
                 prefill_dp_rank=meta.remote_dp_rank,
                 tp_cvt=tp_cvt,
             )
@@ -824,11 +834,12 @@ class DecodeConnectorWorker:
         request_id: str,
         remote_request_id: str,
         remote_host_ip: str,
+        remote_pp_partition: list[int],
         prefill_dp_rank: int,
         tp_cvt: TP_Convertor = None,
     ):
         start = time.time()
-        self.datadist_manager.pull_kv(remote_block_ids, local_block_ids, dst_cluster_id, prefill_dp_rank)
+        self.datadist_manager.pull_kv(remote_block_ids, local_block_ids, dst_cluster_id, prefill_dp_rank, remote_pp_partition)
 
         if tp_cvt is not None:
             tp_cvt.transfer_done = True

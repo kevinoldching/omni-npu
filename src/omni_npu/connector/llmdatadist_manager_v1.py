@@ -7,6 +7,7 @@ import struct
 import threading
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from functools import cached_property
 from typing import Union
 
@@ -15,6 +16,7 @@ import torch
 from llm_datadist import (
     BlocksCacheKey,
     CacheDesc,
+    Cache,
     LLMClusterInfo,
     LLMConfig,
     LLMDataDist,
@@ -24,6 +26,7 @@ from llm_datadist import (
 )
 
 from vllm.config import VllmConfig
+import vllm.envs as envs
 from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
@@ -68,6 +71,7 @@ RETRYABLE_CODES = [
 
 NUM_DIE_PER_MACH = int(os.getenv("NUM_DIE_PER_MACH", "16"))
 
+
 class LLMDataDistConfig:
     """
     Configuration for the separate deployment.
@@ -81,6 +85,8 @@ class LLMDataDistConfig:
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
         self.tp_rank = 0
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
+        self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
+        self.pp_partition = get_pp_partition(vllm_config.model_config.model_arch_config.total_num_hidden_layers, self.pp_size, envs.VLLM_PP_LAYER_PARTITION)
         self.dp_size = vllm_config.parallel_config.data_parallel_size
 
         if ignore_load_rank:
@@ -90,7 +96,7 @@ class LLMDataDistConfig:
         else:
             self.rank = get_world_group().rank_in_group
             self.local_rank = get_world_group().local_rank
-            self.cluster_id = ip_port_to_int(f"{self.local_host_ip}:{int(self.host_port)+self.local_rank}", self.tp_size)
+            self.cluster_id = ip_port_to_int(f"{self.local_host_ip}:{int(self.host_port)+self.local_rank}", self.tp_size, self.pp_size)
 
         # will be used in d side to checkout which P rank is selected to build kv link
         self.kv_parallel_size = self.kv_transfer_config.kv_parallel_size
@@ -102,7 +108,7 @@ class LLMDataDistConfig:
         timestamp_ms = round(time.monotonic() * 1_000)
         # host_cluster_id is a list, in order to handle the case that multi-node for one TP group
         ip_integers = [
-            ip_port_to_int(f"{ip}:{host_port}", self.tp_size)
+            ip_port_to_int(f"{ip}:{host_port}", self.tp_size, self.pp_size)
             for ip in host_ip_list
         ]
 
@@ -178,6 +184,11 @@ class LLMDataDistConfig:
     def is_prefill(self):
         return self.role == LLMRole.PROMPT
 
+@dataclass
+class PPKVCaches:
+    cache: Cache
+    pp_rank: int
+    model_id: int
 
 class LLMDataDistManager:
     def __init__(self, vllm_config: VllmConfig, local_host_ip, host_port):
@@ -199,6 +210,8 @@ class LLMDataDistManager:
 
         self.registered_kv_caches = []
         self.registered_kv_caches_tensor = []
+        self.registered_remote_pp_partition = None
+        self.registered_pp_kv_caches = []
         self.rank_link_info_map = {}
         # the look-up table for pull kv, managed by each dp process
         # { key: (host_cluster_id, prefill_dp_rank, d_rank), value:[prompt_cluster_id_list] }
@@ -274,7 +287,7 @@ class LLMDataDistManager:
         clusters = []
         for PROMPT_CLUSTER_ID in prompt_cluster_id_list:
             cluster = LLMClusterInfo()
-            host_ip, tp_size, tp_rank = self.cluster_id_to_ip_port(PROMPT_CLUSTER_ID)
+            host_ip, tp_size, pp_size, tp_rank = self.cluster_id_to_ip_port(PROMPT_CLUSTER_ID)
             remote_host_ip, port = host_ip.split(':')
             cluster.remote_cluster_id = PROMPT_CLUSTER_ID
             cluster.append_local_ip_info(self._get_local_ip(), 0)
@@ -298,7 +311,7 @@ class LLMDataDistManager:
         clusters = []
         for PROMPT_CLUSTER_ID in prompt_cluster_id_list:
             cluster = LLMClusterInfo()
-            host_ip, tp_size, tp_rank = self.cluster_id_to_ip_port(PROMPT_CLUSTER_ID)
+            host_ip, tp_size, pp_size, tp_rank = self.cluster_id_to_ip_port(PROMPT_CLUSTER_ID)
             remote_host_ip, port = host_ip.split(':')
             cluster.remote_cluster_id = PROMPT_CLUSTER_ID
             cluster.append_local_ip_info(self._get_local_ip(), 0)
@@ -360,12 +373,55 @@ class LLMDataDistManager:
         logger.error("kv cache pull blocks exhausted attempts without success")
         return False
 
-    def pull_kv(self, src_blocks, tgt_blocks, prompt_cluster_id, prefill_dp_rank):
+    def _register_remote_pp_partition(self, prefill_pp_partition):
+        self.registered_remote_pp_partition = prefill_pp_partition
+        for kv_cache in self.registered_pp_kv_caches:
+            logger.info(f"unregister {kv_cache=}")
+            self.data_dist_engine.cache_manager.unregister_cache(kv_cache.cache_id)
+        self.registered_pp_kv_caches = []
+        for model_id, sub_kv_caches_without_pp in enumerate(self.registered_kv_caches_tensor):
+            if len(sub_kv_caches_without_pp) == sum(prefill_pp_partition):
+                sub_kv_caches_list = []
+                for length in prefill_pp_partition:
+                    sub_kv_caches_list.append(sub_kv_caches_without_pp[:length])
+                    sub_kv_caches_without_pp = sub_kv_caches_without_pp[length:]
+            else:
+                sub_kv_caches_list = [sub_kv_caches_without_pp]
+            for i, sub_kv_caches in enumerate(sub_kv_caches_list):
+                cache_desc = CacheDesc(num_tensors=len(sub_kv_caches), shape=tuple(sub_kv_caches[0].shape), data_type=TORCH_DTYPE_TO_NPU_DTYPE[sub_kv_caches[0].dtype])
+                cache_addrs = [int(item.data_ptr()) for item in sub_kv_caches]
+                assert not self.data_dist_config.is_prefill
+                cache = self.data_dist_engine.cache_manager.register_blocks_cache(cache_desc, cache_addrs, None)
+                if len(sub_kv_caches_list) == 1:
+                    self.registered_pp_kv_caches.append(PPKVCaches(cache=cache, pp_rank=len(prefill_pp_partition) - 1, model_id=model_id))
+                else:
+                    self.registered_pp_kv_caches.append(PPKVCaches(cache=cache, pp_rank=i, model_id=model_id))
+
+    def _modify_cluster_id_by_pp(self, cluster_id, pp_rank):
+        ip_port, tp_size, pp_size, _ = self.cluster_id_to_ip_port(cluster_id)
+        ip, port = ip_port.split(':')
+        port = int(port) + tp_size * pp_rank
+        ip_port = f"{ip}:{port}"
+        return ip_port_to_int(ip_port, tp_size, pp_size, tp_rank=0)
+
+    def pull_kv(self, src_blocks, tgt_blocks, prompt_cluster_id, prefill_dp_rank, prefill_pp_partition):
         """ pull kv from remote cache to local cache, support to refresh link when pull kv fails """
         torch.npu.set_device(f"npu:{self.local_rank}")
-        for model_id, kv_cache in enumerate(self.registered_kv_caches):
+        if prefill_pp_partition is not None and self.registered_remote_pp_partition != prefill_pp_partition:
+            self._register_remote_pp_partition(prefill_pp_partition)
+        has_pp = prefill_pp_partition is not None
+        list_to_pull = self.registered_pp_kv_caches if has_pp else self.registered_kv_caches
+        for i, kv_cache in enumerate(list_to_pull):
+            if has_pp:
+                pp_rank = kv_cache.pp_rank
+                model_id = kv_cache.model_id
+                kv_cache = kv_cache.cache
+            else:
+                pp_rank = 0
+                model_id = i
+            prompt_cluster_id_with_pp = self._modify_cluster_id_by_pp(prompt_cluster_id, pp_rank)
             prompt_cache_key = BlocksCacheKey(
-                prompt_cluster_id=prompt_cluster_id, model_id=model_id)
+                prompt_cluster_id=prompt_cluster_id_with_pp, model_id=model_id)
             ret = self._pull_blocks(prompt_cache_key, kv_cache,
                                     src_blocks, tgt_blocks)
             if not ret:
@@ -412,7 +468,7 @@ class LLMDataDistManager:
            host_cluster_ids = [host_cluster_ids]
         ip_ports = []
         for host_cluster_id in host_cluster_ids:
-            ip_port, prefill_tp_size, _ = self.cluster_id_to_ip_port(host_cluster_id)
+            ip_port, prefill_tp_size, prefill_pp_size, _ = self.cluster_id_to_ip_port(host_cluster_id)
             ip_ports.append(ip_port)
         # decode_tp_size = self.data_dist_config.kv_parallel_size
         decode_tp_size = self.tp_size # set decode_tp_size using parallel_config instead of kv_config
@@ -421,13 +477,13 @@ class LLMDataDistManager:
 
         p_rank_start = get_p_start_rank(prefill_tp_size, 1, decode_tp_size, self.dp_size,
                                         decode_num, decode_id, d_rank)
-        p_rank_list = [p_rank_start + dp_idx * prefill_tp_size for dp_idx in range(self.prefill_dp_size)]
+        p_rank_list = [p_rank_start + idx * prefill_tp_size for idx in range(self.prefill_dp_size * prefill_pp_size)]
         cluster_id_list = []
         for p_rank in p_rank_list:
             ip_port = ip_ports[p_rank // NUM_DIE_PER_MACH]
             ip, port_str = ip_port.split(':')
             port = int(port_str) + (p_rank % NUM_DIE_PER_MACH)
-            cluster_id = ip_port_to_int(f"{ip}:{port}", prefill_tp_size)
+            cluster_id = ip_port_to_int(f"{ip}:{port}", prefill_tp_size, prefill_pp_size)
             cluster_id_list.append(cluster_id)
         return cluster_id_list
 
@@ -470,6 +526,7 @@ class LLMDataDistManager:
 
             cache = self.data_dist_engine.cache_manager.register_blocks_cache(cache_desc, cache_addrs, cache_key)
             self.registered_kv_caches.append(cache)
+            self.registered_kv_caches_tensor.append(sub_kv_caches)
         logger.debug(f" ***** registered_kv_caches num:{len(self.registered_kv_caches)}")
 
     def unregister_memory(self):
@@ -478,6 +535,7 @@ class LLMDataDistManager:
                 logger.info(f"unregister {kv_cache=}")
                 self.data_dist_engine.cache_manager.unregister_cache(kv_cache.cache_id)
         self.registered_kv_caches = []
+        self.registered_kv_caches_tensor = []
 
     def cluster_id_to_ip_port(self, cluster_id):
         """Extract ip_port from int64 cluster id (inverse of ip_port_to_int)."""
@@ -485,13 +543,14 @@ class LLMDataDistManager:
             raise TypeError("cluster_id must be int type")
 
         # Extract fields (reverse order of packing)
-        tp_size = cluster_id & 0xFFFF              # Lower 16 bits
-        port = (cluster_id >> 16) & 0xFFFF         # Next 16 bits
-        ip_int = (cluster_id >> 32) & 0xFFFFFFFF   # Upper 32 bits
-
+        pp_size = (cluster_id & 0xFF) + 1          # [0, 8) bits
+        tp_size = ((cluster_id >> 8) & 0xFF) + 1   # [8, 16) bits
+        port = (cluster_id >> 16) & 0xFFFF         # [16, 32) bits
+        ip_int = (cluster_id >> 32) & 0xFFFFFFFF   # [32, 64) bits
+        
         ip = socket.inet_ntoa(struct.pack('!I', ip_int))
 
-        return f"{ip}:{port}", tp_size, 0  # tp_rank always 0
+        return f"{ip}:{port}", tp_size, pp_size, 0  # tp_rank always 0
 
 
 def unzip_kv_cache_dict(kv_caches: dict[str, Union[torch.Tensor, tuple[torch.Tensor, ...]]]) -> list[list[torch.Tensor]]:
@@ -618,7 +677,7 @@ def maybe_split_kv_caches_for_spec_layers(flatten_kv_caches):
     else:
         return flatten_kv_caches_split
 
-def ip_port_to_int(ip_port, tp_size, tp_rank=0):
+def ip_port_to_int(ip_port, tp_size, pp_size, tp_rank=0):
     """ convert ip_port to int64 cluster id
 
     layout:
@@ -628,12 +687,38 @@ def ip_port_to_int(ip_port, tp_size, tp_rank=0):
     port = int(port_str)
     if not (0 <= port <= 65535):
         raise ValueError(" port must be in 0-65535 ")
+    if not (1 <= tp_size <= (1 << 8)):
+        raise ValueError(f" tp size ({tp_size}) must be in 1-{(1 << 8)} ")
+    if not (1 <= pp_size <= (1 << 8)):
+        raise ValueError(f" pp size ({pp_size}) must be in 1-{(1 << 8)} ")
     # convert IP to 4 byte boolean
     ip_bytes = socket.inet_aton(ip)
     # convert 4 byte IP to 32 bit int
     ip_int = struct.unpack('!I', ip_bytes)[0]
     # now we only contain ip, port, tp_size, tp_rank is ignored for simplification
     # result = (ip_int << 48) | (port << 32) | (tp_size << 16) | (tp_rank)
-    result = (ip_int << 32) | (port << 16) | (tp_size & 0xFFFF)
+    result = (ip_int << 32) | (port << 16) | ((tp_size - 1) << 8) | (pp_size - 1)
     return result
 
+def get_pp_partition(num_hidden_layers, pp_size, partition):
+    if pp_size == 1:
+        return None
+    if partition is not None:
+        try:
+            partitions = [int(layer) for layer in partition.split(",")]
+        except ValueError as err:
+            raise ValueError(
+                "Invalid partition string: {}".format(partition)
+            ) from err
+        if len(partitions) != pp_size:
+            raise ValueError(f"{len(partitions)=} does not match {pp_size=}.")
+        if sum(partitions) != num_hidden_layers:
+            raise ValueError(f"{sum(partitions)=} does not match {num_hidden_layers=}.")
+    else:
+        layers_per_partition = num_hidden_layers // pp_size
+        partitions = [layers_per_partition for _ in range(pp_size)]
+
+        if remaining_layers := num_hidden_layers % pp_size:
+            for i in range(2, remaining_layers + 2):
+                partitions[-i] += 1
+    return partitions

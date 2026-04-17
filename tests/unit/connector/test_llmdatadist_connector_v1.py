@@ -127,6 +127,8 @@ class TestLLMDataDistConnectorV1LifeCycle:
             mock4 = stack.enter_context(patch("omni_npu.connector.llmdatadist_manager_v1.BlocksCacheKey"))
             mock_dcp = stack.enter_context(patch("omni_npu.connector.llmdatadist_connector_v1.get_dcp_group"))
             mock_dcp.return_value.world_size = 0
+            mock_get_pp_group = stack.enter_context(patch("omni_npu.connector.llmdatadist_connector_v1.get_pp_group"))
+            mock_get_pp_group.return_value.rank_in_group = 0
             kv_cache_config = MagicMock()
 
             connector_p = LLMDataDistConnector(vllm_config_p, KVConnectorRole.WORKER, kv_cache_config)
@@ -137,7 +139,7 @@ class TestLLMDataDistConnectorV1LifeCycle:
             kv_caches = [torch.empty(1, 1, 1, 1, 1)]
             connector_d.register_kv_caches(kv_caches)
 
-            request_p = create_request(do_remote_decode=True)
+            request_p = create_request(request_id=1, do_remote_decode=True)
             scheduler_p.add_request(request_p)
             scheduler_output = scheduler_p.schedule()
 
@@ -148,7 +150,7 @@ class TestLLMDataDistConnectorV1LifeCycle:
             runner_output = create_model_runner_output(reqs=[request_p])
             core_output = scheduler_p.update_from_output(scheduler_output, runner_output)
 
-            request_d = create_request(do_remote_prefill=True)
+            request_d = create_request(request_id=1, do_remote_prefill=True)
             request_d.kv_transfer_params.update(core_output[0].outputs[0].kv_transfer_params)
 
             scheduler_d.add_request(request_d)
@@ -157,6 +159,9 @@ class TestLLMDataDistConnectorV1LifeCycle:
             connector_d.bind_connector_metadata(scheduler_output.kv_connector_metadata)
             forward_context = MagicMock()
             connector_d.start_load_kv(forward_context)
+
+            scheduler_output = scheduler_p.schedule()
+            connector_p.bind_connector_metadata(scheduler_output.kv_connector_metadata)
 
             time_out_limit = 10
             finished_flags = [False, False]
@@ -209,6 +214,7 @@ def mock_vllm_config():
     config.parallel_config.data_parallel_rank = 0
     config.parallel_config.data_parallel_rank_local = 0
     config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.pipeline_parallel_size = 1
     config.additional_config.get.return_value = False
     return config
 
@@ -233,6 +239,13 @@ def mock_datadist_manager():
 @pytest.fixture
 def mock_get_tp_rank():
     with patch(f"{PARALLEL_STATE_PATH}.get_tensor_model_parallel_rank", return_value=0) as mock:
+        yield mock
+
+@pytest.fixture
+def mock_get_pp_group():
+    mock_group = MagicMock()
+    mock_group.rank_in_group = 0
+    with patch(f"{PARALLEL_STATE_PATH}.get_pp_group", return_value=mock_group) as mock:
         yield mock
 
 
@@ -302,6 +315,7 @@ class TestReqMeta:
             spec_token_ids=None,
             remote_dp_rank=0,
             remote_request_id="req_1",
+            remote_pp_partition=None,
             token_num=None, # only used in DCP
         )
         assert meta.local_block_ids == [1, 2, 3]
@@ -368,28 +382,31 @@ class TestLLMDataDistConnector:
         mock_vllm_config.kv_transfer_config.kv_role = "kv_producer" if is_prefill else "kv_consumer"
 
         with patch(f"{PATH_PREFIX}.get_local_ip", return_value="127.0.0.1"):
-            connector = LLMDataDistConnector(mock_vllm_config, role)
+            with ExitStack() as stack:
+                mock_get_pp_group = stack.enter_context(patch("omni_npu.connector.llmdatadist_connector_v1.get_pp_group"))
+                mock_get_pp_group.return_value.rank_in_group = 0
+                connector = LLMDataDistConnector(mock_vllm_config, role)
 
-            assert connector.datadist_config is not None
-            assert connector.host_cluster_id is not None
-            assert connector.host_ip == "127.0.0.1"
-            assert connector.host_port is not None
-            assert connector.is_prefill == is_prefill
+                assert connector.datadist_config is not None
+                assert connector.host_cluster_id is not None
+                assert connector.host_ip == "127.0.0.1"
+                assert connector.host_port is not None
+                assert connector.is_prefill == is_prefill
 
-            if role == KVConnectorRole.SCHEDULER:
-                assert connector.connector_scheduler is not None
-                assert connector.connector_worker is None
-                if is_prefill:
-                    assert isinstance(connector.connector_scheduler, PrefillConnectorScheduler)
-                else:
-                    assert isinstance(connector.connector_scheduler, DecodeConnectorScheduler)
-            elif role == KVConnectorRole.WORKER:
-                assert connector.connector_worker is not None
-                assert connector.connector_scheduler is None
-                if is_prefill:
-                    assert isinstance(connector.connector_worker, PrefillConnectorWorker)
-                else:
-                    assert isinstance(connector.connector_worker, DecodeConnectorWorker)
+                if role == KVConnectorRole.SCHEDULER:
+                    assert connector.connector_scheduler is not None
+                    assert connector.connector_worker is None
+                    if is_prefill:
+                        assert isinstance(connector.connector_scheduler, PrefillConnectorScheduler)
+                    else:
+                        assert isinstance(connector.connector_scheduler, DecodeConnectorScheduler)
+                elif role == KVConnectorRole.WORKER:
+                    assert connector.connector_worker is not None
+                    assert connector.connector_scheduler is None
+                    if is_prefill:
+                        assert isinstance(connector.connector_worker, PrefillConnectorWorker)
+                    else:
+                        assert isinstance(connector.connector_worker, DecodeConnectorWorker)
 
     def test_init_no_kv_transfer_config(self, mock_vllm_config):
         mock_vllm_config.kv_transfer_config = None
@@ -483,19 +500,19 @@ class TestLLMDataDistConnector:
 
 class TestPrefillConnectorScheduler:
     def test_get_num_new_matched_tokens(self, mock_vllm_config):
-        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", "127.0.0.1", "5568")
+        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", [1, 2], "127.0.0.1", "5568")
         req = MagicMock()
         num, bool_val = scheduler.get_num_new_matched_tokens(req, 10)
         assert num == 0
         assert bool_val is False
 
     def test_update_state_after_alloc(self, mock_vllm_config):
-        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", "127.0.0.1", "5568")
+        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", [1, 2], "127.0.0.1", "5568")
         # Should pass without error, no side effects expected from the implementation
         scheduler.update_state_after_alloc(MagicMock(), MagicMock(), 0)
 
     def test_build_connector_metadata(self, mock_vllm_config):
-        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", "127.0.0.1", "5568")
+        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", [1, 2], "127.0.0.1", "5568")
         finish_time = time.monotonic()
         scheduler.requests_finish_time = {"req_1": finish_time, "req_2": time.monotonic() - 10}
 
@@ -510,7 +527,7 @@ class TestPrefillConnectorScheduler:
 
     def test_request_finished(self, mock_vllm_config):
         mock_vllm_config.parallel_config.data_parallel_rank = 1
-        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", "127.0.0.1", "5568")
+        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", [1, 2], "127.0.0.1", "5568")
 
         req = MagicMock()
         req.request_id = "req_1"
@@ -533,7 +550,7 @@ class TestPrefillConnectorScheduler:
         assert "req_1" in scheduler.requests_finish_time
 
     def test_request_finished_not_length_capped(self, mock_vllm_config):
-        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", "127.0.0.1", "5568")
+        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", [1, 2], "127.0.0.1", "5568")
 
         req = MagicMock()
         req.request_id = "req_1"
@@ -549,7 +566,7 @@ class TestPrefillConnectorScheduler:
         assert "req_1" not in scheduler.requests_finish_time
 
     def test_request_finished_no_blocks(self, mock_vllm_config):
-        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", "127.0.0.1", "5568")
+        scheduler = PrefillConnectorScheduler(mock_vllm_config, "cluster_1", [1, 2], "127.0.0.1", "5568")
 
         req = MagicMock()
         req.request_id = "req_1"
@@ -567,7 +584,7 @@ class TestPrefillConnectorScheduler:
 
 class TestPrefillConnectorWorker:
     @pytest.mark.parametrize("tp_rank", [0, 1])
-    def test_init(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_zmq_context, mock_threading_thread, tp_rank):
+    def test_init(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_get_pp_group, mock_zmq_context, mock_threading_thread, tp_rank):
         mock_get_tp_rank.return_value = tp_rank
         worker = PrefillConnectorWorker(mock_vllm_config, "127.0.0.1", "5568")
 
@@ -588,7 +605,7 @@ class TestPrefillConnectorWorker:
             assert not worker.input_socket.bind.called if hasattr(worker, 'input_socket') else True
             assert worker.thread is not None
 
-    def test_heartbeat_timer_func(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_zmq_context, mock_threading_thread):
+    def test_heartbeat_timer_func(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_get_pp_group, mock_zmq_context, mock_threading_thread):
         mock_get_tp_rank.return_value = 0
         worker = PrefillConnectorWorker(mock_vllm_config, "127.0.0.1", "5568")
 
@@ -601,7 +618,7 @@ class TestPrefillConnectorWorker:
              patch.object(worker, 'hb_socket') as mock_hb_socket:
 
             cluster_2 = 1
-            mock_manager.cluster_id_to_ip_port.side_effect = [("127.0.0.2:0", 1, 0), ("127.0.0.2:1", 1, 0), ("127.0.0.2:1", 1, 0)]
+            mock_manager.cluster_id_to_ip_port.side_effect = [("127.0.0.2:0", 1, 1, 0), ("127.0.0.2:1", 1, 1, 0), ("127.0.0.2:1", 1, 1, 0)]
             worker.remote_hb_info = {1: mock_time, 2: mock_time, 3: mock_time}
 
             # Run once to trigger timeout logic
@@ -617,7 +634,7 @@ class TestPrefillConnectorWorker:
             worker.ctx.socket.return_value.connect.assert_called()
             assert worker.ctx.socket.return_value.send_string.call_count == 2
 
-    def test_heartbeat_server_func(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_zmq_context, mock_threading_thread):
+    def test_heartbeat_server_func(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_get_pp_group, mock_zmq_context, mock_threading_thread):
         mock_get_tp_rank.return_value = 1
         worker = PrefillConnectorWorker(mock_vllm_config, "127.0.0.1", "5568")
         with patch.object(worker.ctx, 'socket') as mock_socket:
@@ -628,7 +645,7 @@ class TestPrefillConnectorWorker:
                 pass
             worker.datadist_manager.force_unlink.assert_called_once_with(1)
 
-    def test_get_finished_rank_0(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_zmq_context, mock_threading_thread):
+    def test_get_finished_rank_0(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_get_pp_group, mock_zmq_context, mock_threading_thread):
         mock_get_tp_rank.return_value = 0
         worker = PrefillConnectorWorker(mock_vllm_config, "127.0.0.1", "5568")
 
@@ -657,7 +674,7 @@ class TestPrefillConnectorWorker:
         assert "req_old" not in worker.requests_finish_time
         assert "req_new" in worker.requests_finish_time
 
-    def test_get_finished_rank_non_zero(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_zmq_context, mock_threading_thread):
+    def test_get_finished_rank_non_zero(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_get_pp_group, mock_zmq_context, mock_threading_thread):
         mock_get_tp_rank.return_value = 1
         worker = PrefillConnectorWorker(mock_vllm_config, "127.0.0.1", "5568")
 
@@ -668,14 +685,14 @@ class TestPrefillConnectorWorker:
         assert sending == set()
         assert recving == set()
 
-    def test_start_load_kv(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_zmq_context, mock_threading_thread):
+    def test_start_load_kv(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_get_pp_group, mock_zmq_context, mock_threading_thread):
         worker = PrefillConnectorWorker(mock_vllm_config, "127.0.0.1", "5568")
         metadata = DatadistConnectorMetadataPrefill()
         # Should pass without error, no side effects expected from the implementation
         worker.start_load_kv(metadata)
 
     @run_in_process
-    def test_get_pulled_kv_req_list(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_zmq_context):
+    def test_get_pulled_kv_req_list(self, mock_vllm_config, mock_datadist_manager, mock_get_tp_rank, mock_get_pp_group, mock_zmq_context):
         mock_zmq_context.socket.return_value.poll.return_value = True
 
         count = 0
@@ -691,7 +708,7 @@ class TestPrefillConnectorWorker:
             else:
                 exit()
 
-        mock_datadist_manager.return_value.cluster_id_to_ip_port.return_value = (0, 0, 0)
+        mock_datadist_manager.return_value.cluster_id_to_ip_port.return_value = (0, 0, 0, 0)
         mock_zmq_context.socket.return_value.recv_string.side_effect = recv_side_effect
         worker = PrefillConnectorWorker(mock_vllm_config, "127.0.0.1", "5568")
 
@@ -878,6 +895,7 @@ class TestDecodeConnectorWorker:
                 "remote_cluster_id": "cluster_1",
                 "remote_host_ip": "tcp://127.0.0.1:5568",
                 "remote_request_id": "remote_req_1",
+                "remote_pp_partition": None,
                 "remote_dp_rank": 0,
                 "spec_token_ids": [],
             }
@@ -890,6 +908,7 @@ class TestDecodeConnectorWorker:
                 "remote_cluster_id": "cluster_1",
                 "remote_host_ip": "tcp://127.0.0.1:5568",
                 "remote_request_id": "remote_req_1",
+                "remote_pp_partition": None,
                 "remote_dp_rank": 0,
                 "spec_token_ids": [],
             }
@@ -932,7 +951,7 @@ class TestDecodeConnectorWorker:
              patch.object(worker, "ctx") as mock_ctx, \
              patch(f"{PATH_PREFIX}.time") as mock_time:
             mock_manager.registered_link_infos = [((0, 0), 0, 0), ((0, 0), 0, 0), ((0, 0), 0, 0)]
-            mock_manager.cluster_id_to_ip_port.side_effect = [("127.0.0.1:123", 2, 0), ("127.0.0.1:123", 2, 0), ("127.0.0.1:123", 2, 0)]
+            mock_manager.cluster_id_to_ip_port.side_effect = [("127.0.0.1:123", 2, 1, 0), ("127.0.0.1:123", 2, 1, 0), ("127.0.0.1:123", 2, 1, 0)]
             mock_ctx.socket.return_value.recv_string.side_effect = ["data", zmq.error.Again]
             mock_time.sleep.return_value = StopIteration
             mock_time.time.side_effect = [0, 0, int(1e9)]

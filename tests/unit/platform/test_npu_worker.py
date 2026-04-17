@@ -4,6 +4,8 @@ from unittest.mock import MagicMock
 import torch
 import pytest
 from omni_npu.worker.npu_worker import NPUWorker
+from vllm.sequence import IntermediateTensors
+from vllm.v1.outputs import ModelRunnerOutput
 from tests.unit.platform.utils import create_vllm_config, DeviceConfig
 
 
@@ -644,15 +646,37 @@ class TestNpuWorker:
             total_num_scheduled_tokens=3,
             num_scheduled_tokens=[1, 2, 3],
         )
-        mock_output = MagicMock()
+        mock_output = IntermediateTensors(MagicMock())
         worker.model_runner.execute_model.return_value = mock_output
-
+        
         # Test case: normal execution (no profiler)
         worker.profiler = None
+        mock_tp_group = SimpleNamespace(rank_in_group=0)
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_worker.get_tp_group",
+            lambda: mock_tp_group,
+        )
+        
+        mock_send_recv = lambda *args, **kwargs: MagicMock()
+        mock_pp_group = MagicMock()
+        mock_pp_group.is_first_rank = False
+        mock_pp_group.recv_tensor_dict = mock_send_recv
+        mock_pp_group.send_tensor_dict = mock_send_recv
+        monkeypatch.setattr("omni_npu.worker.npu_worker.get_pp_group",
+                            mock_pp_group)
         result = worker.execute_model(mock_scheduler_output)
-        assert result is mock_output
+        assert result is None
         worker.model_runner.execute_model.assert_called_once_with(
-            mock_scheduler_output)
+            mock_scheduler_output, None)
+
+        # Test case: pp logic
+        mock_output = ModelRunnerOutput(req_ids=MagicMock(), req_id_to_index=MagicMock())
+        worker.model_runner.execute_model.return_value = mock_output
+        
+        mock_pp_group.is_first_rank = True
+        monkeypatch.setattr("omni_npu.worker.npu_worker.get_pp_group",
+                            mock_pp_group)
+        result = worker.execute_model(mock_scheduler_output)
 
         # Test case: profiler exists but token threshold is not enabled
         mock_profiler = MagicMock()

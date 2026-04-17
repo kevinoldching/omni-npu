@@ -3,6 +3,7 @@
 
 import os
 from typing import Optional, Union
+from types import NoneType
 
 import torch
 import torch_npu
@@ -12,6 +13,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_random_seed
 from vllm.platforms import current_platform
+from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.distributed.ec_transfer import ensure_ec_transfer_initialized
 from vllm.distributed.kv_transfer import (
@@ -19,7 +21,10 @@ from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
 )
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import (
+    get_tp_group,
+    get_pp_group,
+)
 from vllm.model_executor.layers.batch_invariant import init_batch_invariance
 from vllm.distributed import (
     ensure_model_parallel_initialized,
@@ -258,19 +263,41 @@ class NPUWorker(WorkerBase):
         scheduler_output: "SchedulerOutput",  # type: ignore[name-defined]
     ) -> Optional[Union[ModelRunnerOutput, AsyncModelRunnerOutput]]:
         if envs.VLLM_TORCH_PROFILER_DIR and self._use_token_for_profile:
-            if not self.profile_already_start and scheduler_output.total_num_scheduled_tokens == self.profiler_token_threshold:
+            if not self.profile_already_start and scheduler_output.total_num_scheduled_tokens >= self.profiler_token_threshold:
                 self.profiler.start()
                 self.profile_already_start = True
                 self.profile_step = 0
+        forward_pass = scheduler_output.total_num_scheduled_tokens > 0
 
-        output = self.model_runner.execute_model(scheduler_output)
+        if forward_pass and not get_pp_group().is_first_rank:
+            tensor_dict = get_pp_group().recv_tensor_dict(
+                all_gather_group=get_tp_group(),
+                all_gather_tensors={"hidden_states": False, "residual": False},
+            )
+            intermediate_tensors = IntermediateTensors(tensor_dict)
+        else:
+            intermediate_tensors = None
+        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+
+        if isinstance(
+            output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
+        ):
+            res = output
+        else:
+            assert isinstance(output, IntermediateTensors)
+            get_pp_group().send_tensor_dict(
+                output.tensors,
+                all_gather_group=get_tp_group(),
+                all_gather_tensors={"hidden_states": False, "residual": False},
+            )
+            res = None
         if envs.VLLM_TORCH_PROFILER_DIR and self._use_token_for_profile:
             if self.profile_already_start and not self.profile_finished:
                 self.profile_step += 1
             if not self.profile_finished and self.profile_step > self.profiler_stop_step:
                 self.profiler.stop()
                 self.profile_finished = True
-        return output
+        return res
 
     def _init_profiler(self):
         # Torch profiler. Enabled and configured through env vars:
