@@ -104,6 +104,7 @@ class ModelParallelConfig:
     ena_seq_parallel: bool = False # 模型内，全局序列并行（tp切分token，对齐到tp_size，从vocab_embbeding到最后一个layernorm之间）
     ena_context_parallel: bool = False # DSA的序列并行，依赖ena_seq_parallel开启
     enable_flashcomm2: bool = False
+    sharded_o_proj: bool = False # o_proj采用sharded linear，仅用于prefill。（当前仅支持DSA开启CP的情况）
 
  
 @dataclass

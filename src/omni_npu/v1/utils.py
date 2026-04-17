@@ -8,8 +8,6 @@ from typing import Optional
 import torch
 import torch_npu
 
-ACL_FORMAT_ND = 2
-ACL_FORMAT_FRACTAL_NZ = 29
 _current_stream = None
 
 _OMNI_STREAM = {}

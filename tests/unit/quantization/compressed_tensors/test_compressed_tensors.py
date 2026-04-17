@@ -116,6 +116,18 @@ class DummyFlashCommLinearBase(torch.nn.Module):
     pass
 
 
+class DummyUnquantizedShardedLinearMethod(torch.nn.Module):
+    pass
+
+
+class DummyW8A8Int8ShardedLinearMethod(torch.nn.Module):
+    pass
+
+
+class DummyShardedLinear(torch.nn.Module):
+    pass
+
+
 class DummyFusedMLP(torch.nn.Module):
     pass
 
@@ -241,13 +253,16 @@ def mock_dependencies(monkeypatch: pytest.MonkeyPatch):
     v1_linear_module.UnquantizedFlashCommLinearMethod = (
         DummyUnquantizedFlashCommLinearMethod
     )
+    v1_linear_module.UnquantizedShardedLinearMethod = DummyUnquantizedShardedLinearMethod
     v1_linear_module.FlashCommLinearBase = DummyFlashCommLinearBase
+    v1_linear_module.ShardedLinear = DummyShardedLinear
 
     v1_ct_linear_module = _make_module(
         monkeypatch,
         "omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear",
     )
     v1_ct_linear_module.W8A8Int8FCLinearMethod = DummyW8A8Int8FCLinearMethod
+    v1_ct_linear_module.W8A8Int8ShardedLinearMethod = DummyW8A8Int8ShardedLinearMethod
 
     v1_fused_mlp_module = _make_module(monkeypatch, "omni_npu.v1.layers.fused_mlp.layer")
     v1_fused_mlp_module.FusedMLP = DummyFusedMLP

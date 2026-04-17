@@ -223,13 +223,26 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
                 f"Unsupported FusedMoe scheme: {weight_quant}, {input_quant}"
             )
 
-    def get_fc_method(self, layer, layer_name: Optional[str] = None) -> Optional[QuantizeMethodBase]:
-        from omni_npu.v1.layers.linear import UnquantizedFlashCommLinearMethod
-        from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear import W8A8Int8FCLinearMethod
+    def get_fc_method(
+        self,
+        layer: torch.nn.Module,
+        layer_name: str = None,
+        sharded_linear: bool=False,
+    ) -> QuantizeMethodBase:
+        from omni_npu.v1.layers.linear import (
+            UnquantizedFlashCommLinearMethod,
+            UnquantizedShardedLinearMethod,
+        )
+        from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear import (
+            W8A8Int8FCLinearMethod,
+            W8A8Int8ShardedLinearMethod,
+        )
 
         if should_ignore_layer(
             layer_name, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
         ):
+            if sharded_linear:
+                return UnquantizedShardedLinearMethod()
             return UnquantizedFlashCommLinearMethod()
 
         matched_target = find_matched_target(
@@ -245,9 +258,13 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
         if act_quant_format:
             weight_num_bits = self._get_weight_num_bits(layer_name, weight_quant)
             if weight_num_bits == 16:
+                if sharded_linear:
+                    return UnquantizedShardedLinearMethod()
                 return UnquantizedFlashCommLinearMethod()
 
             if self._is_dynamic_token_w8a8(weight_quant, input_quant, weight_num_bits):
+                if sharded_linear:
+                    return W8A8Int8ShardedLinearMethod()
                 return W8A8Int8FCLinearMethod(self)
 
             if self._is_dynamic_token_w4a8_int(weight_quant, input_quant, weight_num_bits):
@@ -272,12 +289,15 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
             return quant_method
         if isinstance(layer, FusedMoE):
             return self.get_moe_method(layer)
+
         if "omni_custom_models" in os.environ.get("VLLM_PLUGINS", ""):
             from omni_npu.v1.layers.fused_mlp.layer import FusedMLP
-            from omni_npu.v1.layers.linear import FlashCommLinearBase
+            from omni_npu.v1.layers.linear import FlashCommLinearBase, ShardedLinear
             from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear import W8A8Int8MlpMethod
             if isinstance(layer, FlashCommLinearBase):
                 return self.get_fc_method(layer, prefix)
+            if isinstance(layer, ShardedLinear):
+                return self.get_fc_method(layer, prefix, sharded_linear=True)
             if isinstance(layer, FusedMLP):
                 return W8A8Int8MlpMethod(self)
         return None

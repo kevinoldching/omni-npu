@@ -452,6 +452,7 @@ def _mock_model_extra_config(
     mlaprolog_op=False,
     mtp_remove_redundant_kv=False,
     enable_dsa=False,
+    sharded_o_proj=False,
 ):
     with patch(
         f"{DSA_MODULE}.model_extra_config",
@@ -459,6 +460,7 @@ def _mock_model_extra_config(
             parall_config=MagicMock(
                 ena_seq_parallel=seq_parallel,
                 ena_context_parallel=dsa_seq_parallel,
+                sharded_o_proj=sharded_o_proj,
             ),
             operator_opt_config=MagicMock(
                 use_omni_cache=omni_cache,

@@ -7,7 +7,7 @@ import torch
 import torch_npu
 from typing import Callable, Any, List, Tuple, Dict
 
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from .distributed_test_common import parse_ascend_devices, distributed_worker_pool
 TEST_SEED = 0
@@ -519,6 +519,157 @@ def get_test_configs_ya2a() -> Tuple[Mock, Dict]:
     }
     return (layer_parallel_config)
 
+def get_test_configs_none() -> Tuple[Mock, Dict]:
+    layer_parallel_config = {
+        "input_split": False,
+    }
+    return (layer_parallel_config)
+
+
+def _logic_sharded_linear(device, local_rank, world_size, dtype):
+    from omni_npu.v1.layers.linear import ShardedLinear
+    from omni_npu.v1.distributed.parallel_state_ext import get_layer_parallel_group
+
+    device = torch.device(f"npu:{device}")
+    input_size = 8
+    output_size = 6
+    batch_size = 4
+
+    weight = torch.randn(output_size, input_size, dtype=dtype, device=device)
+    x = torch.randn(batch_size, input_size, dtype=dtype, device=device)
+
+    golden = torch.matmul(x, weight.T)
+
+    layer = ShardedLinear(
+        input_size,
+        output_size,
+        bias=False,
+        shard_group=get_layer_parallel_group("self_attn.o_proj"),
+        params_dtype=dtype,
+        quant_config=None,
+        prefix="model.layers.4.self_attn.o_proj",
+        return_bias=True,
+    ).to(device)
+    layer.weight.weight_loader(layer.weight, weight.clone())
+
+    layer.prefetch()
+    y, bias = layer(x)
+    atol, rtol = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 1e-3)
+    assert torch.allclose(golden, y, atol=atol, rtol=rtol)
+    assert bias is None
+
+def _logic_sharded_linear_w8a8(device, local_rank, world_size, dtype):
+    from omni_npu.v1.layers.linear import ShardedLinear
+    from omni_npu.v1.distributed.parallel_state_ext import get_layer_parallel_group
+    from omni_npu.v1.layers.quantization.compressed_tensors.npu_compressed_tensors_linear import W8A8Int8ShardedLinearMethod
+
+    device = torch.device(f"npu:{device}")
+    input_size = 8
+    output_size = 6
+    batch_size = 4
+
+    weight_scale = torch.randn(output_size, dtype=dtype, device=device)
+    weight = torch.randint(-128, 127, (output_size, input_size), dtype=torch.int8, device=device)
+    x = torch.randn(batch_size, input_size, dtype=torch.bfloat16, device=device)
+
+    x_int8, x_scale = torch_npu.npu_dynamic_quant(x)
+    golden = torch_npu.npu_quant_matmul(
+        x1=x_int8,
+        x2=weight.T,
+        scale=weight_scale,
+        pertoken_scale=x_scale,
+        output_dtype=torch.bfloat16,
+    )
+
+    mock_quant_config = MagicMock(
+        get_quant_method=lambda *_, **kw: W8A8Int8ShardedLinearMethod()
+    )
+
+    layer = ShardedLinear(
+        input_size,
+        output_size,
+        bias=False,
+        shard_group=get_layer_parallel_group("self_attn.o_proj"),
+        params_dtype=dtype,
+        quant_config=mock_quant_config,
+        prefix="model.layers.4.self_attn.o_proj",
+        return_bias=True,
+    ).to(device)
+    layer.weight.weight_loader(layer.weight, weight.clone())
+    layer.weight_scale.weight_loader(layer.weight_scale, weight_scale.clone())
+
+    layer.prefetch()
+    y, bias = layer(x)
+    atol, rtol = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 1e-3)
+    assert torch.allclose(golden, y, atol=atol, rtol=rtol)
+    assert bias is None
+
+def _logic_sharded_flash_comm_linear_xag(device, local_rank, world_size, dtype):
+    from omni_npu.v1.layers.linear import ShardedFlashCommLinear
+    from omni_npu.v1.distributed.parallel_state_ext import get_layer_parallel_group
+
+    device = torch.device(f"npu:{device}")
+    input_size = 8
+    output_size = 6
+    batch_size = 4
+
+    group = get_layer_parallel_group("self_attn.o_proj")
+    weight = torch.randn(output_size, input_size, dtype=dtype, device=device)
+    local_x = torch.randn(batch_size, input_size, dtype=dtype, device=device)
+    x = group.all_gather(local_x, dim=0)
+    golden = torch.matmul(x, weight.T)
+
+    layer = ShardedFlashCommLinear(
+        input_size,
+        output_size,
+        bias=False,
+        params_dtype=dtype,
+        quant_config=None,
+        prefix="model.layers.4.self_attn.o_proj",
+        return_bias=True,
+    ).to(device)
+    layer.weight.weight_loader(layer.weight, weight.clone())
+
+    layer.prefetch()
+    y, bias = layer(local_x)
+    atol, rtol = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 1e-3)
+    assert torch.allclose(golden, y, atol=atol, rtol=rtol)
+    assert bias is None
+
+def _logic_sharded_flash_comm_linear_yag(device, local_rank, world_size, dtype):
+    from omni_npu.v1.layers.linear import ShardedFlashCommLinear
+    from omni_npu.v1.distributed.parallel_state_ext import get_layer_parallel_group
+
+    device = torch.device(f"npu:{device}")
+    input_size = 8
+    output_size = 6
+    batch_size = 4
+
+    group = get_layer_parallel_group("self_attn.o_proj")
+    weight = torch.randn(output_size, input_size, dtype=dtype, device=device)
+    x = torch.randn(batch_size, input_size, dtype=dtype, device=device)
+
+    golden = group.all_gather(torch.matmul(x, weight.T), dim=1)
+
+    layer = ShardedFlashCommLinear(
+        input_size,
+        output_size,
+        bias=False,
+        params_dtype=dtype,
+        quant_config=None,
+        prefix="model.layers.4.self_attn.o_proj",
+        return_bias=True,
+    ).to(device)
+    layer.weight.weight_loader(layer.weight, weight.clone())
+
+    layer.prefetch()
+    y, bias = layer(x)
+    atol, rtol = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 1e-3)
+    assert torch.allclose(golden, y, atol=atol, rtol=rtol)
+    assert bias is None
+
+
+
 # --- Distributed Tests ---
 @pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_yag())])
 def test_column_parallel_flash_comm_linear(distributed_worker_pool, dtype, config):
@@ -580,6 +731,38 @@ def test_qkv_parallel_flash_comm_linear_a2a_4q_4kv(distributed_worker_pool, dtyp
 def test_qkv_parallel_flash_comm_linear_a2a_8q_4kv(distributed_worker_pool, dtype, config):
     distributed_worker_pool(
         _logic_qkv_parallel_flash_comm_linear_a2a_8q_4kv,
+        dtype,
+        config=config
+    )
+
+@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_none())])
+def test_sharded_linear(distributed_worker_pool, dtype, config):
+    distributed_worker_pool(
+        _logic_sharded_linear,
+        dtype,
+        config=config
+    )
+
+@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_none())])
+def test_sharded_linear_w8a8(distributed_worker_pool, dtype, config):
+    distributed_worker_pool(
+        _logic_sharded_linear_w8a8,
+        dtype,
+        config=config
+    )
+
+@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_xag())])
+def test_sharded_flash_comm_linear_xag(distributed_worker_pool, dtype, config):
+    distributed_worker_pool(
+        _logic_sharded_flash_comm_linear_xag,
+        dtype,
+        config=config
+    )
+
+@pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_configs_yag())])
+def test_sharded_flash_comm_linear_yag(distributed_worker_pool, dtype, config):
+    distributed_worker_pool(
+        _logic_sharded_flash_comm_linear_yag,
         dtype,
         config=config
     )

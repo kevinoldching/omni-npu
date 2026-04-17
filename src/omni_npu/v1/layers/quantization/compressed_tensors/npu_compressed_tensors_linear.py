@@ -5,21 +5,22 @@ from typing import List, Optional, Tuple, Dict, Union
 
 import torch
 import torch_npu
+from torch.nn.parameter import Parameter
 
 from vllm.logger import init_logger
+from vllm.distributed import GroupCoordinator
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
 from vllm.model_executor.parameter import ChannelQuantScaleParameter, ModelWeightParameter
+from vllm.model_executor.utils import set_weight_attrs
 
 from omni_npu.v1.distributed.communication_op_ext import layer_parallel_all2all_single, layer_parallel_all_gather
 from omni_npu.v1.layers.fused_mlp.layer import FusedMLPMethodBase
 from omni_npu.v1.layers.linear import (
     FlashCommLinearMethodBase,
-    layer_parallel_communication_op
+    ShardedLinearMethodBase,
 )
 from omni_npu.v1.layers.utils import get_npu_execution_type
-from omni_npu.v1.utils import ACL_FORMAT_FRACTAL_NZ
 from omni_npu.model_config.config_loader.loader import model_extra_config
-
 
 logger = init_logger(__name__)
 
@@ -82,7 +83,8 @@ class W8A8Int8FCLinearMethod(FlashCommLinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight_data = torch_npu.npu_format_cast(
-            layer.weight.data.t().contiguous(), ACL_FORMAT_FRACTAL_NZ
+            layer.weight.data.t().contiguous(),
+            torch_npu.Format.FRACTAL_NZ,
         )
         layer.weight = torch.nn.Parameter(weight_data, requires_grad=False)
         layer.weight_scale = torch.nn.Parameter(
@@ -229,3 +231,70 @@ class W8A8Int8MlpMethod(FusedMLPMethodBase):
             layer, x, stream_label
         )
         return output
+
+
+class W8A8Int8ShardedLinearMethod(ShardedLinearMethodBase):
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        in_size: int,
+        out_size: int,
+        params_dtype: torch.dtype,
+        shard_group: GroupCoordinator,
+        bias: bool = True,
+        weight_nz: bool = True,
+    ):
+        self.shape = torch.Size([in_size, out_size])
+        self.shard_group = (shard_group.rank_in_group,
+                            shard_group.world_size,
+                            shard_group.device_group)
+        self.weight_nz = weight_nz
+        self.full_weight: torch.Tensor = None
+
+        base = ShardedLinearMethodBase
+        base.register(layer, "weight", [0], torch.int8, self._mat_loader) # virtual
+        base.register(layer, "weight_scale", [out_size], params_dtype, self._vec_loader)
+        if bias:
+            base.register(layer, "bias", [out_size], params_dtype, self._vec_loader)
+        else:
+            layer.bias = None
+
+    def _vec_loader(self, weight: Parameter, loaded: torch.Tensor):
+        weight.data.copy_(loaded.flatten())
+
+    def _mat_loader(self, weight: Parameter, loaded: torch.Tensor):
+        base = ShardedLinearMethodBase
+        assert loaded.dtype == weight.data.dtype
+        loaded = loaded.to(device=weight.data.device)
+        loaded = loaded.transpose(0, 1).contiguous()
+        assert loaded.shape == self.shape
+        weight.gather_fn = base.shard_weight(
+            loaded, self.shard_group, self.weight_nz)
+
+    def prefetch(self, layer: torch.nn.Module):
+        self.full_weight = layer.weight.gather_fn()
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | dict,
+        return_bias: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.full_weight is not None, f"error: apply before prefetch"
+        if type(x) is dict:
+            x, x_scale = x["x_int8"], x["pertoken_scale"]
+        else:
+            x, x_scale = torch_npu.npu_dynamic_quant(x)
+        bias = None if return_bias else layer.bias
+        y = torch_npu.npu_quant_matmul(
+            x1=x,
+            x2=self.full_weight,
+            scale=layer.weight_scale,
+            pertoken_scale=x_scale,
+            bias=bias,
+            output_dtype=torch.bfloat16,
+        )
+        del self.full_weight
+        self.full_weight = None
+        return (y, layer.bias) if return_bias else y

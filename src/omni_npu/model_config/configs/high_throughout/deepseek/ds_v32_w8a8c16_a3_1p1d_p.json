@@ -2,6 +2,7 @@
     "model_parallel_config": {
         "ena_seq_parallel": true,
         "ena_context_parallel": true,
+        "sharded_o_proj": true,
         "layer_parallel_config": {
             "self_attn.q_b_proj": {
                 "tp_size_or_ranks": 1

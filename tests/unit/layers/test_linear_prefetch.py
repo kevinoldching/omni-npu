@@ -45,6 +45,9 @@ def _install_linear_stubs(monkeypatch):
     class BasevLLMParameter:
         pass
 
+    class GroupCoordinator:
+        pass
+
     quant_base.QuantizationConfig = QuantizationConfig
     quant_base.QuantizeMethodBase = QuantizeMethodBase
     parameter_mod.BasevLLMParameter = BasevLLMParameter
@@ -55,6 +58,7 @@ def _install_linear_stubs(monkeypatch):
     dist_mod.split_tensor_along_last_dim = (
         lambda tensor, num_partitions: torch.chunk(tensor, num_partitions, dim=-1)
     )
+    dist_mod.GroupCoordinator = GroupCoordinator
 
     monkeypatch.setitem(sys.modules, "vllm", vllm)
     monkeypatch.setitem(sys.modules, "vllm.logger", logger_mod)
@@ -109,6 +113,7 @@ def _install_linear_stubs(monkeypatch):
     parallel_state_mod.get_layer_dim = lambda *_args: 0
     parallel_state_mod.get_layer_parallel_world_size = lambda: 1
     parallel_state_mod.get_layer_parallel_rank = lambda: 0
+    parallel_state_mod.get_layer_parallel_group = lambda data, *_args: GroupCoordinator()
     monkeypatch.setitem(
         sys.modules, "omni_npu.v1.distributed.parallel_state_ext", parallel_state_mod
     )

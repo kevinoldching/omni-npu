@@ -53,6 +53,7 @@ from omni_npu.v1.layers.linear import (
     RowParallelFlashCommLinear,
     ColumnParallelFlashCommLinear,
     ReplicatedFlashCommLinear,
+    ShardedLinear,
 )
 
 
@@ -268,9 +269,16 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         self.scaling = self.qk_head_dim**-0.5
         self.max_position_embeddings = max_position_embeddings
         self.prefix = prefix
+        self.layer_idx = extract_layer_index(prefix)
         self.quant_symbol = quant_config is not None
         self._init_wuk_t_uv = False
         self.is_pd_disagg = vllm_config.kv_transfer_config is not None
+
+        self.use_mlaprolog = model_extra_config.operator_opt_config.enable_mlaprolog
+        self.use_omni_cache = model_extra_config.operator_opt_config.use_omni_cache
+        self.ena_sp = model_extra_config.parall_config.ena_seq_parallel
+        self.ena_cp = model_extra_config.parall_config.ena_context_parallel
+        self.sharded_o_proj = model_extra_config.parall_config.sharded_o_proj
 
         if self.q_lora_rank is not None:
             self.q_a_proj = ReplicatedFlashCommLinear(
@@ -280,23 +288,6 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.q_a_proj",
             )
-            self.kv_a_proj_with_mqa = ReplicatedFlashCommLinear(
-                self.hidden_size,
-                self.kv_lora_rank + self.qk_rope_head_dim,
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.kv_a_proj_with_mqa",
-            )
-        else:
-            self.kv_a_proj_with_mqa = ReplicatedFlashCommLinear(
-                self.hidden_size,
-                self.kv_lora_rank + self.qk_rope_head_dim,
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.kv_a_proj_with_mqa",
-            )
-
-        if self.q_lora_rank is not None:
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
             self.q_b_proj = ColumnParallelFlashCommLinear(
                 self.q_lora_rank,
@@ -315,6 +306,14 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 prefix=f"{prefix}.q_proj",
                 disable_tp=model_extra_config.parall_config.ena_context_parallel,
             )
+
+        self.kv_a_proj_with_mqa = ReplicatedFlashCommLinear(
+            self.hidden_size,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.kv_a_proj_with_mqa",
+        )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
         self.kv_b_proj = ColumnParallelFlashCommLinear(
             self.kv_lora_rank,
@@ -324,13 +323,24 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             prefix=f"{prefix}.kv_b_proj",
             disable_tp=model_extra_config.parall_config.ena_context_parallel,
         )
-        self.o_proj = RowParallelFlashCommLinear(
-            self.num_heads * self.v_head_dim,
-            self.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.o_proj"
-        )
+
+        if self.sharded_o_proj:
+            self.o_proj = ShardedLinear(
+                self.num_heads * self.v_head_dim,
+                self.hidden_size,
+                bias=False,
+                shard_group=get_tp_group(),
+                quant_config=quant_config,
+                prefix=f"{prefix}.o_proj",
+            )
+        else:
+            self.o_proj = RowParallelFlashCommLinear(
+                self.num_heads * self.v_head_dim,
+                self.hidden_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.o_proj",
+            )
 
         self.rope_interleaved = getattr(config,"rope_interleaved", True)
         if config.rope_parameters["rope_type"] != "default":
@@ -358,8 +368,8 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             scaling_factor = config.rope_parameters["factor"]
             mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
             self.scaling = self.scaling * mscale * mscale
-        
-        # sink
+
+        self.use_mome = getattr(config, "use_mome", False)
         self.param_sink_number = getattr(config, "param_sink_number", 0)
         self.param_sink_with_value = getattr(config, "param_sink_with_value", False)
 
@@ -377,7 +387,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         self.num_speculative_tokens = 0 if not vllm_config.speculative_config else vllm_config.speculative_config.num_speculative_tokens
 
         # MOME
-        if getattr(config, "use_mome", False):
+        if self.use_mome:
             if model_extra_config.operator_opt_config.use_noncontiguous_kv:
                 num_extra_token = 1 if self.is_pd_disagg else 0
                 fake_num_spec_tokens = max(self.num_speculative_tokens, num_extra_token)
@@ -519,10 +529,6 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             device='npu',
             dtype=torch.bfloat16,
         )
-        
-        self.use_mlaprolog = model_extra_config.operator_opt_config.enable_mlaprolog
-        self.use_omni_cache = model_extra_config.operator_opt_config.use_omni_cache
-        self.layer_idx = extract_layer_index(self.prefix)
 
     def forward(
         self,
@@ -562,7 +568,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                     self.attn.populate_sink_kv(self_kv_cache[0], self_kv_cache[1])
 
         if attn_metadata is None:
-            if model_extra_config.parall_config.ena_context_parallel:
+            if self.ena_cp:
                 return self._forward_prefill_cp(x, cos, sin, attn_metadata, kv_cache)
             else:
                 return self._forward_prefill(x, cos, sin, attn_metadata, kv_cache)
@@ -590,7 +596,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             return _pad_output_to_input_tokens(mixed_output)
 
         if has_prefill:
-            if model_extra_config.parall_config.ena_context_parallel:
+            if self.ena_cp:
                 return self._forward_prefill_cp(x, cos, sin, attn_metadata, kv_cache)
             else:
                 prefill_hs = x[num_decode_tokens:num_actual_tokens]
@@ -795,6 +801,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         kv_cache: tuple[torch.Tensor] = None,
         pd_mixed_flag: bool = False,
     ) -> torch.Tensor:
+        assert not self.sharded_o_proj # TODO: support in the future
         only_prefill = True if pd_mixed_flag else False
         q_cumlens, kv_lens, block_table, topk_idx = None, None, None, None
         if attn_metadata:
@@ -802,12 +809,11 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             q_cumlens = attn_metadata.query_cumlens.to(torch.int32)
             block_table = attn_metadata.block_table
 
-        seq_parallel = model_extra_config.parall_config.ena_seq_parallel
         sp_manager: SPManager = (
             attn_metadata.sp_manager
             if attn_metadata is not None
             else DummySPManager(get_tp_group())
-        ) if seq_parallel else None
+        ) if self.ena_sp else None
 
         if sp_manager:
             sp_cos = sp_manager.slice_tokens(cos, cached="cos")
@@ -971,7 +977,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
     ) -> torch.Tensor:
         assert self.q_b_proj.tp_size == 1  # full head required
         assert self.kv_b_proj.tp_size == 1 # full head required
-        assert model_extra_config.parall_config.ena_seq_parallel # dependency
+        assert self.ena_sp # dependency
         assert not self.use_omni_cache and kv_cache is not None
         """
         SP here refers to standard SP splitting, i.e., splitting tokens with ceil division
@@ -1002,7 +1008,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
 
         q_lora = self.q_a_layernorm(q_lora) # TD, cp
         q_lora = sp_manager.sp_to_cp(q_lora)
-       
+
         sub_stream.wait_stream(cur_stream)
         with torch.npu.stream(sub_stream):
             kv = sp_manager.ag_tokens(kv)         # TD
@@ -1012,12 +1018,12 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 kv = torch.cat([kv_c, k_pe], dim=-1)
         
         q_nope, q_pe = self._q_absorb(q_lora, *cp_cos_sin) # TND, full head, cp
-        
+
         sub_stream.wait_stream(cur_stream)
         with torch.npu.stream(sub_stream):
             _, _, k_nope, k_pe = self._kv_norm_rope_cache(
                 kv, cos, sin, attn_metadata, kv_cache, fused_op=True)
-        
+
         wi, qi, ki = self.indexer._li_prolog_ext(
             x, q_lora, x, cp_cos_sin, sp_cos_sin)
         wi = sp_manager.sp_to_cp(wi)
@@ -1038,6 +1044,11 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 else:
                     self.indexer._update_cache(ki, attn_metadata.slot_mapping, kv_cache[2])
             ki_cache = kv_cache[1] if model_extra_config.operator_opt_config.use_noncontiguous_kv else kv_cache[2]
+
+        if self.sharded_o_proj:
+            sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(sub_stream):
+                self.o_proj.prefetch(sub_stream)
 
         q_cumlens, kv_lens, _, blk_table = sp_manager.cp_attn_meta()
 
@@ -1115,8 +1126,8 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
     ) -> torch.Tensor:
         force_decode = True if pd_mixed_flag == 1 else False
         short_prefill = True if pd_mixed_flag == 2 else False
-        # TODO: support decode ena_seq_parallel in the future
-        assert not model_extra_config.parall_config.ena_seq_parallel
+        assert not self.ena_sp         # TODO: support decode sp in the future
+        assert not self.sharded_o_proj # sharded_o_proj is for prefill only
 
         if self.use_mlaprolog:
             q_nope, q_pe, q_lora, k_nope, k_pe, _, _ = self._forward_mlaprolog(

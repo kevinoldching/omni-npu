@@ -13,10 +13,10 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.logger import init_logger
-
 from vllm.distributed import (
     divide,
-    split_tensor_along_last_dim
+    split_tensor_along_last_dim,
+    GroupCoordinator,
 )
 
 from omni_npu.v1.distributed.communication_op_ext import (
@@ -29,7 +29,8 @@ from omni_npu.v1.distributed.parallel_state_ext import (
     get_layer_transform_type,
     get_layer_dim,
     get_layer_parallel_world_size,
-    get_layer_parallel_rank
+    get_layer_parallel_rank,
+    get_layer_parallel_group,
 )
 from omni_npu.model_config.config_loader.loader import model_extra_config
 from omni_npu.v1.utils import get_last_two_parts
@@ -57,7 +58,7 @@ def layer_parallel_communication_op(data: torch.Tensor,
 
 
 class FlashCommLinearMethodBase(QuantizeMethodBase):
-    
+
     @abstractmethod
     def create_weights(
         self,
@@ -173,11 +174,9 @@ class FlashCommLinearBase(torch.nn.Module):
         self.y_dim = get_layer_dim(self.layer_name_inside_block, "y")
 
         if quant_config is None or (quant_config.ignore is not None and prefix in quant_config.ignore):
-            self.quant_method: Optional[
-                QuantizeMethodBase] = UnquantizedFlashCommLinearMethod()
+            self.quant_method = UnquantizedFlashCommLinearMethod()
         else:
-            self.quant_method = quant_config.get_quant_method(self,
-                                                              prefix=prefix)
+            self.quant_method = quant_config.get_quant_method(self, prefix=prefix)
         self.return_bias = return_bias
         self.disable_tp = disable_tp
         self.tp_rank = (get_layer_parallel_rank(self.layer_name_inside_block)
@@ -370,8 +369,7 @@ class ColumnParallelFlashCommLinear(FlashCommLinearBase):
         if output_dim is not None:
             shard_size = param_data.shape[output_dim]
             start_idx = self.tp_rank * shard_size
-            loaded_weight = loaded_weight.narrow(output_dim, start_idx,
-                                                 shard_size)
+            loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
 
         is_2_dims = getattr(param, "is_2_dims", False)
         if not is_2_dims:
@@ -675,11 +673,9 @@ class MergedColumnParallelFlashCommLinear(ColumnParallelFlashCommLinear):
         shard_offset = sum(self.output_sizes[:loaded_shard_id]) // self.tp_size
         shard_size = self.output_sizes[loaded_shard_id] // self.tp_size
 
-        param_data = param_data.narrow(output_dim, shard_offset,
-                                        shard_size)
+        param_data = param_data.narrow(output_dim, shard_offset, shard_size)
         start_idx = self.tp_rank * shard_size
-        loaded_weight = loaded_weight.narrow(output_dim, start_idx,
-                                                shard_size)
+        loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
 
         is_2_dims = getattr(param, "is_2_dims", False)
         if not is_2_dims:
@@ -771,8 +767,7 @@ class RowParallelFlashCommLinear(FlashCommLinearBase):
         if input_dim is not None:
             shard_size = param_data.shape[input_dim]
             start_idx = self.tp_rank * shard_size
-            loaded_weight = loaded_weight.narrow(input_dim, start_idx,
-                                                 shard_size)
+            loaded_weight = loaded_weight.narrow(input_dim, start_idx, shard_size)
 
         is_2_dims = getattr(param, "is_2_dims", False)
         if not is_2_dims:
@@ -809,10 +804,8 @@ class RowParallelFlashCommLinear(FlashCommLinearBase):
             prefetch_size_bytes =  model_extra_config.operator_opt_config.attn_prefetch * MB_TO_BYTES
             if prefetch_size_bytes > 0:
                 for layer in next_layer:
-                    torch_npu.npu_prefetch(
-                        layer.weight, output_parallel, prefetch_size_bytes
-                    )
-        
+                    torch_npu.npu_prefetch(layer.weight, output_parallel, prefetch_size_bytes)
+
         output = layer_parallel_communication_op(output_parallel, self.y_transform, self.layer_name_inside_block, "y", self.y_dim)
 
         output_bias = self.bias if self.skip_bias_add else None
@@ -828,3 +821,228 @@ class RowParallelFlashCommLinear(FlashCommLinearBase):
         s += f", tp_size={self.tp_size}"
         s += f", reduce_results={self.reduce_results}"
         return s
+
+
+
+class ShardedLinearMethodBase(QuantizeMethodBase):
+
+    @abstractmethod
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        in_size: int,
+        out_size: int,
+        params_dtype: torch.dtype,
+        shard_group: GroupCoordinator,
+        bias: bool = True,
+        weight_nz: bool = True,
+    ):
+        raise NotImplementedError
+
+    @abstractmethod
+    def prefetch(self, layer: torch.nn.Module):
+        raise NotImplementedError
+
+    @abstractmethod
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | dict,
+        return_bias: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        raise NotImplementedError
+
+    @staticmethod
+    def register(layer, name, shape, dtype, loader):
+        x = torch.empty(*shape, dtype=dtype)
+        x = Parameter(x, requires_grad=False)
+        set_weight_attrs(x, {"weight_loader": loader})
+        layer.register_parameter(name, x)
+
+    @staticmethod
+    def shard_weight(w: torch.Tensor, group: tuple, weight_nz: bool):
+        rank, size, dev_group = group
+        like = {"size": list(w.shape), "device": w.device, "dtype": w.dtype}
+        if weight_nz:
+            _w = torch_npu.npu_format_cast(w, torch_npu.Format.FRACTAL_NZ)
+            w = torch_npu.empty_with_format(**like, acl_format=torch_npu.Format.FRACTAL_NZ)
+            w.copy_(_w)
+        buf = w.untyped_storage()
+        assert buf.size() % size == 0
+        num = buf.size() // size
+        buf = buf[rank * num : (rank + 1) * num]
+        frag = torch.empty(num, dtype=torch.uint8, device=w.device)
+        frag.untyped_storage().copy_(buf)
+
+        # ref: frag, like, dev_group, weight_nz
+        def gather_weight() -> torch.Tensor:
+            dst = frag.new_empty(0)
+            w = (torch_npu.empty_with_format(**like, acl_format=torch_npu.Format.FRACTAL_NZ)
+                if weight_nz else torch.empty(**like))
+            dst.set_(w.untyped_storage())
+            torch.distributed.all_gather_into_tensor(dst, frag, group=dev_group)
+            return w
+        return gather_weight
+
+
+class UnquantizedShardedLinearMethod(ShardedLinearMethodBase):
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        in_size: int,
+        out_size: int,
+        params_dtype: torch.dtype,
+        shard_group: GroupCoordinator,
+        bias: bool = True,
+        weight_nz: bool = True,
+    ):
+        self.shape = torch.Size([in_size, out_size])
+        self.shard_group = (shard_group.rank_in_group,
+                            shard_group.world_size,
+                            shard_group.device_group)
+        self.weight_nz = weight_nz
+        self.full_weight: torch.Tensor = None
+
+        base = ShardedLinearMethodBase
+        base.register(layer, "weight", [0], params_dtype, self._mat_loader)
+        if bias:
+            base.register(layer, "bias", [out_size], params_dtype, self._vec_loader)
+        else:
+            layer.bias = None
+
+    def _vec_loader(self, weight: Parameter, loaded: torch.Tensor):
+        weight.data.copy_(loaded.flatten())
+
+    def _mat_loader(self, weight: Parameter, loaded: torch.Tensor):
+        base = ShardedLinearMethodBase
+        assert loaded.dtype == weight.data.dtype
+        loaded = loaded.to(device=weight.data.device)
+        loaded = loaded.transpose(0, 1).contiguous()
+        assert loaded.shape == self.shape
+        weight.gather_fn = base.shard_weight(
+            loaded, self.shard_group, self.weight_nz)
+
+    def prefetch(self, layer: torch.nn.Module):
+        self.full_weight = layer.weight.gather_fn()
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        return_bias: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.full_weight is not None, f"error: apply before prefetch"
+        bias = None if return_bias else layer.bias
+        if bias is None:
+            y = torch.matmul(x, self.full_weight)
+        elif x.dim() == 3:
+            y = torch.matmul(x, self.full_weight) + bias
+        else:
+            y = torch.addmm(bias, x, self.full_weight)
+        del self.full_weight
+        self.full_weight = None
+        return (y, layer.bias) if return_bias else y
+
+
+class ShardedLinear(torch.nn.Module):
+
+    def __init__(
+        self,
+        in_size: int,
+        out_size: int,
+        prefix: str,
+        shard_group: GroupCoordinator,
+        bias: bool = True,
+        return_bias: bool = True,
+        quant_config: QuantizationConfig = None,
+        params_dtype: torch.dtype = torch.float,
+    ):
+        super().__init__()
+        self.prefix = prefix
+        self.shape = [in_size, out_size]
+        self.tp_size = 1
+        self.shard_size = shard_group.world_size
+        self.prefetch_stream = None
+        self.return_bias = return_bias
+
+        if quant_config is None:
+            self.quant_method = UnquantizedShardedLinearMethod()
+        else:
+            self.quant_method = quant_config.get_quant_method(self, prefix=prefix)
+
+        assert isinstance(self.quant_method, ShardedLinearMethodBase)
+        self.quant_method.create_weights(
+            layer=self,
+            in_size=in_size,
+            out_size=out_size,
+            params_dtype=params_dtype,
+            shard_group=shard_group,
+            bias=bias,
+        )
+
+    def prefetch(self, stream=None):
+        self.prefetch_stream = stream
+        self.quant_method.prefetch(self)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor | tuple:
+        if self.prefetch_stream is not None:
+            torch.npu.current_stream().wait_stream(self.prefetch_stream)
+        y = self.quant_method.apply(self, x, self.return_bias)
+        self.prefetch_stream = None
+        return y
+
+    def extra_repr(self):
+        s = f"shape={self.shape}, "
+        s += f"tp_size={self.tp_size}, "
+        s += f"sharded_size={self.shard_size}, "
+        s += f"bias={self.bias is not None}"
+        return s
+
+
+class ShardedFlashCommLinear(ShardedLinear):
+
+    def __init__(
+        self,
+        in_size: int,
+        out_size: int,
+        prefix: str,
+        bias: bool = True,
+        return_bias: bool = True,
+        quant_config: QuantizationConfig = None,
+        params_dtype: torch.dtype = torch.float,
+    ):
+        self.layer_name_inside_block = get_last_two_parts(prefix)
+        shard_group = get_layer_parallel_group(self.layer_name_inside_block)
+        super().__init__(
+            in_size, out_size,
+            prefix,
+            shard_group,
+            bias, return_bias,
+            quant_config,
+            params_dtype,
+        )
+        self.x_transform = get_layer_transform_type(self.layer_name_inside_block, "x")
+        self.y_transform = get_layer_transform_type(self.layer_name_inside_block, "y")
+        self.x_dim = get_layer_dim(self.layer_name_inside_block, "x")
+        self.y_dim = get_layer_dim(self.layer_name_inside_block, "y")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor | tuple:
+        if self.prefetch_stream is not None:
+            torch.npu.current_stream().wait_stream(self.prefetch_stream)
+
+        if self.x_transform != "NoOp":
+            assert type(x) is torch.Tensor
+            x = layer_parallel_communication_op(x, self.x_transform, self.layer_name_inside_block, "x", self.x_dim)
+
+        y = self.quant_method.apply(self, x, self.return_bias)
+        self.prefetch_stream = None
+
+        if self.y_transform != "NoOp":
+            assert not self.return_bias or self.bias is None
+            if self.return_bias:
+                y, bias = y
+            y = layer_parallel_communication_op(y, self.y_transform, self.layer_name_inside_block, "y", self.y_dim)
+            if self.return_bias:
+                y = (y, bias)
+        return y
