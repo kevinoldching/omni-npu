@@ -2,6 +2,7 @@
 # OMNI_NPU_VLLM_PATCHES="KVCacheUtilsPatch,SchedulerPatch" before vllm serve
 
 import torch
+import numpy as np
 from dataclasses import replace
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.config import VllmConfig
@@ -16,7 +17,10 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.utils.torch_utils import get_dtype_size
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
+from omni_npu.worker.npu_model_runner import NPUModelRunner
+
 
 # ==========================================
 # THE GOD-MODE REGISTRY HIJACK
@@ -166,3 +170,64 @@ class SchedulerPatch(VLLMPatch):
 
         self.finished_recving_kv_req_ids.remove(request.request_id)
         return True
+
+@register_patch("Qwen3NextReshapeKVCachePatch", NPUModelRunner)
+class NPUModelRunnerPatch(VLLMPatch):
+    _attr_names_to_apply = ['_reshape_kv_cache_tensors']
+
+    def _reshape_kv_cache_tensors(
+        self,
+        kv_cache_config: KVCacheConfig,
+        kv_cache_raw_tensors: dict[str, torch.Tensor],
+        kernel_block_sizes: list[int],
+    ) -> dict[str, torch.Tensor]:
+        kv_caches: dict[str, torch.Tensor] = {}
+        has_tensor, has_tuple = False, False
+        for group in self._kv_cache_spec_attn_group_iterator():
+            kv_cache_spec = group.kv_cache_spec
+            attn_backend = group.backend
+            for layer_name in group.layer_names:
+                if layer_name in self.runner_only_attn_layers:
+                    continue
+                
+                # 1. Intercept and remove padding BEFORE the assertion
+                if isinstance(kv_cache_spec, MambaSpec):
+                    kv_cache_spec = replace(kv_cache_spec, page_size_padded=None)
+
+                raw_tensor = kv_cache_raw_tensors[layer_name]
+                assert raw_tensor.numel() % kv_cache_spec.page_size_bytes == 0, \
+                    f"{kv_cache_spec=}, {raw_tensor.numel()=}, {kv_cache_spec.page_size_bytes=}"
+                
+                num_blocks = (raw_tensor.numel() // kv_cache_spec.page_size_bytes)
+
+                # 2. Bypass the missing backend method for Mamba/GDN
+                if isinstance(kv_cache_spec, AttentionSpec):
+                    kwargs = {}
+                    kv_cache_tensors = attn_backend.reshape_kv_cache(
+                        raw_tensor, num_blocks, kv_cache_spec, **kwargs
+                    )
+                    kv_caches[layer_name] = kv_cache_tensors
+                    if isinstance(kv_cache_tensors, torch.Tensor) and kv_cache_tensors.is_contiguous():
+                        has_tensor = True
+
+                elif isinstance(kv_cache_spec, MambaSpec):
+                    state_tensors = []
+                    offset = 0
+                    for shape, dtype in zip(kv_cache_spec.shapes, kv_cache_spec.dtypes):
+                        dtype_size = get_dtype_size(dtype)
+                        target_shape = (num_blocks, *shape)
+                        size_bytes = int(np.prod(target_shape)) * dtype_size
+                        final_tensor = raw_tensor[offset:offset + size_bytes].view(dtype).view(target_shape)
+                        offset += size_bytes
+                        assert final_tensor.is_contiguous()
+                        state_tensors.append(final_tensor)
+
+                    kv_caches[layer_name] = tuple(state_tensors)
+                    has_tuple = True
+                else:
+                    raise NotImplementedError(f"Unsupported kv_cache_spec type: {type(kv_cache_spec)}")
+
+        if has_tensor and has_tuple:
+            self._update_hybrid_attention_mamba_layout(kv_caches)
+
+        return kv_caches
