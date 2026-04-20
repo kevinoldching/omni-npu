@@ -1857,21 +1857,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 hidden_states, cos, sin, positions, kv_cache, is_decode, attn_metadata, mome_metadata,
             )
 
-    def _q_down_norm_up(self, hidden_states, attn_metadata, mome_metadata):
-        """Q stream: q_a_proj → MOME → layernorm → q_b_proj → split."""
-        q_lora = self.q_a_proj(hidden_states)
-        if self.use_mome:
-            q_lora = self._apply_MOME(
-                q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
-            )
-        q_lora = self.q_a_layernorm(q_lora)
-        q = self.q_b_proj(q_lora)
-        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
-        q_nope, q_pe = torch.split(
-            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
-        )
-        return q_lora, q_nope, q_pe
-
     def _q_rope(self, q_pe, cos, sin):
         """Q RoPE."""
         q_pe = torch_npu.npu_rotary_mul(
@@ -1909,7 +1894,17 @@ class NPUPanguSparseAttention(torch.nn.Module):
         is_decode, attn_metadata, mome_metadata,
     ):
         """Original sequential path (prefill / DSA without multi-stream / no side_stream)."""
-        q_lora, q_nope, q_pe = self._q_down_norm_up(hidden_states, attn_metadata, mome_metadata)
+        q_lora = self.q_a_proj(hidden_states)
+        if self.use_mome:
+            q_lora = self._apply_MOME(
+                q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
+            )
+        q_lora = self.q_a_layernorm(q_lora)
+        q = self.q_b_proj(q_lora)
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(
+            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
+        )
 
         if (
             is_decode
@@ -1945,7 +1940,17 @@ class NPUPanguSparseAttention(torch.nn.Module):
         kv_pre_event.record()
 
         # Q stream (main)
-        _, q_nope, q_pe = self._q_down_norm_up(hidden_states, attn_metadata, mome_metadata)
+        q_lora = self.q_a_proj(hidden_states)
+        if self.use_mome:
+            q_lora = self._apply_MOME(
+                q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
+            )
+        q_lora = self.q_a_layernorm(q_lora)
+        q = self.q_b_proj(q_lora)
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(
+            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
+        )
 
         q_split_event = torch.npu.Event()
         q_split_event.record()
@@ -1986,15 +1991,20 @@ class NPUPanguSparseAttention(torch.nn.Module):
     ):
         """DSA decode multi-stream: Q+KV on main, indexer on side.
 
-        main: q_down_norm_up → [record q_lora] → W_UK_T → RoPE → kv_down_mome → [wait indexer] → kvrmsnorm
-        side:                  [wait q_lora]   → indexer → [done]
+        main: q_a_proj → q_mome → q_norm → [record] → q_b_proj → split → W_UK_T → RoPE → kv_down_mome → [wait indexer] → kvrmsnorm
+        side:                               [wait]   → indexer → [done]
         """
         main_stream = torch.npu.current_stream()
 
-        # Q down + norm + up (main)
-        q_lora, q_nope, q_pe = self._q_down_norm_up(hidden_states, attn_metadata, mome_metadata)
+        # Q down + norm (main) — record event as soon as q_lora is ready
+        q_lora = self.q_a_proj(hidden_states)
+        if self.use_mome:
+            q_lora = self._apply_MOME(
+                q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
+            )
+        q_lora = self.q_a_layernorm(q_lora)
 
-        # Launch indexer on side stream (needs q_lora + hidden_states)
+        # Launch indexer on side stream right after q_lora is ready
         q_lora_event = torch.npu.Event()
         q_lora_event.record()
         q_lora.record_stream(self.side_stream)
@@ -2008,11 +2018,17 @@ class NPUPanguSparseAttention(torch.nn.Module):
             indexer_done = torch.npu.Event()
             indexer_done.record()
 
-        # Continue Q + KV on main (parallel with indexer on side)
+        # Q up + split + W_UK_T + RoPE on main (parallel with indexer)
+        q = self.q_b_proj(q_lora)
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(
+            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
+        )
         q_nope = self._w_uk_t_absorb(q_nope)
         q_pe = self._q_rope(q_pe, cos, sin)
         q_nope = q_nope.contiguous()
 
+        # KV on main
         k_nope, k_pe = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
 
         # Wait for indexer before kvrmsnorm (needs topk_indices)
