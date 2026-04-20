@@ -1989,10 +1989,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
     def _mla_prolog_dsa_multistream(
         self, hidden_states, cos, sin, positions, kv_cache, attn_metadata, mome_metadata,
     ):
-        """DSA decode multi-stream: indexer k/w on main, kv_down + indexer_q + LI on side.
+        """DSA decode multi-stream: indexer k/w on main, kv_down + indexer_q + LI on side, kvrmsnorm on main.
 
-        main: [record hidden] → q_a_proj → q_mome → q_norm → indexer_k → k_norm → indexer_w → [record ready] → q_b_proj → split → W_UK_T → Q_RoPE → [wait side]
-        side: [wait hidden] → kv_down_mome → [wait ready] → indexer_q → mrope(q,k) → cache → LI → kvrmsnorm → [done]
+        main: [record hidden] → q_a_proj → q_mome → q_norm → [record q_lora] → indexer_k → k_norm → indexer_w → [record kw_done] → q_b_proj → split → W_UK_T → Q_RoPE → [wait side] → kvrmsnorm
+        side: [wait hidden] → kv_down_mome → [wait q_lora] → indexer_q → [wait kw_done] → mrope(q,k) → cache → LI → [done]
         """
         main_stream = torch.npu.current_stream()
 
