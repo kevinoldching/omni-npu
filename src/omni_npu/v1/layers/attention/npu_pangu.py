@@ -1989,14 +1989,19 @@ class NPUPanguSparseAttention(torch.nn.Module):
     def _mla_prolog_dsa_multistream(
         self, hidden_states, cos, sin, positions, kv_cache, attn_metadata, mome_metadata,
     ):
-        """DSA decode multi-stream: Q+KV on main, indexer on side.
+        """DSA decode multi-stream: Q on main, KV + indexer(split) on side.
 
-        main: q_a_proj → q_mome → q_norm → [record] → q_b_proj → split → W_UK_T → RoPE → kv_down_mome → [wait indexer] → kvrmsnorm
-        side:                               [wait]   → indexer → [done]
+        main: [record hidden] → q_a_proj → q_mome → q_norm → [record q_lora] → q_b_proj → split → W_UK_T → RoPE → [wait side]
+        side: [wait hidden] → kv_down_mome → indexer_k → indexer_w → [wait q_lora] → indexer_q → mrope → cache → LI → kvrmsnorm → [done]
         """
         main_stream = torch.npu.current_stream()
 
-        # Q down + norm (main) — record event as soon as q_lora is ready
+        # Record hidden_states ready for side stream
+        hidden_pre_event = torch.npu.Event()
+        hidden_pre_event.record()
+        hidden_states.record_stream(self.side_stream)
+
+        # === Main stream: Q down + norm ===
         q_lora = self.q_a_proj(hidden_states)
         if self.use_mome:
             q_lora = self._apply_MOME(
@@ -2004,21 +2009,86 @@ class NPUPanguSparseAttention(torch.nn.Module):
             )
         q_lora = self.q_a_layernorm(q_lora)
 
-        # Launch indexer on side stream right after q_lora is ready
+        # Signal q_lora ready for side stream
         q_lora_event = torch.npu.Event()
         q_lora_event.record()
         q_lora.record_stream(self.side_stream)
-        hidden_states.record_stream(self.side_stream)
 
+        # === Side stream: KV + indexer (split for early start) ===
         with torch.npu.stream(self.side_stream):
-            q_lora_event.wait(self.side_stream)
-            topk_indices = self.indexer(
-                hidden_states, q_lora, cos, sin, positions, attn_metadata, kv_cache,
-            )
-            indexer_done = torch.npu.Event()
-            indexer_done.record()
+            hidden_pre_event.wait(self.side_stream)
 
-        # Q up + split + W_UK_T + RoPE on main (parallel with indexer)
+            # KV down + mome (parallel with Q down/mome/norm on main)
+            k_nope, k_pe = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
+
+            # Indexer k and weights (only need hidden_states, no Q dependency)
+            indexer_k = self.indexer.wk(hidden_states)
+            indexer_k = self.indexer.k_norm(indexer_k)
+            indexer_weights = self.indexer.weights_proj(hidden_states)
+
+            # Wait for q_lora from main to compute indexer q
+            q_lora_event.wait(self.side_stream)
+            indexer_q = self.indexer.wq_b(q_lora)
+
+            # RoPE for indexer q and k
+            if positions is not None:
+                cos_sin_cache = torch.cat([
+                    cos[:, :self.indexer.qk_rope_head_dim // 2],
+                    sin[:, :self.indexer.qk_rope_head_dim // 2],
+                ], dim=-1)
+                indexer_q, indexer_k = torch_npu.npu_mrope(
+                    positions,
+                    indexer_q.view(-1, self.indexer.index_n_heads * self.indexer.index_head_dim),
+                    indexer_k,
+                    cos_sin_cache,
+                    head_size=self.indexer.index_head_dim,
+                    mrope_section=[0, 0, 0],
+                    rotary_mode="half",
+                )
+                indexer_q = indexer_q.view(-1, self.indexer.index_n_heads, self.indexer.index_head_dim)
+            else:
+                indexer_q = indexer_q.view(-1, self.indexer.index_n_heads, self.indexer.index_head_dim)
+                q_pe_i, q_nope_i = torch.split(
+                    indexer_q,
+                    [self.indexer.qk_rope_head_dim, self.indexer.index_head_dim - self.indexer.qk_rope_head_dim],
+                    dim=-1,
+                )
+                q_pe_i = torch_npu.npu_rotary_mul(
+                    q_pe_i.view(-1, 1, self.indexer.index_n_heads, self.indexer.qk_rope_head_dim),
+                    cos.view(-1, 1, 1, self.indexer.qk_rope_head_dim),
+                    sin.view(-1, 1, 1, self.indexer.qk_rope_head_dim),
+                ).squeeze(1)
+                indexer_q = torch.cat([q_pe_i, q_nope_i], dim=-1)
+
+                k_pe_i, k_nope_i = torch.split(
+                    indexer_k,
+                    [self.indexer.qk_rope_head_dim, self.indexer.index_head_dim - self.indexer.qk_rope_head_dim],
+                    dim=-1,
+                )
+                k_pe_i = torch_npu.npu_rotary_mul(
+                    k_pe_i.view(-1, 1, 1, self.indexer.qk_rope_head_dim),
+                    cos.view(-1, 1, 1, self.indexer.qk_rope_head_dim),
+                    sin.view(-1, 1, 1, self.indexer.qk_rope_head_dim),
+                ).squeeze(1).squeeze(1)
+                indexer_k = torch.cat([k_pe_i, k_nope_i], dim=-1)
+
+            # Update indexer cache + lightning indexer
+            self.indexer._update_indexer_cache(
+                indexer_k, attn_metadata.slot_mapping, kv_cache,
+            )
+            topk_indices = self.indexer._apply_lightning_indexer(
+                indexer_q, indexer_weights, attn_metadata, kv_cache,
+            )
+
+            # kvrmsnorm (topk_indices now available)
+            ret = self._npu_kvrmsnorm_rope_cache(
+                k_nope, k_pe, kv_cache, cos, sin, attn_metadata, topk_indices,
+            )
+
+            side_done = torch.npu.Event()
+            side_done.record()
+
+        # === Main stream: Q up + split + W_UK_T + RoPE (parallel with side) ===
         q = self.q_b_proj(q_lora)
         q = q.view(-1, self.num_local_heads, self.qk_head_dim)
         q_nope, q_pe = torch.split(
@@ -2028,16 +2098,11 @@ class NPUPanguSparseAttention(torch.nn.Module):
         q_pe = self._q_rope(q_pe, cos, sin)
         q_nope = q_nope.contiguous()
 
-        # KV on main
-        k_nope, k_pe = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
-
-        # Wait for indexer before kvrmsnorm (needs topk_indices)
-        indexer_done.wait(main_stream)
-        topk_indices.record_stream(main_stream)
-
-        ret = self._npu_kvrmsnorm_rope_cache(
-            k_nope, k_pe, kv_cache, cos, sin, attn_metadata, topk_indices,
-        )
+        # Wait for side stream
+        side_done.wait(main_stream)
+        for t in ret:
+            if isinstance(t, torch.Tensor):
+                t.record_stream(main_stream)
 
         return (q_nope, q_pe, *ret)
 
