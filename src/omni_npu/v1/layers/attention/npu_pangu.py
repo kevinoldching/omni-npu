@@ -1989,10 +1989,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
     def _mla_prolog_dsa_multistream(
         self, hidden_states, cos, sin, positions, kv_cache, attn_metadata, mome_metadata,
     ):
-        """DSA decode multi-stream: Q on main, KV + indexer(split) on side.
+        """DSA decode multi-stream: indexer k/w on main, kv_down + indexer_q + LI on side.
 
-        main: [record hidden] → q_a_proj → q_mome → q_norm → [record q_lora] → q_b_proj → split → W_UK_T → RoPE → [wait side]
-        side: [wait hidden] → kv_down_mome → indexer_k → indexer_w → [wait q_lora] → indexer_q → mrope → cache → LI → kvrmsnorm → [done]
+        main: [record hidden] → q_a_proj → q_mome → q_norm → indexer_k → k_norm → indexer_w → [record ready] → q_b_proj → split → W_UK_T → Q_RoPE → [wait side]
+        side: [wait hidden] → kv_down_mome → [wait ready] → indexer_q → mrope(q,k) → cache → LI → kvrmsnorm → [done]
         """
         main_stream = torch.npu.current_stream()
 
@@ -2001,7 +2001,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         hidden_pre_event.record()
         hidden_states.record_stream(self.side_stream)
 
-        # === Main stream: Q down + norm ===
+        # === Main: Q down + norm + indexer k/w ===
         q_lora = self.q_a_proj(hidden_states)
         if self.use_mome:
             q_lora = self._apply_MOME(
@@ -2009,25 +2009,28 @@ class NPUPanguSparseAttention(torch.nn.Module):
             )
         q_lora = self.q_a_layernorm(q_lora)
 
-        # Signal q_lora ready for side stream
-        q_lora_event = torch.npu.Event()
-        q_lora_event.record()
-        q_lora.record_stream(self.side_stream)
+        indexer_k = self.indexer.wk(hidden_states)
+        indexer_k = self.indexer.k_norm(indexer_k)
+        indexer_weights = self.indexer.weights_proj(hidden_states)
 
-        # === Side stream: KV + indexer (split for early start) ===
+        # Signal q_lora + indexer_k + indexer_weights ready for side
+        ready_event = torch.npu.Event()
+        ready_event.record()
+        q_lora.record_stream(self.side_stream)
+        indexer_k.record_stream(self.side_stream)
+        indexer_weights.record_stream(self.side_stream)
+
+        # === Side: kv_down_mome (early, only needs hidden_states) + indexer_q + mrope + cache + LI + kvrmsnorm ===
         with torch.npu.stream(self.side_stream):
             hidden_pre_event.wait(self.side_stream)
 
-            # KV down + mome (parallel with Q down/mome/norm on main)
+            # KV down + mome (parallel with Q down/mome/norm + indexer k/w on main)
             k_nope, k_pe = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
 
-            # Indexer k and weights (only need hidden_states, no Q dependency)
-            indexer_k = self.indexer.wk(hidden_states)
-            indexer_k = self.indexer.k_norm(indexer_k)
-            indexer_weights = self.indexer.weights_proj(hidden_states)
+            # Wait for q_lora + indexer_k + indexer_weights from main
+            ready_event.wait(self.side_stream)
 
-            # Wait for q_lora from main to compute indexer q
-            q_lora_event.wait(self.side_stream)
+            # Indexer q (needs q_lora)
             indexer_q = self.indexer.wq_b(q_lora)
 
             # RoPE for indexer q and k
@@ -2072,15 +2075,13 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 ).squeeze(1).squeeze(1)
                 indexer_k = torch.cat([k_pe_i, k_nope_i], dim=-1)
 
-            # Update indexer cache + lightning indexer
+            # Cache update + lightning indexer + kvrmsnorm
             self.indexer._update_indexer_cache(
                 indexer_k, attn_metadata.slot_mapping, kv_cache,
             )
             topk_indices = self.indexer._apply_lightning_indexer(
                 indexer_q, indexer_weights, attn_metadata, kv_cache,
             )
-
-            # kvrmsnorm (topk_indices now available)
             ret = self._npu_kvrmsnorm_rope_cache(
                 k_nope, k_pe, kv_cache, cos, sin, attn_metadata, topk_indices,
             )
@@ -2088,7 +2089,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             side_done = torch.npu.Event()
             side_done.record()
 
-        # === Main stream: Q up + split + W_UK_T + RoPE (parallel with side) ===
+        # === Main: Q up + split + W_UK_T + RoPE (parallel with side) ===
         q = self.q_b_proj(q_lora)
         q = q.view(-1, self.num_local_heads, self.qk_head_dim)
         q_nope, q_pe = torch.split(
