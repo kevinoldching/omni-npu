@@ -100,6 +100,7 @@ class DummyAttnMeta:
     num_prefills: int
     num_decodes: int
     num_decode_tokens: int
+    max_query_len: int = 2
 
 
 class DummyForwardContext:

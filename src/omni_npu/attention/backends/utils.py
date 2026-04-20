@@ -20,6 +20,20 @@ NPU_ATTENTION_BACKEND = {}
 _PLUGIN_BACKEND_CACHE = None  # type: dict[str, type] | None
 
 
+def cache_fit_shape(cache: torch.Tensor, mode: str="ndim=4"):
+    KVCACHE_NZ_DIM = 16
+    assert cache.dim() in [3, 4], f"cache shape err: {cache.shape}"
+    pg, dim = cache.size(-2), cache.size(-1)
+    if mode == "NZ": # [*, 1, D // 16, pg, 16]
+        return cache.view(-1, 1, dim // KVCACHE_NZ_DIM, pg, KVCACHE_NZ_DIM)
+    elif mode == "ndim=4": # [*, pg, 1, D]
+        return cache.view(-1, pg, 1, dim)
+    elif mode == "ndim=3": # [*, pg, D]
+        return cache.view(-1, pg, dim)
+    else:
+        raise ValueError(f"cache_fit_shape err: Unreconized {mode}")
+
+
 def _maybe_padded_raw_tensor_to_strided_caches(
     raw_tensor: torch.Tensor,
     num_blocks: int,

@@ -494,17 +494,17 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True, pd_mixed: bool =
         ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
         ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)
         ctx.attn_metadata.slot_mapping = torch.arange(len(seq_lens) + sum(seq_lens), **cfg_i64)
-        ctx.attn_metadata.num_decodes = 2
-        ctx.attn_metadata.num_prefills = 2
-        ctx.attn_metadata.num_actual_tokens = 81
-        ctx.attn_metadata.num_decode_tokens = 2
+        ctx.attn_metadata.num_decodes = len(seq_lens)
+        ctx.attn_metadata.num_prefills = len(seq_lens)
+        ctx.attn_metadata.num_actual_tokens = len(seq_lens) + sum(seq_lens)
+        ctx.attn_metadata.num_decode_tokens = len(seq_lens)
     elif prefill:
         ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
         ctx.attn_metadata.decode = None
         ctx.attn_metadata.slot_mapping = torch.arange(sum(seq_lens), **cfg_i64)
         ctx.attn_metadata.num_decodes = 0
-        ctx.attn_metadata.num_prefills = 2
-        ctx.attn_metadata.num_actual_tokens = 79
+        ctx.attn_metadata.num_prefills = len(seq_lens)
+        ctx.attn_metadata.num_actual_tokens = sum(seq_lens)
         ctx.attn_metadata.num_decode_tokens = 0
 
         from omni_npu.v1.layers.attention.npu_dsa import (
