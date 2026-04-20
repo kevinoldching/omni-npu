@@ -38,14 +38,14 @@ def named_stream(name): # not for graph
     return getattr(named_stream, name)
 
 def calculate_page_size_padded(
-        cache_config: CacheConfig,
-        cache_dtype_str: str | None,
-        config: PretrainedConfig,
-        mome_state_shapes: tuple | None,
-        mome_state_dtypes: tuple | None,
-        kernel_size: int = 0,
-        fake_spec_tokens: int = 0,
-    ) -> int | None:
+    cache_config: CacheConfig,
+    cache_dtype_str: str | None,
+    config: PretrainedConfig,
+    mome_state_shapes: tuple | None,
+    mome_state_dtypes: tuple | None,
+    kernel_size: int = 0,
+    fake_spec_tokens: int = 0,
+) -> int | None:
     """
     Calculate page_size_padded for alignment across different attention mechanisms.
 

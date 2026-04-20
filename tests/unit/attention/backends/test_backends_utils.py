@@ -6,18 +6,42 @@ Unit tests for omni_npu.attention.backends.utils module.
 Tests for get_attention_backend, load_plugin_backends, and get_available_backends.
 """
 
-import pytest
-from unittest.mock import Mock, patch
+import importlib.util
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
-from omni_npu.attention.backends.utils import (
-    NPU_ATTENTION_BACKEND,
-    get_attention_backend,
-    load_plugin_backends,
-    get_available_backends,
-    _load_plugin_backends_map,
-    _is_plugin_disabled,
-    apply_plugin_overrides,
-)
+import numpy as np
+import pytest
+import torch
+from unittest.mock import Mock
+
+# Load utils.py directly so we do not import omni_npu.attention.backends.__init__
+# (that pulls attention.py -> torch.npu / NPU runtime, which breaks CPU-only pytest).
+_UTILS_MOD_NAME = "omni_npu.attention.backends.utils"
+
+
+def _load_utils_standalone():
+    if _UTILS_MOD_NAME in sys.modules:
+        return sys.modules[_UTILS_MOD_NAME]
+    repo_root = Path(__file__).resolve().parents[4]
+    utils_path = repo_root / "src" / "omni_npu" / "attention" / "backends" / "utils.py"
+    spec = importlib.util.spec_from_file_location(_UTILS_MOD_NAME, utils_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[_UTILS_MOD_NAME] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_utils = _load_utils_standalone()
+NPU_ATTENTION_BACKEND = _utils.NPU_ATTENTION_BACKEND
+get_attention_backend = _utils.get_attention_backend
+load_plugin_backends = _utils.load_plugin_backends
+get_available_backends = _utils.get_available_backends
+_load_plugin_backends_map = _utils._load_plugin_backends_map
+_is_plugin_disabled = _utils._is_plugin_disabled
+apply_plugin_overrides = _utils.apply_plugin_overrides
+SPManager = _utils.SPManager
 
 
 class TestGetAttentionBackend:
@@ -62,10 +86,7 @@ class TestLoadPluginBackends:
                 return [mock_ep]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         # Clear any existing registration
         if "PluginBackend" in NPU_ATTENTION_BACKEND:
@@ -87,17 +108,11 @@ class TestLoadPluginBackends:
                 return [mock_ep]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         # Mock logger to verify warning is called
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.logger",
-            mock_logger
-        )
+        monkeypatch.setattr(_utils, "logger", mock_logger)
 
         # Should not raise, just log a warning
         load_plugin_backends()
@@ -112,10 +127,7 @@ class TestLoadPluginBackends:
         def mock_entry_points(group):
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         # Should complete without error
         load_plugin_backends()
@@ -173,7 +185,7 @@ class TestLoadPluginBackendsMap:
 
     def test_returns_cached_result(self, monkeypatch):
         """Test that cached result is returned when cache is set."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         # Set cache directly
         cached_map = {"CachedBackend": object()}
@@ -187,17 +199,14 @@ class TestLoadPluginBackendsMap:
 
     def test_empty_plugin_map_on_exception(self, monkeypatch):
         """Test that entry_points exception returns empty dict and caches it."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
         def mock_entry_points(group):
             raise RuntimeError("entry_points failed")
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         result = _load_plugin_backends_map()
         assert result == {}
@@ -208,7 +217,7 @@ class TestLoadPluginBackendsMap:
 
     def test_successful_plugin_load(self, monkeypatch):
         """Test successful loading of plugin backends."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
@@ -224,16 +233,10 @@ class TestLoadPluginBackendsMap:
                 return [mock_ep]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.logger",
-            mock_logger
-        )
+        monkeypatch.setattr(_utils, "logger", mock_logger)
 
         result = _load_plugin_backends_map()
 
@@ -246,7 +249,7 @@ class TestLoadPluginBackendsMap:
 
     def test_plugin_load_failure_logs_warning(self, monkeypatch):
         """Test that plugin load failure logs warning and continues."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
@@ -266,16 +269,10 @@ class TestLoadPluginBackendsMap:
                 return [mock_fail_ep, mock_success_ep]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.logger",
-            mock_logger
-        )
+        monkeypatch.setattr(_utils, "logger", mock_logger)
 
         result = _load_plugin_backends_map()
 
@@ -289,7 +286,7 @@ class TestLoadPluginBackendsMap:
 
     def test_get_name_failure_logs_warning(self, monkeypatch):
         """Test that get_name() failure logs warning."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
@@ -305,16 +302,10 @@ class TestLoadPluginBackendsMap:
                 return [mock_ep]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.logger",
-            mock_logger
-        )
+        monkeypatch.setattr(_utils, "logger", mock_logger)
 
         result = _load_plugin_backends_map()
 
@@ -367,7 +358,7 @@ class TestApplyPluginOverrides:
 
     def test_returns_empty_overrides_when_no_plugins(self, monkeypatch):
         """Test returns empty overrides when no plugins available."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
@@ -377,10 +368,7 @@ class TestApplyPluginOverrides:
         def mock_entry_points(group):
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         overrides, base_paths = apply_plugin_overrides()
 
@@ -393,7 +381,7 @@ class TestApplyPluginOverrides:
 
     def test_plugin_replaces_base_backend(self, monkeypatch):
         """Test that plugin replaces base backend when available."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
@@ -415,16 +403,10 @@ class TestApplyPluginOverrides:
                 return [mock_ep]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.logger",
-            mock_logger
-        )
+        monkeypatch.setattr(_utils, "logger", mock_logger)
 
         overrides, base_paths = apply_plugin_overrides()
 
@@ -440,7 +422,7 @@ class TestApplyPluginOverrides:
 
     def test_disabled_backend_not_replaced(self, monkeypatch):
         """Test that disabled backend is not replaced by plugin."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
@@ -464,16 +446,10 @@ class TestApplyPluginOverrides:
                 return [mock_ep]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.logger",
-            mock_logger
-        )
+        monkeypatch.setattr(_utils, "logger", mock_logger)
 
         overrides, base_paths = apply_plugin_overrides()
 
@@ -488,7 +464,7 @@ class TestApplyPluginOverrides:
 
     def test_same_class_not_replaced(self, monkeypatch):
         """Test that same class (same module path) is not replaced."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
@@ -509,10 +485,7 @@ class TestApplyPluginOverrides:
                 return [mock_ep]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         overrides, base_paths = apply_plugin_overrides()
 
@@ -524,7 +497,7 @@ class TestApplyPluginOverrides:
 
     def test_multiple_backends_mixed_behavior(self, monkeypatch):
         """Test multiple backends with mixed enabled/disabled states."""
-        import omni_npu.attention.backends.utils as utils_module
+        utils_module = sys.modules[_UTILS_MOD_NAME]
 
         utils_module._PLUGIN_BACKEND_CACHE = None
 
@@ -559,10 +532,7 @@ class TestApplyPluginOverrides:
                 return [mock_ep1, mock_ep2]
             return []
 
-        monkeypatch.setattr(
-            "omni_npu.attention.backends.utils.entry_points",
-            mock_entry_points
-        )
+        monkeypatch.setattr(_utils, "entry_points", mock_entry_points)
 
         overrides, base_paths = apply_plugin_overrides()
 
@@ -576,6 +546,140 @@ class TestApplyPluginOverrides:
         for key in ["EnabledBackend", "DisabledOne", "NoPluginBackend"]:
             del NPU_ATTENTION_BACKEND[key]
         utils_module._PLUGIN_BACKEND_CACHE = None
+
+
+def _sp_manager_for_mome(monkeypatch, sp_size: int, sp_rank: int) -> SPManager:
+    monkeypatch.setattr(
+        _utils,
+        "current_platform",
+        SimpleNamespace(device_type="cpu"),
+    )
+    mock_group = Mock()
+    mock_group.world_size = sp_size
+    mock_group.rank_in_group = sp_rank
+    mock_group.device_group = Mock()
+    return SPManager(mock_group)
+
+
+class TestSPManagerMomeSchemeCpMome:
+    """Tests for SPManager._scheme_cp_mome."""
+
+    def test_rank0_single_request(self, monkeypatch):
+        """Rank 0: one request, verify split sizes and tail metadata."""
+        mgr = _sp_manager_for_mome(monkeypatch, sp_size=2, sp_rank=0)
+        cumlens = np.array([0, 8], dtype=np.int32)
+        mgr._scheme_cp_mome(cumlens, mome_kernel_width=3)
+
+        assert mgr.mome_prefix_size == 2
+        assert mgr.cp_mome_phase_split_sizes == (2,)
+        assert mgr.cp_mome_req_split_sizes == (4,)
+        # core = 2 * cdiv(8,4) + 1 * 2 = 6
+        assert mgr.cp_mome_merged_core_split_sizes == (6,)
+        assert mgr.cp_mome_req_tail_append_lens == (4,)
+        assert mgr.cp_mome_merged_split_sizes == (10,)
+        assert mgr.cp_mome_seq_lens == (8,)
+        assert mgr.cp_mome_suffix_block_len == 2
+        assert mgr.cp_mome_local_suffix_len == 4
+        assert mgr.cp_mome_query_start_loc.tolist() == [0, 10]
+
+    def test_rank1_single_request(self, monkeypatch):
+        """Non-zero rank uses factor=2 in core length."""
+        mgr = _sp_manager_for_mome(monkeypatch, sp_size=2, sp_rank=1)
+        cumlens = np.array([0, 8], dtype=np.int32)
+        mgr._scheme_cp_mome(cumlens, mome_kernel_width=3)
+
+        assert mgr.cp_mome_merged_core_split_sizes == (8,)
+        assert mgr.cp_mome_merged_split_sizes == (12,)
+
+    def test_two_requests_start_loc_cumsum(self, monkeypatch):
+        mgr = _sp_manager_for_mome(monkeypatch, sp_size=2, sp_rank=0)
+        cumlens = np.array([0, 8, 16], dtype=np.int32)
+        mgr._scheme_cp_mome(cumlens, mome_kernel_width=3)
+
+        assert mgr.cp_mome_phase_split_sizes == (2, 2)
+        assert mgr.cp_mome_query_start_loc.tolist() == [0, 10, 20]
+
+
+class TestSPManagerMomeSuffixExchange:
+    """Tests for SPManager.mome_suffix_exchange (all_gather mocked)."""
+
+    def test_rank0_phase1_suffix_from_gather(self, monkeypatch):
+        mgr = _sp_manager_for_mome(monkeypatch, sp_size=2, sp_rank=0)
+        mgr._scheme_cp_mome(np.array([0, 8], dtype=np.int32), mome_kernel_width=3)
+
+        # x: one req, 4 rows — phase0 [1,2], phase1 [3,4]
+        x = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
+
+        def fake_all_gather(t: torch.Tensor, dim: int = 0):
+            assert dim == 0
+            assert t.shape[0] == mgr.cp_mome_local_suffix_len
+            out = torch.zeros(8, 1, dtype=t.dtype)
+            out[6:8] = torch.tensor([[200.0], [201.0]])
+            return out
+
+        mgr.sp_group.all_gather = Mock(side_effect=fake_all_gather)
+        y = mgr.mome_suffix_exchange(x)
+
+        expected = torch.tensor([[1.0], [2.0], [200.0], [201.0], [3.0], [4.0]])
+        assert torch.allclose(y, expected)
+
+
+class TestSPManagerAppendMomeReqGlobalTails:
+    """Tests for SPManager.append_mome_req_global_tails (all_reduce mocked)."""
+
+    def test_tail_appended_matches_phase1_tokens(self, monkeypatch):
+        mgr = _sp_manager_for_mome(monkeypatch, sp_size=1, sp_rank=0)
+        mgr._scheme_cp_mome(np.array([0, 8], dtype=np.int32), mome_kernel_width=3)
+
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_reduce",
+            lambda tensor, op=None, group=None: None,
+        )
+
+        # core layout len 10: phase0 [0:4], pad [4:6], phase1 [6:10]
+        x = torch.zeros(10, 1)
+        x[0:4, 0] = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        x[6:10, 0] = torch.tensor([100.0, 101.0, 102.0, 103.0])
+
+        out = mgr.append_mome_req_global_tails(x)
+        assert out.shape[0] == 14
+        assert torch.allclose(out[10:14, 0], torch.tensor([100.0, 101.0, 102.0, 103.0]))
+
+    def test_no_tail_append_when_tail_len_zero(self, monkeypatch):
+        """Branch req_tail_len==0: output equals input (no extra tail rows)."""
+        mgr = _sp_manager_for_mome(monkeypatch, sp_size=1, sp_rank=0)
+        mgr._scheme_cp_mome(np.array([0, 8], dtype=np.int32), mome_kernel_width=3)
+        mgr.cp_mome_req_tail_append_lens = (0,)
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_reduce",
+            lambda tensor, op=None, group=None: None,
+        )
+        # sp_size=1 -> frag_num=2, cdiv(8,2)=4, core = 2*4+2 = 10 rows per request
+        x = torch.randn(10, 4)
+        out = mgr.append_mome_req_global_tails(x)
+        assert torch.equal(out, x)
+
+
+class TestSPManagerMomeSplitAndCat:
+    """Tests for SPManager.mome_split_and_cat."""
+
+    def test_restores_zigzag_chunks(self, monkeypatch):
+        mgr = _sp_manager_for_mome(monkeypatch, sp_size=1, sp_rank=0)
+        mgr._scheme_cp_mome(np.array([0, 8], dtype=np.int32), mome_kernel_width=3)
+
+        # merged per req: 14 rows — core regions [0:4], [4:6] pad, [6:10] phase1, [10:14] tail
+        merged = torch.zeros(14, 1)
+        merged[0:4, 0] = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        merged[6:10, 0] = torch.tensor([5.0, 6.0, 7.0, 8.0])
+        merged[10:14, 0] = torch.tensor([9.0, 10.0, 11.0, 12.0])
+
+        out = mgr.mome_split_and_cat(merged)
+        assert out.shape[0] == 8
+        assert torch.allclose(
+            out[:, 0], torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+        )
 
 
 if __name__ == "__main__":
