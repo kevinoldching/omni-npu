@@ -2,7 +2,7 @@
 import pytest
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
@@ -72,9 +72,10 @@ class TestNPUMiniMaxRMSNormTP:
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=0)
     def test_init_default_shard(self, mock_rank, mock_world, minimax_module):
         norm = minimax_module.NPUMiniMaxRMSNormTP(128, eps=1e-6)
-        assert norm.weight.shape == (128 // 8,)
+        assert norm.weight.shape == (128,)
         assert norm.weight_shard_world == 8
         assert norm.weight_shard_rank == 0
+        assert norm.tp_world == 8
 
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_world_size", return_value=8)
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=3)
@@ -84,7 +85,7 @@ class TestNPUMiniMaxRMSNormTP:
             weight_shard_world_size=4,
             weight_shard_rank=1,
         )
-        assert norm.weight.shape == (128 // 4,)
+        assert norm.weight.shape == (128,)
         assert norm.weight_shard_world == 4
         assert norm.weight_shard_rank == 1
 
@@ -95,22 +96,10 @@ class TestNPUMiniMaxRMSNormTP:
             minimax_module.NPUMiniMaxRMSNormTP(100, eps=1e-6)
 
     def test_weight_loader(self, minimax_module):
-        param = nn.Parameter(torch.zeros(16))
-        loaded = torch.arange(64, dtype=torch.float32)
-        minimax_module.NPUMiniMaxRMSNormTP._weight_loader(
-            param, loaded, shard_world_size=4, shard_rank=1
-        )
-        expected = loaded[16:32]
-        assert torch.equal(param.data, expected)
-
-    @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_world_size", return_value=2)
-    @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=1)
-    def test_weight_loader_defaults(self, mock_rank, mock_world, minimax_module):
-        param = nn.Parameter(torch.zeros(4))
+        param = nn.Parameter(torch.zeros(8))
         loaded = torch.arange(8, dtype=torch.float32)
-        minimax_module.NPUMiniMaxRMSNormTP._weight_loader(param, loaded)
-        expected = loaded[4:8]
-        assert torch.equal(param.data, expected)
+        minimax_module.NPUMiniMaxRMSNormTP.weight_loader(param, loaded)
+        assert torch.equal(param.data, loaded)
 
 
 class TestMiniMaxM2MoEInit:
@@ -149,22 +138,25 @@ class TestMiniMaxM2MoEInit:
 @pytest.mark.usefixtures("default_vllm_config")
 class TestMiniMaxM2AttentionInit:
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_world_size", return_value=8)
-    @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=0)
+    @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=3)
     @patch("omni_npu.v1.models.minimax.minimax_m2.QKVParallelLinear", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.RowParallelLinear", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_rope", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.Attention", MagicMock())
     def test_init_kv_heads_lt_tp(self, mock_rank, mock_world, minimax_module):
         attn = minimax_module.MiniMaxM2Attention(
-            hidden_size=3072, num_heads=48, num_kv_heads=8,
+            hidden_size=3072, num_heads=48, num_kv_heads=4,
             rotary_dim=64, max_position_embeddings=8192,
             rms_norm_eps=1e-6, prefix="self_attn",
         )
         assert attn.num_heads == 6
         assert attn.num_kv_heads == 1
-        assert attn.num_kv_head_replicas == 1
+        assert attn.num_kv_head_replicas == 2
         assert isinstance(attn.k_norm, minimax_module.NPUMiniMaxRMSNormTP)
-        assert attn.k_norm.weight_shard_world == 8
+        assert attn.k_norm.weight_shard_world == 4
+        assert attn.k_norm.weight_shard_rank == 1
+        assert attn.q_norm.head_dim == attn.head_dim
+        assert attn.k_norm.head_dim == attn.head_dim
 
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_world_size", return_value=4)
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=0)
@@ -180,6 +172,9 @@ class TestMiniMaxM2AttentionInit:
         )
         assert attn.num_kv_heads == 2
         assert isinstance(attn.k_norm, minimax_module.NPUMiniMaxRMSNormTP)
+        assert attn.k_norm.weight_shard_world == 4
+        assert attn.q_norm.head_dim == attn.head_dim
+        assert attn.k_norm.head_dim == attn.head_dim
 
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_world_size", return_value=2)
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=0)
@@ -305,7 +300,7 @@ class TestMiniMaxM2Attention:
         attn.o_proj = MagicMock(return_value=(torch.ones(4, 8), None))
 
         with patch.object(
-            minimax_module.NPUMiniMaxRMSNormTP, "forward_qk",
+            minimax_module.NPUMiniMaxText01RMSNormTP, "forward_qk",
             return_value=(torch.ones(4, 6), torch.ones(4, 2))
         ):
             out = attn.forward(positions=torch.zeros(4), hidden_states=torch.ones(4, 8))

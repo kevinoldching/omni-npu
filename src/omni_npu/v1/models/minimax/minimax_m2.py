@@ -51,6 +51,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.sequence import IntermediateTensors
+from omni_npu.layers.npu_rms_norm import NPUMiniMaxText01RMSNormTP
 
 
 class NPUMiniMaxRMSNormTP(MiniMaxText01RMSNormTP):
@@ -78,30 +79,16 @@ class NPUMiniMaxRMSNormTP(MiniMaxText01RMSNormTP):
                 f"weight_shard_world_size={self.weight_shard_world}"
             )
 
-        self.weight = nn.Parameter(
-            torch.ones(int(hidden_size / self.weight_shard_world))
-        )
-        self.weight.weight_loader = partial(
-            self._weight_loader,
-            shard_world_size=self.weight_shard_world,
-            shard_rank=self.weight_shard_rank,
-        )
+        self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
+        self.tp_world = get_tensor_model_parallel_world_size()
 
     @staticmethod
-    def _weight_loader(
+    def weight_loader(
         param: nn.Parameter,
         loaded_weight: torch.Tensor,
-        shard_world_size: int | None = None,
-        shard_rank: int | None = None,
     ) -> None:
-        if shard_world_size is None:
-            shard_world_size = get_tensor_model_parallel_world_size()
-        if shard_rank is None:
-            shard_rank = get_tensor_model_parallel_rank()
-        shard_size = loaded_weight.shape[0] // shard_world_size
-        shard = slice(shard_rank * shard_size, (shard_rank + 1) * shard_size)
-        param.data.copy_(loaded_weight[shard])
+        param.data.copy_(loaded_weight)
 
 
 class MiniMaxM2MoE(nn.Module):
@@ -253,6 +240,7 @@ class MiniMaxM2Attention(nn.Module):
         self.q_norm = NPUMiniMaxRMSNormTP(
             self.head_dim * self.total_num_heads, eps=rms_norm_eps
         )
+        self.q_norm.head_dim = self.head_dim
         if self.total_num_kv_heads < tp_size:
             self.k_norm = NPUMiniMaxRMSNormTP(
                 self.head_dim * self.total_num_kv_heads,
@@ -267,6 +255,7 @@ class MiniMaxM2Attention(nn.Module):
             self.k_norm = NPUMiniMaxRMSNormTP(
                 self.head_dim * self.total_num_kv_heads, eps=rms_norm_eps
             )
+        self.k_norm.head_dim = self.head_dim
 
     def forward(
         self,
@@ -275,7 +264,7 @@ class MiniMaxM2Attention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, k = NPUMiniMaxRMSNormTP.forward_qk(
+        q, k = NPUMiniMaxText01RMSNormTP.forward_qk(
             self.q_norm, self.k_norm, q.contiguous(), k.contiguous()
         )
         q, k = self.rotary_emb(positions, q, k)
