@@ -2038,6 +2038,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         if self._compiled_q_stream is not None and not self.use_mome:
             # Compiled path: q_a_proj → layernorm → q_b_proj → split → RoPE
             # all fused into a single cache_compile graph with core limiting.
+            logger.warning_once("Q stream compiled path active for %s", self.prefix)
             cos_rope = cos.view(-1, 1, 1, self.qk_rope_head_dim)
             sin_rope = sin.view(-1, 1, 1, self.qk_rope_head_dim)
             q_nope, q_pe, q_lora = self._compiled_q_stream(
@@ -2049,7 +2050,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
             )
         else:
             # Eager fallback (also used when MOME is active)
-            q_lora = self.q_a_proj(hidden_states)
+            logger.warning_once("Q stream eager fallback for %s (compiled=%s, mome=%s)",
+                                self.prefix, self._compiled_q_stream is not None, self.use_mome)
             if self.use_mome:
                 q_lora = self._apply_MOME(
                     q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
