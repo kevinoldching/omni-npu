@@ -52,8 +52,7 @@ except ImportError as e:
 
 
 def _q_stream_fn(
-    hidden_states: torch.Tensor,
-    q_a_proj_weight: torch.Tensor,
+    q_lora: torch.Tensor,
     q_a_ln_weight: torch.Tensor,
     q_b_proj_weight: torch.Tensor,
     cos: torch.Tensor,
@@ -66,13 +65,13 @@ def _q_stream_fn(
     qk_head_dim: int,
     rotary_mode: str,
 ):
-    """Pure function for Q stream: q_a_proj → layernorm → q_b_proj → split → RoPE.
+    """Pure function for Q stream (post-MOME): layernorm → q_b_proj → split → RoPE.
 
+    q_a_proj and MOME are done eagerly before this function is called.
     All weights are explicit parameters so this function can be compiled
     with torchair cache_compile.  Scalar / int args are bound via
     functools.partial before compilation.
     """
-    q_lora = torch.nn.functional.linear(hidden_states, q_a_proj_weight)
     q_lora = torch_npu.npu_rms_norm(q_lora, q_a_ln_weight, q_a_ln_eps)[0]
     q = torch.nn.functional.linear(q_lora, q_b_proj_weight)
     q = q.view(-1, num_local_heads, qk_head_dim)
@@ -84,7 +83,7 @@ def _q_stream_fn(
         cos, sin,
         rotary_mode=rotary_mode,
     ).squeeze(1).contiguous()
-    return q_nope, q_pe, q_lora
+    return q_nope, q_pe
 
 
 class NPUPanguIndexer(torch.nn.Module):
@@ -993,12 +992,12 @@ class NPUPanguSparseAttention(torch.nn.Module):
         )
 
         def _q_stream_with_core_limit(
-            hidden_states, q_a_proj_weight, q_a_ln_weight,
+            q_lora, q_a_ln_weight,
             q_b_proj_weight, cos, sin,
         ):
             with limit_core_num(core_num, core_num):
                 return q_fn(
-                    hidden_states, q_a_proj_weight, q_a_ln_weight,
+                    q_lora, q_a_ln_weight,
                     q_b_proj_weight, cos, sin,
                 )
 
@@ -2035,28 +2034,28 @@ class NPUPanguSparseAttention(torch.nn.Module):
         kv_pre_event.record()
 
         # Q stream (main)
-        if self._compiled_q_stream is not None and not self.use_mome:
-            # Compiled path: q_a_proj → layernorm → q_b_proj → split → RoPE
-            # all fused into a single cache_compile graph with core limiting.
+        # Q stream (main): q_a_proj + MOME always eager, then dispatch
+        q_lora = self.q_a_proj(hidden_states)
+        if self.use_mome:
+            q_lora = self._apply_MOME(
+                q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
+            )
+
+        if self._compiled_q_stream is not None:
+            # Compiled path: layernorm → q_b_proj → split → RoPE
+            # fused into a single cache_compile graph with core limiting.
             logger.warning_once("Q stream compiled path active for %s", self.prefix)
             cos_rope = cos.view(-1, 1, 1, self.qk_rope_head_dim)
             sin_rope = sin.view(-1, 1, 1, self.qk_rope_head_dim)
-            q_nope, q_pe, q_lora = self._compiled_q_stream(
-                hidden_states,
-                self.q_a_proj.weight,
+            q_nope, q_pe = self._compiled_q_stream(
+                q_lora,
                 self.q_a_layernorm.weight,
                 self.q_b_proj.weight,
                 cos_rope, sin_rope,
             )
         else:
-            # Eager fallback (also used when MOME is active)
-            logger.warning_once("Q stream eager fallback for %s (compiled=%s, mome=%s)",
-                                self.prefix, self._compiled_q_stream is not None, self.use_mome)
-            q_lora = self.q_a_proj(hidden_states)
-            if self.use_mome:
-                q_lora = self._apply_MOME(
-                    q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
-                )
+            # Eager fallback
+            logger.warning_once("Q stream eager fallback for %s", self.prefix)
             q_lora = self.q_a_layernorm(q_lora)
             q = self.q_b_proj(q_lora)
             q = q.view(-1, self.num_local_heads, self.qk_head_dim)
