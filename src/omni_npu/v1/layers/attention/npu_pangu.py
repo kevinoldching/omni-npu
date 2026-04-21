@@ -2052,6 +2052,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             # Eager fallback (also used when MOME is active)
             logger.warning_once("Q stream eager fallback for %s (compiled=%s, mome=%s)",
                                 self.prefix, self._compiled_q_stream is not None, self.use_mome)
+            q_lora = self.q_a_proj(hidden_states)
             if self.use_mome:
                 q_lora = self._apply_MOME(
                     q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
