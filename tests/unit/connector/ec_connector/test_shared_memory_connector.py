@@ -267,7 +267,9 @@ class TestECSharedMemoryConnectorLRU:
 class TestECSharedMemoryConnectorSaveCaches:
     """Test cache saving functionality."""
 
-    def test_save_caches_saves_to_shared_memory(self, mock_vllm_config):
+    @patch('omni_npu.connector.ec_connector.shared_memory_connector.get_tensor_model_parallel_rank',
+           return_value=0)
+    def test_save_caches_saves_to_shared_memory(self, mock_tp_rank, mock_vllm_config):
         """Test save_caches saves tensor to shared memory."""
         connector = ECSharedMemoryConnector(
             vllm_config=mock_vllm_config,
@@ -306,7 +308,27 @@ class TestECSharedMemoryConnectorSaveCaches:
             # Should not be called for consumer
             mock_shm.assert_not_called()
 
-    def test_save_caches_updates_lru(self, mock_vllm_config):
+    @patch('omni_npu.connector.ec_connector.shared_memory_connector.get_tensor_model_parallel_rank',
+           return_value=1)
+    def test_save_caches_skips_non_rank0(self, mock_tp_rank, mock_vllm_config):
+        """Test save_caches is skipped when tensor model parallel rank != 0."""
+        connector = ECSharedMemoryConnector(
+            vllm_config=mock_vllm_config,
+            role=ECConnectorRole.WORKER
+        )
+        connector._mm_hash_sizes = {}
+
+        mm_hash = "test_hash"
+        encoder_cache = {mm_hash: torch.randn(10, 768)}
+
+        with patch('multiprocessing.shared_memory.SharedMemory') as mock_shm:
+            connector.save_caches(encoder_cache, mm_hash)
+            mock_shm.assert_not_called()
+            assert mm_hash not in connector._mm_hash_sizes
+
+    @patch('omni_npu.connector.ec_connector.shared_memory_connector.get_tensor_model_parallel_rank',
+           return_value=0)
+    def test_save_caches_updates_lru(self, mock_tp_rank, mock_vllm_config):
         """Test save_caches updates LRU cache."""
         connector = ECSharedMemoryConnector(
             vllm_config=mock_vllm_config,
@@ -690,7 +712,9 @@ class TestECSharedMemoryConnectorMetadataBinding:
 class TestECSharedMemoryConnectorEdgeCases:
     """Test edge cases and error handling."""
 
-    def test_save_caches_empty_tensor(self, mock_vllm_config):
+    @patch('omni_npu.connector.ec_connector.shared_memory_connector.get_tensor_model_parallel_rank',
+           return_value=0)
+    def test_save_caches_empty_tensor(self, mock_tp_rank, mock_vllm_config):
         """Test saving empty tensor."""
         connector = ECSharedMemoryConnector(
             vllm_config=mock_vllm_config,
@@ -724,7 +748,9 @@ class TestECSharedMemoryConnectorEdgeCases:
         assert len(result) == 0
         assert result == []
 
-    def test_multiple_save_and_reload_refcount(self, mock_vllm_config):
+    @patch('omni_npu.connector.ec_connector.shared_memory_connector.get_tensor_model_parallel_rank',
+           return_value=0)
+    def test_multiple_save_and_reload_refcount(self, mock_tp_rank, mock_vllm_config):
         """Test refcount increases on multiple operations."""
         connector = ECSharedMemoryConnector(
             vllm_config=mock_vllm_config,
@@ -766,7 +792,9 @@ class TestECSharedMemoryConnectorEdgeCases:
         )
         assert worker.role == ECConnectorRole.WORKER
 
-    def test_save_caches_file_already_exists(self, mock_vllm_config):
+    @patch('omni_npu.connector.ec_connector.shared_memory_connector.get_tensor_model_parallel_rank',
+           return_value=0)
+    def test_save_caches_file_already_exists(self, mock_tp_rank, mock_vllm_config):
         """Test save_caches handles FileExistsError correctly."""
         connector = ECSharedMemoryConnector(
             vllm_config=mock_vllm_config,

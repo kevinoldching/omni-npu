@@ -13,6 +13,7 @@ import psutil
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -150,6 +151,9 @@ class ECSharedMemoryConnector(ECConnectorBase):
 
     def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
         if not self.is_producer or self.role != ECConnectorRole.WORKER:
+            return
+        # 只在rank0保存
+        if get_tensor_model_parallel_rank() != 0:
             return
         payload = self._serialize_cache(encoder_cache[mm_hash])
         size_bytes = len(payload)
