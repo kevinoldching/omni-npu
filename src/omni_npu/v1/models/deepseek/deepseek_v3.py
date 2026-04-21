@@ -336,7 +336,8 @@ class DeepseekV2Model(nn.Module):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids, enable_scatter=model_extra_config.parall_config.ena_seq_parallel)
+        # used when has mm inputs, do not need scatter
+        return self.embed_tokens(input_ids, enable_scatter=False)
 
     def forward(
         self,

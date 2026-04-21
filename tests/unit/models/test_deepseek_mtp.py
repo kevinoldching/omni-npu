@@ -8,6 +8,7 @@ import torch.nn as nn
 
 import omni_npu.v1.models.deepseek.deepseek_mtp as deepseek_mtp_mod
 
+_REAL_SP_MANAGER_INIT_SP = deepseek_mtp_mod.SPManager.init_sp
 
 # ==============================================================================
 # Lightweight fakes for init/forward coverage
@@ -54,7 +55,7 @@ class _FakeVocabParallelEmbedding(nn.Module):
         self.hidden_size = hidden_size
         self.calls = 0
 
-    def forward(self, input_ids: torch.Tensor):
+    def forward(self, input_ids: torch.Tensor, enable_scatter: bool = True):
         self.calls += 1
         return torch.zeros((input_ids.shape[0], self.hidden_size),
                            dtype=torch.float32, device=input_ids.device)
@@ -383,7 +384,7 @@ def _make_fake_vllm_config():
 
 
 class TestDeepSeekMultiTokenPredictorLayerInitForward(unittest.TestCase):
-    @patch.object(deepseek_mtp_mod, "ParallelLMHead", _FakeParallelLMHead)
+    @patch.object(deepseek_mtp_mod, "NPUParallelLMHead", _FakeParallelLMHead)
     @patch.object(deepseek_mtp_mod, "RMSNorm", _FakeRMSNorm)
     def test_layer_init_and_forward(self):
         vllm_config = _make_fake_vllm_config()
@@ -420,10 +421,28 @@ class TestDeepSeekMultiTokenPredictorLayerInitForward(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (B, vllm_config.model_config.hf_config.hidden_size))
 
 
+def _mtp_sp_model_extra_config(ena_sp: bool = True):
+    return SimpleNamespace(
+        parall_config=SimpleNamespace(ena_seq_parallel=ena_sp),
+    )
+
+
+def _mtp_mock_tp_group(world_size: int = 2, rank_in_group: int = 0):
+    def all_gather(x, dim=0):
+        return torch.cat([x] * world_size, dim=dim)
+
+    return SimpleNamespace(
+        world_size=world_size,
+        rank_in_group=rank_in_group,
+        device_group=None,
+        all_gather=all_gather,
+    )
+
+
 class TestDeepSeekMultiTokenPredictorInitForwardLogits(unittest.TestCase):
-    @patch.object(deepseek_mtp_mod, "ParallelLMHead", _FakeParallelLMHead)
+    @patch.object(deepseek_mtp_mod, "NPUParallelLMHead", _FakeParallelLMHead)
     @patch.object(deepseek_mtp_mod, "RMSNorm", _FakeRMSNorm)
-    @patch.object(deepseek_mtp_mod, "VocabParallelEmbedding", _FakeVocabParallelEmbedding)
+    @patch.object(deepseek_mtp_mod, "NPUVocabParallelEmbedding", _FakeVocabParallelEmbedding)
     @patch.object(deepseek_mtp_mod, "LogitsProcessor", _FakeLogitsProcessor)
     def test_predictor_init_forward_and_compute_logits(self):
         vllm_config = _make_fake_vllm_config()
@@ -460,11 +479,61 @@ class TestDeepSeekMultiTokenPredictorInitForwardLogits(unittest.TestCase):
         self.assertEqual(tuple(logits.shape), (B, vllm_config.model_config.hf_config.vocab_size))
         self.assertGreater(len(pred.logits_processor.calls), 0)
 
+    @patch.object(deepseek_mtp_mod, "NPUParallelLMHead", _FakeParallelLMHead)
+    @patch.object(deepseek_mtp_mod, "RMSNorm", _FakeRMSNorm)
+    @patch.object(deepseek_mtp_mod, "NPUVocabParallelEmbedding", _FakeVocabParallelEmbedding)
+    @patch.object(deepseek_mtp_mod, "LogitsProcessor", _FakeLogitsProcessor)
+    def test_predictor_forward_inputs_embeds_seq_parallel_calls_init_sp_with_embed_len(self):
+        vllm_config = _make_fake_vllm_config()
+
+        def _decoder_ctor(*args, **kwargs):
+            return _FakeDecoderLayer(mlp=nn.Linear(1, 1))
+
+        init_sp_toks: list[int] = []
+
+        def _spy_init_sp(sp_group, tok):
+            init_sp_toks.append(int(tok))
+            return _REAL_SP_MANAGER_INIT_SP(sp_group, tok)
+
+        with patch.object(deepseek_mtp_mod, "DeepseekV2DecoderLayer", side_effect=_decoder_ctor), \
+             patch.object(deepseek_mtp_mod, "maybe_prefix", side_effect=lambda p, s: f"{p}.{s}"), \
+             patch.object(deepseek_mtp_mod, "model_extra_config", _mtp_sp_model_extra_config(True)), \
+             patch.object(deepseek_mtp_mod, "get_tp_group", return_value=_mtp_mock_tp_group()), \
+             patch.object(
+                 deepseek_mtp_mod.SPManager,
+                 "init_sp",
+                 staticmethod(_spy_init_sp),
+             ):
+            pred = deepseek_mtp_mod.DeepSeekMultiTokenPredictor(
+                vllm_config=vllm_config, prefix="model"
+            )
+
+            B = 4
+            input_ids = torch.zeros((B,), dtype=torch.int64)
+            positions = torch.arange(B, dtype=torch.int64)
+            H = vllm_config.model_config.hf_config.hidden_size
+            prev_h = torch.randn((B, H), dtype=torch.float32)
+            embeds = torch.randn((B, H), dtype=torch.float32)
+
+            out = pred.forward(
+                input_ids=input_ids,
+                positions=positions,
+                previous_hidden_states=prev_h,
+                inputs_embeds=embeds,
+                spec_step_idx=0,
+            )
+
+        self.assertEqual(tuple(out.shape), (B, H))
+        self.assertEqual(pred.embed_tokens.calls, 0)
+        self.assertGreaterEqual(len(init_sp_toks), 2)
+        self.assertEqual(init_sp_toks[0], B)
+
+
 @pytest.mark.usefixtures("default_vllm_config")
 class TestDeepSeekMTPInitSetMoEForward(unittest.TestCase):
-    @patch.object(deepseek_mtp_mod, "ParallelLMHead", _FakeParallelLMHead)
+    @patch.object(deepseek_mtp_mod, "NPUParallelLMHead", _FakeParallelLMHead)
     @patch.object(deepseek_mtp_mod, "RMSNorm", _FakeRMSNorm)
-    @patch.object(deepseek_mtp_mod, "VocabParallelEmbedding", _FakeVocabParallelEmbedding)
+    @patch.object(deepseek_mtp_mod, "NPUVocabParallelEmbedding", _FakeVocabParallelEmbedding)
     @patch.object(deepseek_mtp_mod, "LogitsProcessor", _FakeLogitsProcessor)
     def test_mtp_init_set_moe_and_forward(self):
         vllm_config = _make_fake_vllm_config()

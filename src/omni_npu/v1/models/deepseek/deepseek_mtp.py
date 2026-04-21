@@ -18,10 +18,6 @@ from vllm.model_executor.layers.fused_moe import SharedFusedMoE
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
-    VocabParallelEmbedding,
-)
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -39,6 +35,7 @@ from .deepseek_v3 import (
 
 from omni_npu.attention.backends.utils import SPManager
 from omni_npu.model_config.config_loader.loader import model_extra_config
+from omni_npu.v1.layers.vocab_parallel_embedding import NPUVocabParallelEmbedding, NPUParallelLMHead
 
 logger = init_logger(__name__)
 
@@ -52,7 +49,7 @@ class SharedHead(nn.Module):
     ) -> None:
         super().__init__()
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.head = ParallelLMHead(
+        self.head = NPUParallelLMHead(
             config.vocab_size,
             config.hidden_size,
             quant_config=quant_config,
@@ -133,14 +130,15 @@ class DeepSeekMultiTokenPredictor(nn.Module):
                 )
             }
         )
-        self.embed_tokens = VocabParallelEmbedding(
+        self.embed_tokens = NPUVocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
         )
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids, enable_scatter=model_extra_config.parall_config.ena_seq_parallel)
+        # used when has mm inputs, do not need scatter
+        return self.embed_tokens(input_ids, enable_scatter=False)
 
     def forward(
         self,
@@ -151,7 +149,14 @@ class DeepSeekMultiTokenPredictor(nn.Module):
         spec_step_idx: int = 0,
     ) -> torch.Tensor:
         if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
+            inputs_embeds = self.embed_tokens(input_ids, enable_scatter=model_extra_config.parall_config.ena_seq_parallel)
+        else:
+            # inputs_embeds bypasses NPUVocabParallelEmbedding which does RS internally.
+            # In SP mode, we need to split tokens across ranks manually.
+            if model_extra_config.parall_config.ena_seq_parallel:
+                sp_manager = SPManager.init_sp(sp_group=get_tp_group(), tok=inputs_embeds.size(0))
+                inputs_embeds = sp_manager.slice_tokens(inputs_embeds)
+
         current_step_idx = spec_step_idx % self.num_mtp_layers
 
         return self.layers[str(self.mtp_start_layer_idx + current_step_idx)](

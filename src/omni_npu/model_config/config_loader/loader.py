@@ -137,7 +137,6 @@ class ModelOperatorOptConfig:
     merge_q_kv_conv: bool = False # 是否合并qa_conv和compresskv_conv
     disable_npu_top_k_top_p_sample: bool = False
 
-
     def __post_init__(self):
 
         # Check the dependencies of use_prefetch and prefetch_Mb

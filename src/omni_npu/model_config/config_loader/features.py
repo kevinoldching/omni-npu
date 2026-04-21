@@ -37,11 +37,16 @@ def apply_seq_parallel(model_extra_config):
     # validate seq_parallel
     cfg = model_extra_config.parall_config
     ena_sp = cfg.ena_seq_parallel
-    ena_dsa_sp = cfg.ena_context_parallel
+    ena_cp = cfg.ena_context_parallel
 
-    if ena_dsa_sp:
+    plugins = os.environ.get("VLLM_PLUGINS", "").split(',')
+    if "omni_custom_models" not in plugins and "omni_pangu_models" not in plugins:
+        cfg.ena_seq_parallel = False
+        cfg.ena_context_parallel = False
+        logger.warning(f"[WARNING] omni_custom_models and omni_pangu_models both not in VLLM_PLUGINS, disabled ena_seq_parallel and ena_context_parallel")
+
+    if ena_cp:
         assert ena_sp, "ena_context_parallel requires ena_seq_parallel"
-
 
 
 def apply_omni_cache(additional_config):
