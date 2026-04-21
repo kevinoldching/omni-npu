@@ -259,13 +259,15 @@ class EagleProposerPatch(VLLMPatch):
                     input_ids = self.input_ids[:num_input_tokens]
                     inputs_embeds = None
 
-                self.model(
+                model_kwargs = dict(
                     input_ids=input_ids,
                     positions=self._get_positions(num_input_tokens),
                     hidden_states=self.hidden_states[:num_input_tokens],
                     inputs_embeds=inputs_embeds,
-                    spec_step_idx=fwd_idx if self.n_predict > 1 else 0,
                 )
+                if self.method == "mtp" and self.n_predict > 1:
+                    model_kwargs["spec_step_idx"] = fwd_idx
+                self.model(**model_kwargs)
 
 
     def load_model(self, target_model: nn.Module) -> None:
