@@ -111,6 +111,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         self.prefix = prefix
         self._init_wuk_t_uv = False
         self.is_pd_disagg = getattr(vllm_config, "kv_transfer_config", None) is not None
+        scheduler_cfg = getattr(vllm_config, "scheduler_config", None)
 
         self.kv_nz = model_extra_config.operator_opt_config.kv_nz
         self.ena_sp = model_extra_config.parall_config.ena_seq_parallel
@@ -537,88 +538,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         return result
 
     @mla_attn_decorator
-    def _apply_attention_sink_chunked_prefill(
-        self,
-        q_nope: torch.Tensor,
-        q_pe: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, torch.Tensor],
-        actual_seq_qlen,
-        attn_metadata: Union["NPUMLAPrefillMetadata", "NPUMLAMetadata"],
-        only_prefill: bool,
-    ) -> torch.Tensor:
-        ql_nope = torch_npu.npu_transpose_batchmatmul(
-            q_nope,
-            self.attn.impl.W_UK_T,
-            perm_x1=(1, 0, 2),
-            perm_y=(1, 0, 2),
-        )
-
-        if self.sliding_window is not None:
-            window_size = self.sliding_window - 1
-        else:
-            window_size = NPUMLAImpl.MAX_WINDOW_SIZE
-
-        NPUMLAImpl.ensure_decode_attn_mask()
-        kwargs = {
-            "query": ql_nope[: actual_seq_qlen[-1]],
-            "key": kv_cache[0],
-            "value": kv_cache[0],
-            "query_rope": q_pe[: actual_seq_qlen[-1]],
-            "key_rope": kv_cache[1],
-            "num_query_heads": self.num_local_heads,
-            "num_key_value_heads": 1,
-            "input_layout": "TND",
-            "softmax_scale": self.scaling,
-            "block_table": attn_metadata.block_table,
-            "block_size": kv_cache[0].shape[1],
-            "actual_seq_qlen": actual_seq_qlen,
-            "actual_seq_kvlen": attn_metadata.seq_lens,
-            "atten_mask": NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,
-            "sparse_mode": 4,
-            "pre_tokens": window_size,
-            "next_tokens": 0,
-        }
-
-        if self.non_cont_kv:
-            kwargs.update(
-                {
-                    "key_sink": self.attn.sink_compressed_kv.unsqueeze(1),
-                    "value_sink": self.attn.sink_compressed_kv.unsqueeze(1),
-                    "key_rope_sink": self.attn.sink_k_pe.unsqueeze(1),
-                }
-            )
-        else:
-            kwargs.update({"sink_number": self.param_sink_number})
-
-        attn_output_shape = (q_nope.shape[0], self.num_local_heads, self.kv_lora_rank)
-        attn_output = torch.zeros(attn_output_shape, dtype=q_nope.dtype, device=q_nope.device)
-        attn_output[: actual_seq_qlen[-1]] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
-
-        attn_output = torch_npu.npu_transpose_batchmatmul(
-            attn_output,
-            self.attn.impl.W_UV,
-            perm_x1=(1, 0, 2),
-            perm_y=(1, 0, 2),
-        )
-        attn_output = attn_output.view(-1, self.num_local_heads * self.v_head_dim)
-
-        if self.non_cont_kv:
-            if getattr(self, "conv", None) is not None:
-                attn_output = get_tp_group().all_gather(attn_output, dim=1)
-                attn_output = self.conv(attn_output, state_indice=2, is_prefill=True)
-                if self.o_proj.tp_size > 1:
-                    attn_output = split_tensor_along_last_dim(
-                        attn_output,
-                        num_partitions=self.o_proj.tp_size,
-                    )
-                    attn_output = attn_output[self.o_proj.tp_rank].contiguous()
-        else:
-            if getattr(self, "o_conv", None) is not None:
-                attn_output = self.o_conv(attn_output, only_prefill=only_prefill) + attn_output
-
-        return attn_output
-
-    @mla_attn_decorator
     def _apply_attention(self,
         q_nope: torch.Tensor,             # [T, N, kv_lora_rank]
         q_pe: torch.Tensor,               # [T, N, qk_rope_head_dim]
@@ -907,72 +826,10 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             else:
                 return {"only_prefill": bool(pd_mixed_flag)}
 
-        use_sink_chunked_prefill = (
-            self.non_cont_kv
-            and self.param_sink_number > 0
-            and getattr(attn_metadata, "block_table", None) is not None
-        )
-        if self.mla_absorb and use_sink_chunked_prefill:
-            return self._forward_prefill_sink_chunked_prefill(
-                hidden_states,
-                cos,
-                sin,
-                get_mome_args,
-                attn_metadata,
-                only_prefill=bool(pd_mixed_flag),
-            )
-
         if self.mla_absorb:
             return self._forward_prefill_absorb_pa(hidden_states, cos, sin, get_mome_args, attn_metadata)
         else:
             return self._forward_prefill_standard(hidden_states, cos, sin, get_mome_args, attn_metadata)
-
-    def _forward_prefill_sink_chunked_prefill(
-        self,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        get_mome_args,
-        attn_metadata: "NPUMLAPrefillMetadata",
-        only_prefill: bool,
-    ) -> torch.Tensor:
-        N = self.num_local_heads
-        R = self.qk_rope_head_dim
-        QK = self.qk_nope_head_dim
-        sp_manager = SPManager.init_sp(
-            sp_group=get_tp_group(),
-            tok=cos.size(0),
-        ) if self.ena_sp else None
-
-        kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
-        q_cumlens = attn_metadata.query_cumlens
-
-        q = self.q_a_proj(x)[0]                  # TD
-        q = self._maybe_mome_q(q, get_mome_args) # TD
-        q = self.q_a_layernorm(q)                # TD
-        if sp_manager:
-            q = sp_manager.ag_tokens(q)          # TD
-        q = self.q_b_proj(q)[0].view(-1, N, QK + R)
-        q_nope, q_pe = torch.split(q, [QK, R], dim=-1)
-        q_pe = self._apply_rope(q_pe, cos, sin)
-
-        kv = self.kv_a_proj_with_mqa(x)[0]       # TD
-        if sp_manager:
-            kv = sp_manager.ag_tokens(kv)        # TD
-        kv = self._maybe_mome_kv(kv, get_mome_args)
-        self._kv_norm_rope_cache(kv, cos, sin, attn_metadata, kv_cache)
-
-        out = self._apply_attention_sink_chunked_prefill(
-            q_nope=q_nope,
-            q_pe=q_pe,
-            kv_cache=kv_cache,
-            actual_seq_qlen=q_cumlens,
-            attn_metadata=attn_metadata,
-            only_prefill=only_prefill,
-        )
-        if sp_manager:
-            out = sp_manager.align_tokens(out)
-        return self.o_proj.forward(out)[0]
 
     def _forward_prefill_absorb_pa(self,
         x: torch.Tensor,
