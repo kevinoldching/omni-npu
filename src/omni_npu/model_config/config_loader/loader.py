@@ -131,6 +131,8 @@ class ModelOperatorOptConfig:
     omni_disable_npu_add_rms_norm: bool = False
     use_noncontiguous_kv: bool = False
     merge_q_kv_conv: bool = False # 是否合并qa_conv和compresskv_conv
+    enable_q_stream_compile: bool = False # 是否用cache_compile编译Q stream以支持控核
+    q_stream_core_num: int = 6 # Q stream编译时使用的核数
 
 
     def __post_init__(self):
