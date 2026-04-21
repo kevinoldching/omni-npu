@@ -51,41 +51,6 @@ except ImportError as e:
     logger.warning(f"Failed to import omni_custom_ops: {e}")
 
 
-def _q_stream_fn(
-    q_lora: torch.Tensor,
-    q_a_ln_weight: torch.Tensor,
-    q_b_proj_weight: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    *,
-    q_a_ln_eps: float,
-    num_local_heads: int,
-    qk_nope_head_dim: int,
-    qk_rope_head_dim: int,
-    qk_head_dim: int,
-    rotary_mode: str,
-):
-    """Pure function for Q stream (post-MOME): layernorm → q_b_proj → split → RoPE.
-
-    q_a_proj and MOME are done eagerly before this function is called.
-    All weights are explicit parameters so this function can be compiled
-    with torchair cache_compile.  Scalar / int args are bound via
-    functools.partial before compilation.
-    """
-    q_lora = torch_npu.npu_rms_norm(q_lora, q_a_ln_weight, q_a_ln_eps)[0]
-    q = torch.nn.functional.linear(q_lora, q_b_proj_weight)
-    q = q.view(-1, num_local_heads, qk_head_dim)
-    q_nope, q_pe = torch.split(
-        q, [qk_nope_head_dim, qk_rope_head_dim], dim=-1,
-    )
-    q_pe = torch_npu.npu_rotary_mul(
-        q_pe.view(-1, 1, num_local_heads, qk_rope_head_dim),
-        cos, sin,
-        rotary_mode=rotary_mode,
-    ).squeeze(1).contiguous()
-    return q_nope, q_pe
-
-
 class NPUPanguIndexer(torch.nn.Module):
     def __init__(
         self,
@@ -641,8 +606,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         # Side stream for future MLA prolog Q/KV overlap (set externally)
         self.side_stream = None
-        # Compiled Q stream function (set in process_weights_after_loading)
-        self._compiled_q_stream = None
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -960,57 +923,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
         self.sink_k_nope = self.kv_a_layernorm(self.param_sink_compressed_kv).unsqueeze(1).contiguous()
         self.sink_k_pe = self.param_sink_k_pe.unsqueeze(1).contiguous()
         self.sink_kv = torch.cat([self.sink_k_nope, self.sink_k_pe], dim=-1)
-
-        self._maybe_compile_q_stream()
-
-    def _maybe_compile_q_stream(self):
-        """Compile Q stream with cache_compile + limit_core_num if enabled."""
-        cfg = model_extra_config.operator_opt_config
-        logger.warning("_maybe_compile_q_stream: enable_q_stream_compile=%s, is_dsa_layer=%s, prefix=%s",
-                        cfg.enable_q_stream_compile, self.is_dsa_layer, self.prefix)
-        if not cfg.enable_q_stream_compile or self.is_dsa_layer:
-            return
-
-        import functools
-        try:
-            from torch_npu.npu.npugraph_ex.scope import limit_core_num
-            from torchair.inference import cache_compile
-        except ImportError:
-            logger.warning("cache_compile or limit_core_num not available, "
-                           "skipping Q stream compilation for %s", self.prefix)
-            return
-
-        core_num = cfg.q_stream_core_num
-        rotary_mode = "half" if not self.rope_interleaved else "interleave"
-
-        q_fn = functools.partial(
-            _q_stream_fn,
-            q_a_ln_eps=self.q_a_layernorm.variance_epsilon,
-            num_local_heads=self.num_local_heads,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            qk_head_dim=self.qk_head_dim,
-            rotary_mode=rotary_mode,
-        )
-
-        def _q_stream_with_core_limit(
-            q_lora, q_a_ln_weight,
-            q_b_proj_weight, cos, sin,
-        ):
-            with limit_core_num(core_num, core_num):
-                return q_fn(
-                    q_lora, q_a_ln_weight,
-                    q_b_proj_weight, cos, sin,
-                )
-
-        self._compiled_q_stream = cache_compile(
-            _q_stream_with_core_limit,
-            dynamic=False,
-            static_kernel_compile=True,
-            cache_dir=f".torchair_cache/{self.prefix}_q_stream",
-        )
-        logger.info("Q stream compiled with %d cores for %s",
-                     core_num, self.prefix)
 
     def forward(
         self,
@@ -2036,39 +1948,24 @@ class NPUPanguSparseAttention(torch.nn.Module):
         kv_pre_event.record()
 
         # Q stream (main)
-        # Q stream (main): q_a_proj + MOME always eager, then dispatch
         q_lora = self.q_a_proj(hidden_states)
         if self.use_mome:
             q_lora = self._apply_MOME(
                 q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
             )
-
-        if self._compiled_q_stream is not None:
-            # Compiled path: layernorm → q_b_proj → split → RoPE
-            # fused into a single cache_compile graph with core limiting.
-            logger.warning_once("Q stream compiled path active for %s", self.prefix)
-            cos_rope = cos.view(-1, 1, 1, self.qk_rope_head_dim)
-            sin_rope = sin.view(-1, 1, 1, self.qk_rope_head_dim)
-            q_nope, q_pe = self._compiled_q_stream(
-                q_lora,
-                self.q_a_layernorm.weight,
-                self.q_b_proj.weight,
-                cos_rope, sin_rope,
-            )
-        else:
-            # Eager fallback
-            logger.warning_once("Q stream eager fallback for %s", self.prefix)
-            q_lora = self.q_a_layernorm(q_lora)
-            q = self.q_b_proj(q_lora)
-            q = q.view(-1, self.num_local_heads, self.qk_head_dim)
-            q_nope, q_pe = torch.split(
-                q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
-            )
-            q_pe = self._q_rope(q_pe, cos, sin)
+        q_lora = self.q_a_layernorm(q_lora)
+        q = self.q_b_proj(q_lora)
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(
+            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
+        )
 
         q_split_event = torch.npu.Event()
         q_split_event.record()
         q_nope.record_stream(self.side_stream)
+
+        # Q RoPE on main (parallel with side)
+        q_pe = self._q_rope(q_pe, cos, sin)
 
         # Side stream: KV + W_UK_T
         with torch.npu.stream(self.side_stream):
