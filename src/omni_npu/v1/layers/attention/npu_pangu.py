@@ -274,13 +274,17 @@ class NPUPanguIndexer(torch.nn.Module):
         k: torch.Tensor,
         slot_mapping: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor],
+        slot_indices_precomputed: Optional[torch.Tensor] = None,
     ) -> bool:
 
-        slot_indices = torch.stack([
-            slot_mapping // self.block_size,
-            slot_mapping % self.block_size,
-            ], dim=1,
-        )
+        if slot_indices_precomputed is not None:
+            slot_indices = slot_indices_precomputed
+        else:
+            slot_indices = torch.stack([
+                slot_mapping // self.block_size,
+                slot_mapping % self.block_size,
+                ], dim=1,
+            )
         # TODO: need fix
         torch.ops.custom.npu_ai_infra_scatter_block_update_(
             kv_cache[1],
@@ -294,13 +298,17 @@ class NPUPanguIndexer(torch.nn.Module):
         k: torch.Tensor,
         slot_mapping: torch.Tensor,
         kv_cache: tuple[torch.Tensor, torch.Tensor],
+        slot_indices_precomputed: Optional[torch.Tensor] = None,
     ) -> bool:
 
-        slot_indices_c8 = torch.stack([
-            slot_mapping // self.block_size_c8,
-            slot_mapping % self.block_size_c8,
-            ], dim=1,
-        )
+        if slot_indices_precomputed is not None:
+            slot_indices_c8 = slot_indices_precomputed
+        else:
+            slot_indices_c8 = torch.stack([
+                slot_mapping // self.block_size_c8,
+                slot_mapping % self.block_size_c8,
+                ], dim=1,
+            )
 
         if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
             k_scale = torch.ones(
@@ -1843,6 +1851,18 @@ class NPUPanguSparseAttention(torch.nn.Module):
         indexer_weights = self.indexer.weights_proj(hidden_states)
         indexer_k.record_stream(self.side_stream)
         indexer_weights.record_stream(self.side_stream)
+
+        # Precompute slot_indices on main to hide small ops (stack/div/mod)
+        # Uses block_size_c8 for quant path, block_size otherwise
+        is_cache_quant = self.cache_config.cache_dtype in self.indexer.quant_cache_dtype
+        block_size = self.indexer.block_size_c8 if is_cache_quant else self.indexer.block_size
+        slot_mapping = attn_metadata.slot_mapping
+        slot_indices_precomputed = torch.stack([
+            slot_mapping // block_size,
+            slot_mapping % block_size,
+        ], dim=1)
+        slot_indices_precomputed.record_stream(self.side_stream)
+
         kw_done_event = torch.npu.Event()
         kw_done_event.record()
 
@@ -1887,9 +1907,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
             ).squeeze(1).squeeze(1)
             indexer_k = torch.cat([k_pe_i, k_nope_i], dim=-1)
 
-            # Cache update + lightning indexer
+            # Cache update + lightning indexer (slot_indices precomputed on main)
             self.indexer._update_indexer_cache(
                 indexer_k, attn_metadata.slot_mapping, kv_cache,
+                slot_indices_precomputed=slot_indices_precomputed,
             )
             topk_indices = self.indexer._apply_lightning_indexer(
                 indexer_q, indexer_weights, attn_metadata, kv_cache,
