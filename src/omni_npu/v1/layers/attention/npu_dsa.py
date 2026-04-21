@@ -273,6 +273,9 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         self.quant_symbol = quant_config is not None
         self._init_wuk_t_uv = False
         self.is_pd_disagg = vllm_config.kv_transfer_config is not None
+        # Unit tests may construct this layer with cache_config=None.
+        # Use vllm_config.cache_config as a fallback for block-size dependent logic.
+        cache_config = cache_config or vllm_config.cache_config
 
         self.use_mlaprolog = model_extra_config.operator_opt_config.enable_mlaprolog
         self.use_omni_cache = model_extra_config.operator_opt_config.use_omni_cache
