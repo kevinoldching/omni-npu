@@ -53,6 +53,9 @@ class DSAAttentionSpec(FullAttentionSpec):
         elif self.cache_dtype_str == "hif8_ds_mla":
             # HiF8 with scale: 656 bytes KV data + 128 bytes indexer + 4 bytes fp32 scale
             return self.block_size * (656 + 128 + 4)
+        elif self.cache_dtype_str == "li_int8_ds_mla":
+            # Li-Quant-Only case: 576 bf16 + 128 int8 + 1 bf16
+            return self.block_size * (576 * 2 + 128 + 2)
         # Non-quant case: standard attention format
         return (
             self.block_size
@@ -139,7 +142,8 @@ class MomeSpec(MambaSpec):
         return page_size
 
     def max_memory_usage_bytes(self, vllm_config) -> int:
-        return cdiv(self.num_total_tokens, self.block_size) * self.page_size_bytes
+        max_model_len = vllm_config.model_config.max_model_len
+        return cdiv(max_model_len, self.block_size) * self.page_size_bytes
 
     def __post_init__(self):
         if len(self.shapes) != 3:

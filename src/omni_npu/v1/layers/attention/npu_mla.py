@@ -58,7 +58,6 @@ from omni_npu.compilation.utils import (
 from omni_npu.v1.layers.utils import (
     yarn_get_mscale,
     named_stream,
-    calculate_page_size_padded,
 )
 from omni_npu.v1.layers.linear import (
     ColumnParallelFlashCommLinear,
@@ -111,7 +110,31 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         self.quant_symbol = quant_config is not None
         self.prefix = prefix
         self._init_wuk_t_uv = False
-        self.is_pd_disagg = vllm_config.kv_transfer_config is not None
+        self.is_pd_disagg = getattr(vllm_config, "kv_transfer_config", None) is not None
+        scheduler_cfg = getattr(vllm_config, "scheduler_config", None)
+        self.enable_chunked_prefill = bool(
+            getattr(
+                scheduler_cfg,
+                "enable_chunked_prefill",
+                getattr(
+                    getattr(model_extra_config, "task_config", None),
+                    "enable_chunked_prefill",
+                    False,
+                ),
+            )
+        )
+        cache_cfg = getattr(vllm_config, "cache_config", None)
+        self.enable_prefix_caching = bool(
+            getattr(
+                cache_cfg,
+                "enable_prefix_caching",
+                getattr(
+                    getattr(model_extra_config, "task_config", None),
+                    "enable_prefix_caching",
+                    False,
+                ),
+            )
+        )
 
         self.kv_nz = model_extra_config.operator_opt_config.kv_nz
         self.ena_sp = model_extra_config.parall_config.ena_seq_parallel
@@ -190,10 +213,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 elif hasattr(config, "sliding_window"):
                     self.sliding_window = config.sliding_window
 
-        # default page_size, padded when DSA exists (i.e. pangu-92B)
-        page_size_padded = None
-        block_size_padded = vllm_config.cache_config.block_size
-
         if self.use_mome:
             if self.non_cont_kv:
                 num_extra_token = 1 if self.is_pd_disagg else 0
@@ -211,16 +230,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 self.kernel_size = getattr(config, 'router_sliding_window', 0)
                 self.cache_dtype_str = None
 
-                page_size_padded, block_size_padded = calculate_page_size_padded(
-                    cache_config=vllm_config.cache_config,
-                    cache_dtype_str=None,
-                    config=config,
-                    mome_state_shapes=self.mome_state_shapes,
-                    mome_state_dtypes=self.mome_state_dtypes,
-                    kernel_size=self.kernel_size,
-                    fake_spec_tokens=fake_num_spec_tokens,
-                )
-
                 mome_kwargs = {
                     "kernel_size": self.kernel_size,
                     "num_spec_tokens": fake_num_spec_tokens,
@@ -229,7 +238,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                     "quant_config": None,
                     "vllm_config": vllm_config,
                     "prefix": f"{prefix}.conv",
-                    "page_size_padded": page_size_padded,
                 }
                 self.conv = MomeAttention(**mome_kwargs)
             else:
@@ -241,8 +249,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 else:
                     self.merge_conv = None
                 self.o_conv = AggregateConv(self.num_local_heads * self.v_head_dim, config, vllm_config, output_parallel=True, attn_prefix=f"{prefix}.attn")
-
-        self.block_size_padded = block_size_padded
 
         if self.param_sink_number == 0:
             self.attn = MLAAttention(
@@ -277,8 +283,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 indexer=None,
                 sink_len=self.param_sink_number,
                 sliding_window=self.sliding_window,
-                page_size_padded=page_size_padded,
-                block_size_padded=block_size_padded,
             )
 
         self._register_sink_params(config)
@@ -669,7 +673,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 "input_layout": "TND",
                 "softmax_scale": self.scaling,
                 "block_table": block_table,
-                "block_size": self.block_size_padded,
+                "block_size": keys[0].shape[1],
                 "actual_seq_qlen": q_cumlens,
                 "actual_seq_kvlen": kv_lens,
                 "atten_mask": NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,
