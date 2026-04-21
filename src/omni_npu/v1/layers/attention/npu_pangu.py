@@ -966,6 +966,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
     def _maybe_compile_q_stream(self):
         """Compile Q stream with cache_compile + limit_core_num if enabled."""
         cfg = model_extra_config.operator_opt_config
+        logger.warning("_maybe_compile_q_stream: enable_q_stream_compile=%s, is_dsa_layer=%s, prefix=%s",
+                        cfg.enable_q_stream_compile, self.is_dsa_layer, self.prefix)
         if not cfg.enable_q_stream_compile or self.is_dsa_layer:
             return
 
