@@ -112,29 +112,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         self._init_wuk_t_uv = False
         self.is_pd_disagg = getattr(vllm_config, "kv_transfer_config", None) is not None
         scheduler_cfg = getattr(vllm_config, "scheduler_config", None)
-        self.enable_chunked_prefill = bool(
-            getattr(
-                scheduler_cfg,
-                "enable_chunked_prefill",
-                getattr(
-                    getattr(model_extra_config, "task_config", None),
-                    "enable_chunked_prefill",
-                    False,
-                ),
-            )
-        )
-        cache_cfg = getattr(vllm_config, "cache_config", None)
-        self.enable_prefix_caching = bool(
-            getattr(
-                cache_cfg,
-                "enable_prefix_caching",
-                getattr(
-                    getattr(model_extra_config, "task_config", None),
-                    "enable_prefix_caching",
-                    False,
-                ),
-            )
-        )
 
         self.kv_nz = model_extra_config.operator_opt_config.kv_nz
         self.ena_sp = model_extra_config.parall_config.ena_seq_parallel
