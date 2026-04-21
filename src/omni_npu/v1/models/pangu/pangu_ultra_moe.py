@@ -32,6 +32,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
 )
 from vllm.model_executor.models.interfaces import (
+    IsHybrid,
     MixtureOfExperts,
     SupportsLoRA,
     SupportsPP,
@@ -801,7 +802,7 @@ def insert_conv_before(name: str) -> str:
             break
     return '.'.join(parts)
 
-class PanguUltraMoEForCausalLM(OpenPanguMoEModel):
+class PanguUltraMoEForCausalLM(OpenPanguMoEModel, IsHybrid):
     """
     Hybrid architecture support (Attention + MOME conv states) for vLLM speculative 
     decoding and Multi-Token Prediction (MTP) state management.
