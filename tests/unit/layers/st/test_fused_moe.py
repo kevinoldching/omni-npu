@@ -524,6 +524,7 @@ def _run_moe_output_regression(
     _load_local_expert_weights(layer, full_w13, full_w2)
 
     forward_ctx = _make_forward_context_for_strategy(case.expected_strategy)
+    forward_ctx.no_compile_layers[layer.layer_name] = layer
     env_patch = (
         patch.dict(os.environ, {"VLLM_PLUGINS": "omni_custom_models"})
         if case.enable_omni_custom_models

@@ -255,7 +255,6 @@ class NPUWorker(WorkerBase):
         return self.model_runner.list_loras()
 
     def pin_lora(self, lora_id: int) -> bool:
-
         return self.model_runner.pin_lora(lora_id)
 
     def execute_model(

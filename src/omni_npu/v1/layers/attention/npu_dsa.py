@@ -892,11 +892,18 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         elif state_indice == 2:
             merge_conv = self.conv.o_conv
 
-        merged_x = merge_conv.forward_prefill(
-            x=merged_x,
-            conv_states=kv_cache[state_indice][:, :self.conv.kernel_size - 1],
-            cache_indices=mome_metadata.prefill.cache_indices,
-            query_start_loc=sp_manager.cp_mome_query_start_loc,
+        merged_x = torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
+            merged_x, 
+            merge_conv.weight, 
+            kv_cache[state_indice], 
+            query_start_loc=sp_manager.cp_mome_query_start_loc, 
+            cache_indices=mome_metadata.cache_indices, 
+            num_computed_tokens=mome_metadata.num_computed_tokens, 
+            pad_slot_id=mome_metadata.pad_slot_id, 
+            max_query_len=-1, 
+            residual_connection=1, 
+            conv_mode=1, 
+            inplace=False, 
         )
 
         return sp_manager.mome_split_and_cat(merged_x)
@@ -932,7 +939,9 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                       sp_manager.slice_tokens(sin, cached="sin"))
         cp_cos_sin = (sp_manager.cp_slice(cos, cached="cos"),
                       sp_manager.cp_slice(sin, cached="sin"))
-        q_lora = self.q_a_proj(x)[0]     # TD, cp
+
+        q_lora = self.q_a_proj(x)[0]         # TD, sp
+        q_lora = sp_manager.sp_to_cp(q_lora) # TD, cp
         if self.conv is not None:
             q_lora = self._apply_mome_prefill_cp(q_lora, state_indice=0, sp_manager=sp_manager)
 
@@ -941,7 +950,6 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             kv = self.kv_a_proj_with_mqa(x)[0] # TD, sp
 
         q_lora = self.q_a_layernorm(q_lora) # TD, cp
-        q_lora = sp_manager.sp_to_cp(q_lora)
 
         sub_stream.wait_stream(cur_stream)
         with torch.npu.stream(sub_stream):

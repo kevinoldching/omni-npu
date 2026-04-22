@@ -222,10 +222,11 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                     table_size=prefill.block_table.size(1),
                     mome_kernel_width=mome_kernel_width,
                 )
-                prefill.cache_fn = paged_cache(
-                    metadata.slot_mapping,
-                    prefill.query_start_loc, # [B + 1]
-                )
+                if mome_kernel_width == 0:
+                    prefill.cache_fn = paged_cache(
+                        metadata.slot_mapping,
+                        prefill.query_start_loc, # [B + 1]
+                    )
 
         return metadata
 
