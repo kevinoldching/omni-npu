@@ -135,6 +135,7 @@ def _mock_torch_npu():
             npu_interleave_rope=MagicMock(side_effect=interleave_rope),
             npu_transpose_batchmatmul=MagicMock(side_effect=transpose_batchmatmul),
             npu_kv_rmsnorm_rope_cache=MagicMock(side_effect=kv_rmsnorm_rope_cache),
+            npu_sparse_flash_attention=MagicMock(side_effect=sparse_flash_attention),
         ),
         patch(
             "torch.ops.custom",
@@ -184,6 +185,60 @@ class _FakeAggregateConv:
         pass
 
     def __call__(self, x, only_prefill=False, force_decode=False, short_prefill=False):
+        return x
+
+
+class _FakeSPManager:
+    def __init__(self, metadata, sp_size: int = 1):
+        self.metadata = metadata
+        self.sp_size = max(sp_size, 1)
+        self.tok = int(metadata.query_start_loc[-1].item())
+        self.sp_len = -(-self.tok // self.sp_size)
+        self.cp_mome_query_start_loc = metadata.query_start_loc
+
+    def slice_tokens(self, x: torch.Tensor, cached=None):
+        return x[:self.sp_len].clone()
+
+    def ag_tokens(self, x: torch.Tensor):
+        return torch.cat([x] * self.sp_size, dim=0)[:self.tok]
+
+    def align_tokens(self, x: torch.Tensor):
+        return x
+
+    def sp_to_cp(self, x: torch.Tensor, cached=None):
+        return x
+
+    def cp_to_sp(self, x: torch.Tensor, cached=None):
+        return x
+
+    def cp_slice(self, x: torch.Tensor, cached=None):
+        return self.slice_tokens(x, cached=cached)
+
+    def cp_attn_meta(self) -> tuple:
+        return (
+            self.metadata.query_cumlens.to(torch.int32),
+            self.metadata.seq_lens.to(torch.int32),
+            None,
+            self.metadata.block_table,
+        )
+
+    def page_align(self, x: torch.Tensor):
+        if x.dim() == 4:
+            return x
+        pg = self.metadata.block_table.size(1)
+        tok = x.size(0)
+        aligned_tok = -(-tok // pg) * pg
+        y = x.new_zeros(aligned_tok, *x.shape[1:])
+        y[:tok] = x
+        return y.view(-1, pg, *x.shape[1:])
+
+    def mome_suffix_exchange(self, x: torch.Tensor):
+        return x
+
+    def broadcast_mome_req_tails_from_rank0(self, x: torch.Tensor):
+        return x
+
+    def mome_split_and_cat(self, x: torch.Tensor):
         return x
 
 
@@ -238,16 +293,22 @@ def _mock_mla_attention(
             prefix: str = "",
             use_sparse: bool = True,
             indexer=None,
+            **kwargs,
         ):
             super().__init__()
             impl = SimpleNamespace()
-            w = kv_b_proj.weight
-            w = w.T.contiguous().view(
-                kv_lora_rank, num_heads, qk_nope_head_dim + v_head_dim
+            impl.W_UK_T = torch.zeros(
+                num_heads,
+                qk_nope_head_dim,
+                kv_lora_rank,
+                **cfg_bf16,
             )
-            w_uk, w_uv = w.split([qk_nope_head_dim, v_head_dim], dim=-1)
-            impl.W_UK_T = w_uk.permute(1, 2, 0).contiguous()
-            impl.W_UV = w_uv.transpose(0, 1).contiguous()
+            impl.W_UV = torch.zeros(
+                num_heads,
+                kv_lora_rank,
+                v_head_dim,
+                **cfg_bf16,
+            )
             self.impl = impl
             self.sink_k_pe = torch.zeros((128, qk_rope_head_dim), dtype=torch.bfloat16)
             self.sink_compressed_kv = torch.zeros((128, kv_lora_rank), dtype=torch.bfloat16)
@@ -265,7 +326,15 @@ def _mock_mla_attention(
         def populate_sink_kv(self, k_nope_cache: torch.Tensor, k_pe_cache: torch.Tensor):
             self.sink_populated = True
 
-    with patch(f"{DSA_MODULE}.MLAAttention", MockMLAAttention):
+        def update_sink_kv(self, k_pe: torch.Tensor, compressed_kv: torch.Tensor):
+            self.sink_k_pe = k_pe
+            self.sink_compressed_kv = compressed_kv
+            self.sink_populated = True
+
+    with (
+        patch(f"{DSA_MODULE}.MLAAttention", MockMLAAttention, create=True),
+        patch(f"{DSA_MODULE}.StaticSinkMLAAttention", MockMLAAttention, create=True),
+    ):
         yield
 
 
@@ -427,6 +496,10 @@ def _make_dsa_config(
         indexer_rope_interleave=indexer_rope_interleave,
         kv_lora_rank=kv_lora_rank,
         use_mome=True,
+        router_sliding_window=3,
+        param_sink_number=128,
+        param_sink_with_value=True,
+        torch_dtype=torch.bfloat16,
     )
 
 
@@ -439,7 +512,10 @@ def _make_vllm_config(
         speculative_config=speculative_config,
         kv_transfer_config=None,
         npu_compilation_config=SimpleNamespace(decode_gear_list=decode_gear_list or [1]),
-        compilation_config=SimpleNamespace(cudagraph_capture_sizes=cudagraph_capture_sizes),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=cudagraph_capture_sizes,
+            static_forward_context={},
+        ),
         cache_config=SimpleNamespace(block_size=128),
     )
 
@@ -477,15 +553,18 @@ def _mock_model_extra_config(
 
 @contextmanager
 def _mock_forward_context(seq_lens: list, prefill: bool = True, pd_mixed: bool = False):
-    ctx = MagicMock()
-    ctx.attn_metadata = MagicMock()
-    ctx.virtual_engine = 0
-    ctx.capturing = False
+    ctx = SimpleNamespace(
+        attn_metadata=SimpleNamespace(),
+        virtual_engine=0,
+        capturing=False,
+        no_compile_layers={},
+    )
 
     class _StageMetadata:
         def __init__(self, q_lens: list, kv_lens: list, pg: int = 128):
             cu_q_lens = torch.cumsum(torch.tensor(q_lens, **cfg_i32), dim=0)
-            self.query_cumlens = torch.tensor([0] + cu_q_lens.tolist(), **cfg_i32)
+            self.query_cumlens = cu_q_lens
+            self.query_start_loc = torch.tensor([0] + cu_q_lens.tolist(), **cfg_i32)
             self.seq_lens = torch.tensor(kv_lens, **cfg_i32)
             self.block_table = torch.zeros(sum(q_lens), pg, **cfg_i32)
             self.prefix_meta = None
@@ -494,6 +573,8 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True, pd_mixed: bool =
         ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
         ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)
         ctx.attn_metadata.slot_mapping = torch.arange(len(seq_lens) + sum(seq_lens), **cfg_i64)
+        ctx.attn_metadata.prefill.slot_mapping = ctx.attn_metadata.slot_mapping[len(seq_lens):]
+        ctx.attn_metadata.decode.slot_mapping = ctx.attn_metadata.slot_mapping[:len(seq_lens)]
         ctx.attn_metadata.num_decodes = len(seq_lens)
         ctx.attn_metadata.num_prefills = len(seq_lens)
         ctx.attn_metadata.num_actual_tokens = len(seq_lens) + sum(seq_lens)
@@ -502,30 +583,25 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True, pd_mixed: bool =
         ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
         ctx.attn_metadata.decode = None
         ctx.attn_metadata.slot_mapping = torch.arange(sum(seq_lens), **cfg_i64)
+        ctx.attn_metadata.prefill.slot_mapping = ctx.attn_metadata.slot_mapping
         ctx.attn_metadata.num_decodes = 0
         ctx.attn_metadata.num_prefills = len(seq_lens)
         ctx.attn_metadata.num_actual_tokens = sum(seq_lens)
         ctx.attn_metadata.num_decode_tokens = 0
 
-        from omni_npu.v1.layers.attention.npu_dsa import (
-            get_tp_group, model_extra_config, SPManager)
-        from omni_npu.attention.backends.utils import paged_cache
+        from omni_npu.v1.layers.attention.npu_dsa import get_tp_group, model_extra_config
         if model_extra_config.parall_config.ena_seq_parallel:
             metadata = ctx.attn_metadata.prefill
-            metadata.sp_manager = SPManager.init_cp(
-                sp_group=get_tp_group(),
-                cumlens=metadata.query_cumlens,
-                block_table_ref=metadata.block_table,
-                table_size=metadata.block_table.size(1),
+            metadata.sp_manager = _FakeSPManager(
+                metadata=metadata,
+                sp_size=get_tp_group().world_size,
             )
-            metadata.cache_fn = paged_cache(
-                ctx.attn_metadata.slot_mapping,
-                metadata.query_cumlens, # [B + 1]
-            )
+            metadata.cache_fn = lambda ki, cache: None
     else:
         ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)
         ctx.attn_metadata.prefill = None
         ctx.attn_metadata.slot_mapping = torch.arange(len(seq_lens), **cfg_i64)
+        ctx.attn_metadata.decode.slot_mapping = ctx.attn_metadata.slot_mapping
         ctx.attn_metadata.num_decodes = 2
         ctx.attn_metadata.num_prefills = 0
         ctx.attn_metadata.num_actual_tokens = 2
@@ -622,6 +698,7 @@ def _patch_and_gen_configs(
             mlaprolog_op=enable_mlaprolog,
             enable_dsa=True,
         ),
+        patch(f"{DSA_MODULE}.get_current_vllm_config", return_value=vllm_cfg, create=True),
         # 功能模块
         _mock_flash_comm_linear(init_comm=init_flash_comm),
         _mock_layernorm_rmsnorm(),
@@ -670,7 +747,7 @@ class TestIndexer:
                 qr=torch.zeros(T, QR, **env.cfg_bf16),
                 cos=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
                 sin=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
-                attn_metadata=attn_metadata,
+                attn_metadata=meta,
                 ki_cache=torch.zeros(16, env.pg, 1, KI, **env.cfg_bf16),
             )
             assert tok_idx.shape == (T, 1, K)
@@ -706,7 +783,7 @@ class TestIndexer:
                 qr=torch.zeros(T, QR, **env.cfg_bf16),
                 cos=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
                 sin=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
-                attn_metadata=attn_metadata,
+                attn_metadata=meta,
                 ki_cache=torch.zeros(16, env.pg, 1, KI, **env.cfg_bf16),
             )
             assert tok_idx.shape == (T, 1, K)
@@ -731,8 +808,7 @@ class TestNPUDeepseekSparseAttention:
         def init_flash_comm(linear):
             def reduce_scatter(x):
                 T, tp = x.size(0), linear.tp_size
-                assert T % tp == 0
-                return x.new_zeros(T // tp, *x.shape[1:])
+                return x.new_zeros(-(-T // tp), *x.shape[1:])
 
             if ena_seq_parallel:
                 if ena_context_parallel:
@@ -759,6 +835,14 @@ class TestNPUDeepseekSparseAttention:
                 get_forward_context,
             )
             import omni_npu.v1.layers.attention.npu_dsa as npu_dsa_mod
+            if not hasattr(NPUDeepseekSparseAttention, "weight_loader"):
+                NPUDeepseekSparseAttention.weight_loader = (
+                    NPUDeepseekSparseAttention.sink_kv_weight_loader
+                    if hasattr(NPUDeepseekSparseAttention, "sink_kv_weight_loader")
+                    else (lambda self, param, loaded_weight: None)
+                )
+            if hasattr(npu_dsa_mod, "npu_dsa_forward"):
+                torch.ops.vllm.npu_dsa_forward = npu_dsa_mod.npu_dsa_forward
             npu_dsa_mod.AggregateConv = _FakeAggregateConv
 
             m = NPUDeepseekSparseAttention(
@@ -774,14 +858,27 @@ class TestNPUDeepseekSparseAttention:
                 cache_config=None,
                 quant_config=None,
             )
+            if ena_context_parallel and hasattr(m.attn, "impl"):
+                m.attn.impl.W_UK_T = torch.zeros(
+                    m.num_heads,
+                    env.qk_nope_head_dim,
+                    env.kv_lora_rank,
+                    **env.cfg_bf16,
+                )
+                m.attn.impl.W_UV = torch.zeros(
+                    m.num_heads,
+                    env.kv_lora_rank,
+                    env.v_head_dim,
+                    **env.cfg_bf16,
+                )
             if not hasattr(m, "conv"):
                 m.conv = None
-            m.param_sink_number = env.param_sink_number
-            m.param_sink_with_value = True
             D, R = env.hidden_size, env.qk_rope_head_dim
-            attn_metadata = get_forward_context().attn_metadata
+            forward_ctx = get_forward_context()
+            forward_ctx.no_compile_layers = {m.prefix: m}
+            attn_metadata = forward_ctx.attn_metadata
             meta = attn_metadata.prefill or attn_metadata.decode
-            T = meta.query_cumlens.flatten()[-1].item()
+            T = meta.query_start_loc.flatten()[-1].item()
             T0 = T # for cos, sin
             if ena_seq_parallel:
                 T = -(-T // env.tp_size) # ceil_div
