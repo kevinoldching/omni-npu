@@ -377,7 +377,7 @@ class NPUModelRunner(GPUModelRunner):
                     )
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        is_pangu_hybrid = 'pangu_v2_hybrid' in os.getenv("OMNI_NPU_PATCHES_DIR", "")
+        is_pangu_hybrid = any(name in os.getenv("OMNI_NPU_PATCHES_DIR", "") for name in ('pangu_v2_hybrid', 'pangu_v2_hybrid_vl'))
         if not is_pangu_hybrid and self.vllm_config.model_config.use_mla and hasattr(self.vllm_config.model_config.hf_config, "index_topk"):
             indexer_head_size = self.vllm_config.model_config.hf_config.index_head_dim
             kv_cache_spec: dict[str, KVCacheSpec] = {}

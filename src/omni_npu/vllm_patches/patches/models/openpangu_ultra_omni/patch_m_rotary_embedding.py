@@ -235,6 +235,12 @@ class rotary_embeddingPatch(VLLMPatch):
 
             return cos, sin
 
+        def get_cos_sin(
+            self,
+            positions: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return self._rebuild_pos_emb(positions)
+        
         def forward(
             self,
             positions: torch.Tensor,

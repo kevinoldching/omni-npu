@@ -176,7 +176,7 @@ class OpenPanguMoE(nn.Module):
         else:
             self.shared_experts = None
 
-        if config.model_type == "openpangu_v2" or config.model_type == "openpangu_mtp":
+        if config.model_type in ("openpangu_v2", "openpangu_mtp","openpangu_v2_vl_moe","openpangu_v2_omni_moe"):
             self.experts = SharedFusedMoE(
                 shared_experts=self.shared_experts,
                 gate=self.gate,
@@ -497,9 +497,9 @@ class OpenPanguModel(nn.Module):
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
+                if self.use_mhc:
+                    hidden_states = hidden_states.repeat(1, self.num_stream)
             residual = None
-            if self.use_mhc:
-                hidden_states = hidden_states.repeat(1, self.num_stream)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
