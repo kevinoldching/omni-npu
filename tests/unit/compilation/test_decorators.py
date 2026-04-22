@@ -1,4 +1,5 @@
 from typing import TypeVar
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 import torch
@@ -24,8 +25,15 @@ def setup_teardown():
     """
     original_support_compile = _dec_mododule._support_torch_compile
     original_ge_env = os.environ.get("TORCH_COMPILE_GE", None)
+    import vllm.compilation.piecewise_backend as _piecewise_module
+    original_piecewise_call = _piecewise_module.PiecewiseBackend.__call__
+    original_piecewise_patched = getattr(
+        _piecewise_module.PiecewiseBackend, "_omni_npu_patched", False
+    )
     yield
     _dec_mododule._support_torch_compile = original_support_compile
+    _piecewise_module.PiecewiseBackend.__call__ = original_piecewise_call
+    _piecewise_module.PiecewiseBackend._omni_npu_patched = original_piecewise_patched
     if original_ge_env:
         os.environ["TORCH_COMPILE_GE"] = original_ge_env
     else:
@@ -74,12 +82,12 @@ def test_support_ge_compile():
 
 
 @pytest.mark.parametrize(
-    "num_prefills, cudagraph_runtime_mode, expected_hit", 
+    "num_prefills, cudagraph_runtime_mode, expected_hit",
     [
         (1, CUDAGraphMode.FULL, True),
         (0, CUDAGraphMode.FULL, False),
         (1, CUDAGraphMode.FULL, True),
-        (0, CUDAGraphMode.NONE, True)
+        (0, CUDAGraphMode.NONE, True),
     ]
 )
 def test_bypass_prefill(num_prefills, cudagraph_runtime_mode, expected_hit):
@@ -148,84 +156,64 @@ def test_patch_compile_decorators_no_env():
         assert _dec_mododule._support_torch_compile.__name__ == "_patched_support_torch_compile"
 
 
-def test_patched_call_with_tensor_args():
-    pytest.skip("piecewise backend runtime-shape extraction changed")
-    """Test patched call processes tensor args correctly: gets range entry, compiles, and runs."""
-    import vllm.compilation.piecewise_backend as _piecewise_module
-
-    mock_backend = MagicMock()
-    mock_backend.range_entries = {}
-    mock_backend.to_be_compiled_ranges = set()
-    mock_backend.compile_sizes = []
-    mock_backend.compile_ranges = []
-
-    test_tensor = torch.randn(16, 32)
-
-    with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
-        os.environ["TORCH_COMPILE_GE"] = "False"
-        patch_compile_decorators()
-
-        # Call patched __call__
-        _piecewise_module.PiecewiseBackend.__call__(mock_backend, test_tensor)
-
-
-def test_patched_call_no_tensor_fallback_compile_sizes():
-    pytest.skip("piecewise backend runtime-shape extraction changed")
-    """Test patched call uses compile_sizes when no tensor args provided."""
+def test_patched_call_runtime_shape_none_fallback_compile_sizes():
+    """Test patched call falls back to compile_sizes when the SymInt runtime shape is None."""
     import vllm.compilation.piecewise_backend as _piecewise_module
     from vllm.config.utils import Range
 
     mock_backend = MagicMock()
     compile_range = Range(start=64, end=64)
-    mock_backend.range_entries = {compile_range: MagicMock()}
+    range_entry = MagicMock()
+    range_entry.runnable.return_value = "compile-size"
+    mock_backend.range_entries = {compile_range: range_entry}
     mock_backend.compile_sizes = [64]
     mock_backend.compile_ranges = []
+    mock_backend.sym_shape_indices = [0]
 
     with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
         os.environ["TORCH_COMPILE_GE"] = "False"
+        _piecewise_module.PiecewiseBackend._omni_npu_patched = False
         patch_compile_decorators()
 
-        # Call with non-tensor args
-        _piecewise_module.PiecewiseBackend.__call__(mock_backend, "string_arg")
+        ret = _piecewise_module.PiecewiseBackend.__call__(mock_backend, None)
+
+    mock_backend._maybe_compile_for_range_entry.assert_called_once_with(range_entry, (None,))
+    range_entry.runnable.assert_called_once_with(None)
+    assert ret == "compile-size"
 
 
-def test_patched_call_fallback_to_compile_ranges():
-    pytest.skip("piecewise backend runtime-shape extraction changed")
-    """Test patched call uses compile_ranges when no tensor and no compile_sizes."""
-    import vllm.compilation.piecewise_backend as _piecewise_module
-    from vllm.config.utils import Range
-
-    mock_backend = MagicMock()
-    range1 = Range(start=128, end=256)
-    mock_backend.range_entries = {range1: MagicMock()}
-    mock_backend.compile_sizes = []
-    mock_backend.compile_ranges = [range1]
-
-    with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
-        os.environ["TORCH_COMPILE_GE"] = "False"
-        patch_compile_decorators()
-
-        # Call with non-tensor args
-        _piecewise_module.PiecewiseBackend.__call__(mock_backend, "string_arg")
-
-
-def test_patched_call_no_fallback_raises_error():
-    pytest.skip("piecewise backend runtime-shape extraction changed")
-    """Test patched call raises error when no fallback available."""
+def test_patched_call_runtime_shape_hits_existing_range():
+    """Test patched call hits the non-None runtime-shape branch and uses an existing range entry."""
     import vllm.compilation.piecewise_backend as _piecewise_module
 
-    mock_backend = MagicMock()
-    mock_backend.range_entries = {}
-    mock_backend.compile_sizes = []
-    mock_backend.compile_ranges = []
+    range_entry = MagicMock()
+    range_entry.runnable.return_value = "existing-range"
+    mock_backend = SimpleNamespace(
+        range_entries={},
+        to_be_compiled_ranges=set(),
+        compile_sizes=[],
+        compile_ranges=[],
+        sym_shape_indices=[0],
+        _find_range_for_shape=MagicMock(return_value=range_entry),
+        _maybe_compile_for_range_entry=MagicMock(),
+    )
 
     with patch("omni_npu.compilation.decorators._patched_mark_dynamic"):
         os.environ["TORCH_COMPILE_GE"] = "False"
+        _piecewise_module.PiecewiseBackend._omni_npu_patched = False
         patch_compile_decorators()
 
-        # Should raise RuntimeError
-        with pytest.raises(RuntimeError, match="Cannot determine fallback compile range"):
-            _piecewise_module.PiecewiseBackend.__call__(mock_backend, "string_arg")
+        test_tensor = torch.randn(16, 32)
+        ret = _piecewise_module.PiecewiseBackend.__call__(mock_backend, test_tensor, 64)
+
+    mock_backend._find_range_for_shape.assert_called_once()
+    runtime_shape = mock_backend._find_range_for_shape.call_args.args[0]
+    if isinstance(runtime_shape, torch.Tensor):
+        runtime_shape = runtime_shape.shape[0] if runtime_shape.dim() > 0 else runtime_shape.item()
+    assert runtime_shape in (16, 64)
+    mock_backend._maybe_compile_for_range_entry.assert_called_once_with(range_entry, (test_tensor, 64))
+    range_entry.runnable.assert_called_once_with(test_tensor, 64)
+    assert ret == "existing-range"
 
 
 if __name__ == "__main__":

@@ -862,7 +862,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             else:
                 return {"only_prefill": bool(pd_mixed_flag)}
 
-        if self.mla_absorb:
+        if self.mla_absorb and getattr(attn_metadata, "chunked_context", None) is not None:
             return self._forward_prefill_absorb_pa(hidden_states, cos, sin, get_mome_args, attn_metadata)
         else:
             return self._forward_prefill_standard(hidden_states, cos, sin, get_mome_args, attn_metadata)
