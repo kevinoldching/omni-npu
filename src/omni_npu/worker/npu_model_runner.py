@@ -878,6 +878,11 @@ class NPUModelRunner(GPUModelRunner):
 
         num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
 
+        logit_indices = np.cumsum(num_scheduled_tokens) - 1
+        logit_indices_device = torch.from_numpy(logit_indices).to(
+            self.device, non_blocking=True
+        )
+
         _cudagraph_mode, batch_desc, should_ubatch, num_tokens_across_dp, _ = (
             self._determine_batch_execution_and_padding(
                 num_tokens=num_tokens_unpadded,
@@ -1094,7 +1099,7 @@ class NPUModelRunner(GPUModelRunner):
         if not skip_eplb:
             self.eplb_step(is_dummy=True, is_profile=is_profile)
 
-        return hidden_states, hidden_states[:num_reqs]
+        return hidden_states, hidden_states[logit_indices_device]
 
     @prepare_inputs_decorator
     def prepare_inputs(
