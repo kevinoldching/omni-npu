@@ -28,7 +28,7 @@ def _mock_torch_npu_stream():
     mock_npu.current_stream.return_value = MagicMock()
     mock_npu.Stream.return_value = MagicMock()
     mock_npu.stream.side_effect = lambda x: nullcontext()
-    with patch("torch.npu", mock_npu):
+    with patch("torch.npu", mock_npu, create=True):
         yield
 
 
@@ -729,6 +729,120 @@ class TestNPUDeepseekMLAAttention:
 
     def test_decode_sink(self):
         self._test_with_cfg(prefill=False, param_sink_number=128, sliding_window=512)
+
+    def test_npu_mla_forward_attn_metadata_none_sp_o_proj_tp1_reslice(self):
+
+        def init_flash_comm(linear):
+            if "o_proj" in getattr(linear, "prefix", ""):
+                linear.y_transform = lambda y: y
+
+        with _patch_and_gen_configs(
+            prefill=True,
+            ena_seq_parallel=True,
+            seq_lens=[8],
+            tp_size=4,
+            tp_rank=1,
+            init_flash_comm=init_flash_comm,
+            rope_interleaved=False,
+        ) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_mla import (
+                NPUDeepseekMLAAttention,
+                get_forward_context,
+                npu_mla_forward,
+            )
+
+            vllm_cfg.compilation_config.static_forward_context["test_layer.attn"] = None
+            m = NPUDeepseekMLAAttention(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                num_heads=env.num_heads,
+                qk_nope_head_dim=env.qk_nope_head_dim,
+                qk_rope_head_dim=env.qk_rope_head_dim,
+                v_head_dim=env.v_head_dim,
+                q_lora_rank=env.q_lora_rank,
+                kv_lora_rank=env.kv_lora_rank,
+                cache_config=None,
+                quant_config=None,
+                prefix="test_layer",
+            )
+            m.prefix = "test_layer"
+            ctx = get_forward_context()
+            ctx.no_compile_layers["test_layer"] = m
+            ctx.attn_metadata = None
+            m.o_proj.tp_size = 1
+
+            D, R = env.hidden_size, env.qk_rope_head_dim
+            total_tok = sum(env.seq_lens)
+            t_local = -(-total_tok // env.tp_size)
+
+            with (
+                patch(f"{MLA_MODULE}.get_tensor_model_parallel_world_size", return_value=4),
+                patch(f"{MLA_MODULE}.get_tensor_model_parallel_rank", return_value=1),
+            ):
+                out = npu_mla_forward(
+                    torch.zeros(t_local, D, **env.cfg_bf16),
+                    torch.zeros(total_tok, 1, 1, R, **env.cfg_bf16),
+                    torch.zeros(total_tok, 1, 1, R, **env.cfg_bf16),
+                    "test_layer",
+                )
+            assert out.shape == (t_local, D)
+
+    def test_npu_mla_forward_prefill_only_sp_o_proj_tp1_reslice(self):
+
+        def init_flash_comm(linear):
+            if "o_proj" in getattr(linear, "prefix", ""):
+                linear.y_transform = lambda y: y
+
+        with _patch_and_gen_configs(
+            prefill=True,
+            ena_seq_parallel=True,
+            seq_lens=[8],
+            tp_size=4,
+            tp_rank=2,
+            init_flash_comm=init_flash_comm,
+        ) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_mla import (
+                NPUDeepseekMLAAttention,
+                get_forward_context,
+                npu_mla_forward,
+            )
+
+            vllm_cfg.compilation_config.static_forward_context["test_layer.attn"] = None
+            m = NPUDeepseekMLAAttention(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                num_heads=env.num_heads,
+                qk_nope_head_dim=env.qk_nope_head_dim,
+                qk_rope_head_dim=env.qk_rope_head_dim,
+                v_head_dim=env.v_head_dim,
+                q_lora_rank=env.q_lora_rank,
+                kv_lora_rank=env.kv_lora_rank,
+                cache_config=None,
+                quant_config=None,
+                prefix="test_layer",
+            )
+            m.prefix = "test_layer"
+            ctx = get_forward_context()
+            ctx.no_compile_layers["test_layer"] = m
+            m.o_proj.tp_size = 1
+
+            D, R = env.hidden_size, env.qk_rope_head_dim
+            total_tok = sum(env.seq_lens)
+            t_local = -(-total_tok // env.tp_size)
+
+            with (
+                patch(f"{MLA_MODULE}.get_tensor_model_parallel_world_size", return_value=4),
+                patch(f"{MLA_MODULE}.get_tensor_model_parallel_rank", return_value=2),
+            ):
+                out = npu_mla_forward(
+                    torch.zeros(t_local, D, **env.cfg_bf16),
+                    torch.zeros(total_tok, 1, 1, R, **env.cfg_bf16),
+                    torch.zeros(total_tok, 1, 1, R, **env.cfg_bf16),
+                    "test_layer",
+                )
+            assert out.shape == (t_local, D)
 
     # ---- mrope / get_rope_wrapper tests ----
 

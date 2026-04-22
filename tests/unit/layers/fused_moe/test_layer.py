@@ -379,9 +379,11 @@ def test_weight_loader_handles_transposed_weights(layer_module, monkeypatch):
 
 
 @pytest.mark.unit
-def test_forward_uses_expert_mask_when_rocm_enabled(layer_module):
+def test_forward_uses_expert_mask_when_rocm_enabled(layer_module, monkeypatch):
     module, _, _ = layer_module
     fused = module.NPUFusedMoE.__new__(module.NPUFusedMoE)
+    fused.shared_experts = None
+    fused.layer_name = "dummy.layer"
     fused.quant_method = SimpleNamespace(apply=MagicMock(return_value=torch.ones(1, 2)))
     fused.top_k = 2
     fused.renormalize = False
@@ -399,6 +401,13 @@ def test_forward_uses_expert_mask_when_rocm_enabled(layer_module):
     fused.activation = "silu"
     fused.apply_router_weight_on_input = False
     fused.enable_eplb = False
+    monkeypatch.setattr(
+        module.torch.ops.vllm,
+        "npu_moe_forward",
+        lambda hidden_states, router_logits, layer_name: module._npu_moe_apply(
+            fused, hidden_states, router_logits
+        ),
+    )
 
     out = fused.forward(
         hidden_states=torch.ones(1, 2, dtype=torch.float32),
