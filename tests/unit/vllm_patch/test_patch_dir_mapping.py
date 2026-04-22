@@ -39,5 +39,6 @@ def test_find_patch_dir_fuzzy_supports_multiple_auto_dirs():
 
     assert [path.name for path in patch_dirs] == [
         "pangu_v2_base",
+        "pangu_sink_swa_mla",
         "openpangu_ultra_omni",
     ]

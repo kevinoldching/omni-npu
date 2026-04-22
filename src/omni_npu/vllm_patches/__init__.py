@@ -114,7 +114,7 @@ def _get_patch_dir_names(model_type: str) -> list[str]:
         "qwen3": "qwen",
         "pangupromoe": "openpangu_vl",
         "openpangu_v2": "pangu_v2_base,pangu_sink_swa_mla",
-        "openpangu_ultra_omni": "pangu_v2_base,openpangu_ultra_omni",
+        "openpangu_ultra_omni": "pangu_v2_base,pangu_sink_swa_mla,openpangu_ultra_omni",
         "pangu_sink_swa_mla": "pangu_v2_base,pangu_sink_swa_mla",
         "pangu_v2_hybrid": "pangu_v2_base,pangu_v2_hybrid",
         "kimi_k25": "kimi",
