@@ -644,6 +644,7 @@ class TestNPUDeepseekMLAAttention:
             for meta in [attn_metadata.prefill, attn_metadata.decode]:
                 if meta is not None:
                     T += meta.query_cumlens.flatten()[-1].item()
+                    meta.query_start_loc = meta.query_cumlens[:-1]
             T0 = T  # for cos/sin
 
             if ena_seq_parallel:
