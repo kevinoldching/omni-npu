@@ -867,7 +867,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             q_cumlens = attn_metadata.query_cumlens
             kv_lens = attn_metadata.seq_lens
             block_table = attn_metadata.block_table
-            # assert x.size(0) == q_cumlens[-1]
         else: # dummy_run
             q_cumlens, kv_lens, block_table = None, None, None
             kv_cache = None
@@ -917,7 +916,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         if attn_metadata:
             q_cumlens = kv_cumlens = attn_metadata.query_cumlens
             kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
-            assert x.size(0) == q_cumlens[-1]
         else: # dummy_run
             q_cumlens, kv_cumlens, kv_cache = None, None, None
         sink_k_nope, sink_k_pe, sink_v = None, None, None
@@ -1008,7 +1006,16 @@ def npu_mla_forward(
                 self.attn.populate_sink_kv(self_kv_cache[0], self_kv_cache[1])
 
     if attn_metadata is None:
-        return self._forward_prefill(hidden_states, cos, sin, attn_metadata)
+        output = self._forward_prefill(hidden_states, cos, sin, attn_metadata)
+        if self.ena_sp:
+            if self.o_proj.tp_size == 1:
+                tp_size = get_tensor_model_parallel_world_size()
+                tp_rank = get_tensor_model_parallel_rank()
+                chunk_size = output.shape[0] // tp_size
+                begin = chunk_size * tp_rank
+                end = begin + chunk_size
+                output = output[begin:end]
+        return output
 
     @contextmanager
     def sp_disabled():
@@ -1066,6 +1073,13 @@ def npu_mla_forward(
             output = self._forward_prefill(
                 hidden_states, cos, sin,
                 attn_metadata.prefill)
+            if self.o_proj.tp_size == 1:
+                tp_size = get_tensor_model_parallel_world_size()
+                tp_rank = get_tensor_model_parallel_rank()
+                chunk_size = output.shape[0] // tp_size
+                begin = chunk_size * tp_rank
+                end = begin + chunk_size
+                output = output[begin:end]
         else:
             output = self._forward_prefill(
                 self._maybe_quant(hidden_states[p_slice]),
