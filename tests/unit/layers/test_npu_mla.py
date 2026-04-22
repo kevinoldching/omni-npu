@@ -34,10 +34,6 @@ def _mock_torch_npu_stream():
 
 @contextmanager
 def _mock_misc(yarn_get_mscale_ret: float = 1.0):
-    import vllm.model_executor.layers.rotary_embedding as rotary_mod
-    had_wrapper = hasattr(rotary_mod, "get_rope_wrapper")
-    if not had_wrapper:
-        rotary_mod.get_rope_wrapper = MagicMock(return_value=None)
     with (
         patch("vllm.logger.init_logger", return_value=MagicMock()),
         patch(f"{MLA_MODULE}.current_platform", MagicMock(device_type="cpu")),
@@ -45,10 +41,9 @@ def _mock_misc(yarn_get_mscale_ret: float = 1.0):
         patch(f"{MLA_MODULE}.extract_layer_index", return_value=0),
         patch(f"{MLA_MODULE}.get_rope", return_value=None),
         patch(f"{MLA_MODULE}.yarn_get_mscale", return_value=yarn_get_mscale_ret),
+        patch("vllm.model_executor.layers.rotary_embedding.get_rope_wrapper", MagicMock(return_value=None), create=True),
     ):
         yield
-    if not had_wrapper:
-        delattr(rotary_mod, "get_rope_wrapper")
 
 
 # =========================
@@ -862,6 +857,31 @@ class TestNPUDeepseekMLAAttention:
     def test_mrope_rope_scaling_no_mrope_section(self):
         """When rope_scaling exists but has no mrope_section, the non-mrope path is taken."""
         self._test_with_cfg(rope_scaling={"factor": 2.0})
+
+    def test_mrope_with_mrope_section(self):
+        """When rope_scaling has mrope_section, get_rope_wrapper is used instead of get_rope."""
+        self._test_with_cfg(
+            rope_scaling={"factor": 2.0, "mrope_section": [0, 0, 32]},
+            num_hidden_layers=60,
+        )
+
+    def test_mrope_with_mrope_section_mtp_layer(self):
+        """When is_mtp_layer=True, cache_layer uses num_nextn_predict_layers."""
+        self._test_with_cfg(
+            rope_scaling={"factor": 2.0, "mrope_section": [0, 0, 32]},
+            num_hidden_layers=60,
+            is_mtp_layer=True,
+            num_nextn_predict_layers=3,
+        )
+
+    def test_mrope_with_mrope_section_not_mtp_layer(self):
+        """When is_mtp_layer=False (default), cache_layer uses num_hidden_layers."""
+        self._test_with_cfg(
+            rope_scaling={"factor": 2.0, "mrope_section": [0, 0, 32]},
+            num_hidden_layers=60,
+            is_mtp_layer=False,
+            num_nextn_predict_layers=3,
+        )
 
 
 # Allow running directly
