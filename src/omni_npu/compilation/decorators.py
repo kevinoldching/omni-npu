@@ -104,14 +104,8 @@ def _patch_piecewise_backend():
 
     original_call = _piecewise_module.PiecewiseBackend.__call__
 
-    def _infer_runtime_shape_from_args(args):
-        for arg in args:
-            if hasattr(arg, "shape") and len(arg.shape) > 0:
-                return int(arg.shape[0])
-        return None
-
     def _get_fallback_range_entry(self, args):
-        runtime_shape = _infer_runtime_shape_from_args(args)
+        runtime_shape = args[self.sym_shape_indices[0]]
         if runtime_shape is not None:
             range_entry = self._find_range_for_shape(runtime_shape)
             if range_entry is not None:
@@ -138,16 +132,9 @@ def _patch_piecewise_backend():
 
     @functools.wraps(original_call)
     def _patched_call(self, *args):
-        if not self.sym_shape_indices:
-            logger.warning_once(
-                "PiecewiseBackend received a graph without SymInt inputs; "
-                "falling back to a single compiled variant."
-            )
-            range_entry = _get_fallback_range_entry(self, args)
-            self._maybe_compile_for_range_entry(range_entry, args)
-            return range_entry.runnable(*args)
-
-        return original_call(self, *args)
+        range_entry = _get_fallback_range_entry(self, args)
+        self._maybe_compile_for_range_entry(range_entry, args)
+        return range_entry.runnable(*args)
 
     _piecewise_module.PiecewiseBackend.__call__ = _patched_call
     _piecewise_module.PiecewiseBackend._omni_npu_patched = True
