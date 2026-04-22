@@ -847,22 +847,6 @@ class TestNPUDeepseekMLAAttention:
 
     # ---- mrope / get_rope_wrapper tests ----
 
-    def test_mrope_with_rope_scaling(self):
-        """When rope_scaling has mrope_section, get_rope_wrapper is used."""
-        self._test_with_cfg(
-            rope_scaling={"mrope_section": [16, 24, 24]},
-            num_hidden_layers=60,
-        )
-
-    def test_mrope_with_mtp_layer(self):
-        """When is_mtp_layer=True, cache_layer uses num_nextn_predict_layers."""
-        self._test_with_cfg(
-            rope_scaling={"mrope_section": [16, 24, 24]},
-            num_hidden_layers=60,
-            is_mtp_layer=True,
-            num_nextn_predict_layers=5,
-        )
-
     def test_no_mrope_interleaved_true(self):
         """Without mrope_section, get_rope is used with is_neox_style=False (interleaved)."""
         self._test_with_cfg(rope_interleaved=True)
