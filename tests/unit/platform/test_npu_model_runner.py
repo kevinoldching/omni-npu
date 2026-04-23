@@ -1931,7 +1931,7 @@ class TestNPUModelRunner:
                             lambda x, y: nullcontext())
         monkeypatch.setattr(self.runner, "eplb_step", lambda **kwargs: None)
         monkeypatch.setattr("omni_npu.worker.npu_model_runner.get_pp_group",
-                            lambda: SimpleNamespace(is_first_rank=True))
+                            lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
         # Mock CUDAGraphMode
         mock_cudagraph_mode = MagicMock()
         mock_cudagraph_mode.has_mode = lambda mode: True  # PIECEWISE mode
@@ -2458,6 +2458,56 @@ class TestUnregisterAndReregisterKVCaches:
 
         mock_kv_group.register_kv_caches.assert_called_once_with(runner.kv_caches_dict)
 
+    @pytest.mark.parametrize("cross_layers_kv_cache", [
+        None,
+        MagicMock()
+    ])
+    def test_initialize_kv_cache_with_kv_transfer_group(self, monkeypatch, cross_layers_kv_cache):
+        """Test initialize_kv_cache when has_kv_transfer_group returns True."""
+        # Use real NPUModelRunner instance for super() to work
+        vllm_cfg = create_vllm_config()
+        npu_device = torch.device("npu:0")
+        runner = NPUModelRunner(vllm_cfg, npu_device)
+
+        # Mock the parent class method to return a fake kv_caches dict
+        fake_kv_caches = {"layer.0": torch.zeros(2, 3), "layer.1": torch.zeros(2, 3)}
+
+        # Mock super().initialize_kv_cache_tensors by patching GPUModelRunner method
+        def mock_super_initialize(self, kv_cache_config, kernel_block_sizes):
+            return fake_kv_caches
+
+        monkeypatch.setattr(
+            GPUModelRunner, "initialize_kv_cache_tensors",
+            mock_super_initialize
+        )
+        mock_pp_group = MagicMock()
+        mock_pp_group.is_last_rank = True
+        monkeypatch.setattr(
+            "vllm.distributed.parallel_state.get_pp_group",
+            lambda: mock_pp_group
+        )
+        # Mock has_kv_transfer_group to return True
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.has_kv_transfer_group",
+            lambda: True
+        )
+        mock_kv_group = MagicMock()
+        mock_kv_group.register_kv_caches = MagicMock()
+        mock_kv_group.register_cross_layers_kv_cache = MagicMock()
+        runner.cross_layers_kv_cache = cross_layers_kv_cache
+        if cross_layers_kv_cache is not None:
+            runner.cross_layers_attn_backend = MagicMock()
+        monkeypatch.setattr(
+            "omni_npu.worker.npu_model_runner.get_kv_transfer_group",
+            lambda: mock_kv_group
+        )
+
+        # Call the method
+        kv_cache_config = MagicMock()
+        runner.initialize_kv_cache(kv_cache_config)
+
+        # Verify kv_caches_dict is set
+        assert runner.kv_caches_dict == fake_kv_caches
     def test_initialize_kv_cache_tensors_with_kv_transfer_group(self, monkeypatch):
         """Test initialize_kv_cache_tensors when has_kv_transfer_group returns True."""
         # Use real NPUModelRunner instance for super() to work

@@ -380,7 +380,8 @@ class LLMDataDistManager:
             self.data_dist_engine.cache_manager.unregister_cache(kv_cache.cache_id)
         self.registered_pp_kv_caches = []
         for model_id, sub_kv_caches_without_pp in enumerate(self.registered_kv_caches_tensor):
-            if len(sub_kv_caches_without_pp) == sum(prefill_pp_partition):
+            if len(sub_kv_caches_without_pp) >= sum(prefill_pp_partition):
+                prefill_pp_partition[-1] += len(sub_kv_caches_without_pp) - sum(prefill_pp_partition)
                 sub_kv_caches_list = []
                 for length in prefill_pp_partition:
                     sub_kv_caches_list.append(sub_kv_caches_without_pp[:length])

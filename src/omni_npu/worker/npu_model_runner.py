@@ -20,6 +20,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.distributed.parallel_state import (
     get_pp_group,
     prepare_communication_buffer_for_model,
@@ -91,7 +92,7 @@ class NPUModelRunner(GPUModelRunner):
         self.is_mm_prefix_lm = self.model_config.is_mm_prefix_lm
 
         # enable mtp acl graph mode
-        if self.speculative_config and isinstance(self.drafter, EagleProposer):
+        if self.speculative_config and get_pp_group().is_last_rank and isinstance(self.drafter, EagleProposer):
             if self.compilation_config.mode == CompilationMode.VLLM_COMPILE:
                 self.drafter.use_cuda_graph = self.compilation_config.cudagraph_mode.has_mode(CUDAGraphMode.FULL)
                 self.drafter.batch_desc = None
@@ -559,7 +560,7 @@ class NPUModelRunner(GPUModelRunner):
 
         # Adapt start: MTP extra property.
         # Add `batch_descriptor` and `cudagraph_mode` for latter use in mtp.
-        if self.speculative_config and isinstance(self.drafter, EagleProposer):
+        if self.speculative_config and get_pp_group().is_last_rank and isinstance(self.drafter, EagleProposer):
             self.batch_execution_and_padding_state = (
                 cudagraph_mode,
                 batch_descriptor,
@@ -733,8 +734,14 @@ class NPUModelRunner(GPUModelRunner):
     ) -> Union[ModelRunnerOutput, AsyncModelRunnerOutput, IntermediateTensors]:
         with (switch_torch_device()
               if self.use_async_scheduling else nullcontext()):
-            return super().execute_model(scheduler_output,
+            # To avoid a bug of vllm which uses self.drafter in pp stages without a drafter
+            if not hasattr(self, "drafter"):
+                self.drafter = None
+            res = super().execute_model(scheduler_output,
                                          intermediate_tensors)
+            if self.drafter is None:
+                del self.drafter
+            return res
 
     @torch.inference_mode
     def sample_tokens(self, grammar_output):
@@ -1047,7 +1054,7 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 hidden_states = outputs
 
-            if self.speculative_config and self.speculative_config.use_eagle():
+            if self.speculative_config and get_pp_group().is_last_rank and self.speculative_config.use_eagle():
                 assert isinstance(self.drafter, EagleProposer)
                 # Adapt start: enable mtp acl graph mode
                 use_cudagraphs = (
@@ -1123,7 +1130,52 @@ class NPUModelRunner(GPUModelRunner):
 
     @init_config_decorator
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
-        super().initialize_kv_cache(kv_cache_config)
+        """
+        Initialize KV cache based on `kv_cache_config`.
+        Args:
+            kv_cache_config: Configuration for the KV cache, including the KV
+            cache size of each layer
+        """
+        kv_cache_config = deepcopy(kv_cache_config)
+        self.kv_cache_config = kv_cache_config
+        self.may_add_encoder_only_layers_to_kv_cache_config()
+        self.maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
+        self.initialize_attn_backend(kv_cache_config)
+        # The kernel block size for all KV cache groups. For example, if
+        # kv_cache_manager uses block_size 256 for a given group, but the attention
+        # backends for that group only supports block_size 64, we will return
+        # kernel_block_size 64 and split the 256-token-block to 4 blocks with 64
+        # tokens each.
+        kernel_block_sizes = self._prepare_kernel_block_sizes(kv_cache_config)
+
+        # create metadata builders
+        self.initialize_metadata_builders(kv_cache_config, kernel_block_sizes)
+
+        # Reinitialize need to after initialize_attn_backend
+        self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
+        kv_caches = self.initialize_kv_cache_tensors(
+            kv_cache_config, kernel_block_sizes
+        )
+
+        if self.speculative_config and get_pp_group().is_last_rank and self.speculative_config.use_eagle():
+            assert isinstance(self.drafter, EagleProposer)
+            # validate all draft model layers belong to the same kv cache
+            # group
+            self.drafter.validate_same_kv_cache_group(kv_cache_config)
+
+        if has_kv_transfer_group():
+            kv_transfer_group = get_kv_transfer_group()
+            if self.cross_layers_kv_cache is not None:
+                assert self.cross_layers_attn_backend is not None
+                kv_transfer_group.register_cross_layers_kv_cache(
+                    self.cross_layers_kv_cache, self.cross_layers_attn_backend
+                )
+            else:
+                kv_transfer_group.register_kv_caches(kv_caches)
+            kv_transfer_group.set_host_xfer_buffer_ops(copy_kv_blocks)
+
+        if self.model_config.enable_return_routed_experts:
+            self.init_routed_experts_capturer()
 
     def initialize_kv_cache_tensors(
         self, kv_cache_config: KVCacheConfig, kernel_block_sizes: list[int]
