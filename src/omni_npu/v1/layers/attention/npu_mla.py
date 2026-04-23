@@ -168,12 +168,29 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 else "deepseek_llama_scaling"
             )
         self.rope_interleaved = getattr(config,"rope_interleaved", True)
-        self.rotary_emb = get_rope(
-            qk_rope_head_dim,
-            max_position=max_position_embeddings,
-            rope_parameters=config.rope_parameters,
-            is_neox_style=False if self.rope_interleaved else True,
-        )
+        rope_scaling = getattr(config, "rope_scaling", None)
+        is_mrope = rope_scaling is not None and rope_scaling.get("mrope_section") is not None
+        if is_mrope:
+            cache_layer = config.num_hidden_layers
+            is_mtp_layer = getattr(config, "is_mtp_layer", False)
+            if is_mtp_layer:
+                cache_layer = config.num_nextn_predict_layers
+            from vllm.model_executor.layers.rotary_embedding import get_rope_wrapper
+            self.rotary_emb = get_rope_wrapper(
+                qk_rope_head_dim,
+                max_position=max_position_embeddings,
+                rotary_dim=qk_rope_head_dim,
+                base=config.rope_parameters["rope_theta"],
+                rope_scaling=rope_scaling,
+                num_hidden_layers_cache=cache_layer
+            )
+        else:
+            self.rotary_emb = get_rope(
+                qk_rope_head_dim,
+                max_position=max_position_embeddings,
+                rope_parameters=config.rope_parameters,
+                is_neox_style=False if self.rope_interleaved else True,
+            )
         if config.rope_parameters["rope_type"] == "deepseek_yarn":
             mscale_all_dim = config.rope_parameters.get("mscale_all_dim", False)
             scaling_factor = config.rope_parameters["factor"]

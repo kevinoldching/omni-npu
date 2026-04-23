@@ -57,7 +57,7 @@ class PanguV2MoeSpeculativeConfigPatch(VLLMPatch):
     def hf_config_override(hf_config: PretrainedConfig) -> PretrainedConfig:
 
         #####patch start: for openpangu_v2_mtp
-        if hf_config.model_type == "openpangu_v2":
+        if hf_config.model_type in ("openpangu_v2", "openpangu_v2_vl_moe", "openpangu_v2_omni_moe"):
             hf_config.model_type = "openpangu_mtp"
         if hf_config.model_type == "openpangu_mtp":
             n_predict = getattr(hf_config, "num_nextn_predict_layers", None)

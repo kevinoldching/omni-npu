@@ -190,6 +190,34 @@
         }
     },
     {
+        "model": "openpangu_v2_vl_moe",
+        "hardware": "A3",
+        "precision": "bf16",
+        "configs":{
+            "hybrid":{
+                "config_file":"openpangu_v2/openpangu_v2_bf16_a3_hybrid.json"
+            },
+            "1P1D": {
+                "prefill_config_file": "openpangu_v2/openpangu_v2_bf16_a3_1p1d_p.json",
+                "decode_config_file": "openpangu_v2/openpangu_v2_bf16_a3_1p1d_d.json"
+            }
+        }
+    },
+    {
+        "model": "openpangu_v2_omni_moe",
+        "hardware": "A3",
+        "precision": "bf16",
+        "configs":{
+            "hybrid":{
+                "config_file":"openpangu_v2/openpangu_v2_bf16_a3_hybrid.json"
+            },
+            "1P1D": {
+                "prefill_config_file": "openpangu_v2/openpangu_v2_bf16_a3_1p1d_p.json",
+                "decode_config_file": "openpangu_v2/openpangu_v2_bf16_a3_1p1d_d.json"
+            }
+        }
+    },
+    {
         "model": "kimi_k25",
         "hardware": "A2",
         "precision": "w4a8c16",

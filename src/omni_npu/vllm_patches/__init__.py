@@ -117,6 +117,7 @@ def _get_patch_dir_names(model_type: str) -> list[str]:
         "openpangu_ultra_omni": "pangu_v2_base,pangu_sink_swa_mla,openpangu_ultra_omni",
         "pangu_sink_swa_mla": "pangu_v2_base,pangu_sink_swa_mla",
         "pangu_v2_hybrid": "pangu_v2_base,pangu_v2_hybrid",
+        "pangu_v2_hybrid_vl": "pangu_v2_base,pangu_v2_hybrid,openpangu_ultra_omni",
         "kimi_k25": "kimi",
         "minimax_m2": "minimax",
     }
