@@ -462,7 +462,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 quant_mode="none",
                 is_output_kv=True,
             )
-        elif self.rope_interleaved:
+        elif valid_cache and self.rope_interleaved:
             _, _, k_pe, k_nope = torch_npu.npu_kv_rmsnorm_rope_cache(
                 latent_kv.view(-1, 1, 1, L + R), # T11D
                 self.kv_a_layernorm.weight,

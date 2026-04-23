@@ -202,6 +202,7 @@ class OpenPanguMoE(nn.Module):
         else:
             self.experts = SharedFusedMoE(
                 shared_experts=self.shared_experts,
+                gate=self.gate,
                 num_experts=config.n_routed_experts,
                 top_k=config.num_experts_per_tok,
                 hidden_size=config.hidden_size,
@@ -233,7 +234,7 @@ class OpenPanguMoE(nn.Module):
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         fused_moe_out = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states
+            hidden_states=hidden_states, router_logits=None
         )
 
         shared_output, final_hidden_states = fused_moe_out
