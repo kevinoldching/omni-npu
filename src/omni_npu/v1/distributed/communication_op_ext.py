@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from vllm.distributed import get_dp_group
 
 from .parallel_state_ext import get_layer_parallel_group, get_local_world_group
 
@@ -47,6 +48,23 @@ def reduce_scatter_local(input_: torch.Tensor) -> torch.Tensor:
         return input_
     return group.reduce_scatter(input_)
 
+def all_to_all(input_: torch.Tensor) -> torch.Tensor:
+    group = get_dp_group()
+    if group.world_size == 1:
+        return input_
+
+    input_size = input_.shape[-1] * group.world_size
+    input_ = input_.view(-1)
+
+    output_ = torch.zeros_like(input_).view(-1)
+
+    torch.distributed.all_to_all_single(output_,
+                                        input_,
+                                        group=group.device_group)
+    output_ = output_.view(group.world_size, -1, input_size // group.world_size).transpose(0, 1)
+    full_output = output_.reshape(-1, input_size)
+
+    return full_output
 
 def all_to_all_local(
     input_: torch.Tensor,

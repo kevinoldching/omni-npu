@@ -1,0 +1,2 @@
+from omni_npu.v1.layers.vocab_parallel_embedding import NPUParallelLMHead
+from omni_npu.v1.layers.logits_processor import NPULogitsProcessor

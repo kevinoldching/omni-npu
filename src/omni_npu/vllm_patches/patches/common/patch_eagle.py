@@ -707,12 +707,17 @@ class EagleProposerPatch(VLLMPatch):
                 inputs_embeds=inputs_embeds,
             )
             if self.method == "mtp":
+                if self.model.model.parallel_lmhead:
+                    ret_hidden_states, logits = ret_hidden_states
                 last_hidden_states = ret_hidden_states
                 hidden_states = last_hidden_states
             else:
                 last_hidden_states, hidden_states = ret_hidden_states
-        sample_hidden_states = last_hidden_states[last_token_indices]
-        logits = self.model.compute_logits(sample_hidden_states)
+        if self.model.model.parallel_lmhead:
+            logits = self.model.compute_logits(logits[last_token_indices])
+        else:
+            sample_hidden_states = last_hidden_states[last_token_indices]
+            logits = self.model.compute_logits(sample_hidden_states)
 
         # Early exit if there is only one draft token to be generated.
         if self.num_speculative_tokens == 1:
@@ -876,12 +881,17 @@ class EagleProposerPatch(VLLMPatch):
                     inputs_embeds=inputs_embeds,
                 )
                 if self.method == "mtp":
+                    if self.model.model.parallel_lmhead:
+                        ret_hidden_states, logits = ret_hidden_states
                     last_hidden_states = ret_hidden_states
                     hidden_states = ret_hidden_states
                 else:
                     last_hidden_states, hidden_states = ret_hidden_states
-            hidden_states = hidden_states[:batch_size]
-            logits = self.model.compute_logits(last_hidden_states[:batch_size])
+            if self.model.model.parallel_lmhead:
+                logits = self.model.compute_logits(logits[:batch_size])
+            else:
+                hidden_states = hidden_states[:batch_size]
+                logits = self.model.compute_logits(last_hidden_states[:batch_size])
             draft_token_ids = logits.argmax(dim=-1)
             draft_token_ids_list.append(draft_token_ids)
 
@@ -979,15 +989,20 @@ class EagleProposerPatch(VLLMPatch):
                     spec_step_idx=token_index,
                 )
                 if self.method == "mtp":
+                    if self.model.model.parallel_lmhead:
+                        ret_hidden_states, logits = ret_hidden_states
                     last_hidden_states = ret_hidden_states
                     hidden_states = last_hidden_states
                 else:
                     last_hidden_states, hidden_states = ret_hidden_states
-                sample_hidden_states = last_hidden_states[last_token_indices]
-                logits = self.model.compute_logits(
-                    hidden_states=sample_hidden_states,
-                    spec_step_idx=token_index,
-                )
+                if self.model.model.parallel_lmhead:
+                    logits = self.model.compute_logits(logits[last_token_indices], spec_step_idx=token_index)
+                else:
+                    sample_hidden_states = last_hidden_states[last_token_indices]
+                    logits = self.model.compute_logits(
+                        hidden_states=sample_hidden_states,
+                        spec_step_idx=token_index,
+                    )
                 new_next_token_ids = logits.argmax(dim=-1).int()
                 draft_token_ids_list.append(new_next_token_ids)
                 
