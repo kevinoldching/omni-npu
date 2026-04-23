@@ -158,3 +158,31 @@ class TestNPUParallelLMHead:
         )
         assert lm_head.bias is not None
         assert lm_head.bias.shape == (256,)
+
+    def test_init_default_dp_parallel_is_false(self):
+        lm_head = NPUParallelLMHead(
+            num_embeddings=1000,
+            embedding_dim=128,
+        )
+        assert lm_head.dp_parallel is False
+        # Class-level pad target default
+        assert NPUParallelLMHead._dp_pad_n == 0
+
+    def test_init_dp_parallel_rebuilds_sharding_with_dp_group(self):
+        """With dp_parallel=True the lm_head re-initializes its sharding to
+        use the DP group's size instead of the TP group's."""
+        dp_group = _mock_group(8, 3)
+        with patch("omni_npu.v1.layers.vocab_parallel_embedding.get_dp_group",
+                   return_value=dp_group):
+            lm_head = NPUParallelLMHead(
+                num_embeddings=1000,
+                embedding_dim=128,
+                dp_parallel=True,
+            )
+        assert lm_head.dp_parallel is True
+        # DP group size (8) took the place of the TP size (4) used by the
+        # default @patch decorators above.
+        assert lm_head.tp_size == 8
+        # Weight was re-allocated in the second create_weights call, so per-
+        # partition count matches DP sharding.
+        assert lm_head.num_embeddings_per_partition == 1024 // 8

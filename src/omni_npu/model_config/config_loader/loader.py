@@ -105,6 +105,7 @@ class ModelParallelConfig:
     ena_context_parallel: bool = False # DSA的序列并行，依赖ena_seq_parallel开启
     enable_flashcomm2: bool = False
     sharded_o_proj: bool = False # o_proj采用sharded linear，仅用于prefill。（当前仅支持DSA开启CP的情况）
+    ena_dp_lmhead_parallel: bool = False  # lm_head 按 DP 维度切 vocab，显存降到 1/dp_size
 
  
 @dataclass

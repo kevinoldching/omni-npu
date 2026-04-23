@@ -674,7 +674,7 @@ class TestInitHeavyPaths(unittest.TestCase):
         ), patch.object(
             deepseek_v3_mod, "NPUParallelLMHead", _FakeLMHead
         ), patch.object(
-            deepseek_v3_mod, "LogitsProcessor", _FakeLogitsProc
+            deepseek_v3_mod, "NPULogitsProcessor", _FakeLogitsProc
         ), patch.object(
             deepseek_v3_mod, "get_pp_group", return_value=_FakePPGroup(True, True)
         ), patch.object(
@@ -688,7 +688,7 @@ class TestInitHeavyPaths(unittest.TestCase):
         ), patch.object(
             deepseek_v3_mod, "NPUParallelLMHead", _FakeLMHead
         ), patch.object(
-            deepseek_v3_mod, "LogitsProcessor", _FakeLogitsProc
+            deepseek_v3_mod, "NPULogitsProcessor", _FakeLogitsProc
         ), patch.object(
             deepseek_v3_mod, "get_pp_group", return_value=_FakePPGroup(True, False)
         ), patch.object(

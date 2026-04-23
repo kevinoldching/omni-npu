@@ -26,7 +26,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
-
+from vllm.distributed.parallel_state import get_dp_group
 from omni_npu.v1.distributed.parallel_state_ext import (
     get_local_world_group,
     get_world_group,
@@ -201,6 +201,12 @@ class NPUVocabParallelEmbedding(VocabParallelEmbedding):
 # @ParallelLMHead.register_oot
 class NPUParallelLMHead(NPUVocabParallelEmbedding):
 
+    # Pad target for the DP all_gather inside NPULogitsProcessor. Set by
+    # the runner per step from forward_context.dp_metadata; identical
+    # across every DP-sharded lm_head, so we keep it as a class attribute
+    # and avoid touching each instance every step.
+    _dp_pad_n: int = 0
+
     def __init__(
         self,
         num_embeddings: int,
@@ -212,7 +218,10 @@ class NPUParallelLMHead(NPUVocabParallelEmbedding):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         local_parallel: bool = False,
+        dp_parallel: bool = False,
     ):
+        # dp_parallel: use DP group instead of TP group for lm_head sharding
+        self.dp_parallel = dp_parallel
         super().__init__(
             num_embeddings,
             embedding_dim,
@@ -223,6 +232,43 @@ class NPUParallelLMHead(NPUVocabParallelEmbedding):
             prefix,
             local_parallel,
         )
+        if dp_parallel:
+            # Re-initialize sharding with DP group
+            dp_group = get_dp_group()
+            tp_rank = dp_group.rank_in_group
+            self.tp_size = dp_group.world_size
+            self.shard_indices = self._get_indices(
+                self.num_embeddings_padded,
+                self.org_vocab_size_padded,
+                self.num_embeddings,
+                self.org_vocab_size,
+                tp_rank,
+                self.tp_size,
+            )
+            self.num_embeddings_per_partition = divide(
+                self.num_embeddings_padded,
+                self.tp_size,
+            )
+            assert self.shard_indices.num_elements_padded == self.num_embeddings_per_partition
+            self.num_org_embeddings_per_partition = (
+                self.shard_indices.org_vocab_end_index
+                - self.shard_indices.org_vocab_start_index
+            )
+            self.num_added_embeddings_per_partition = (
+                self.shard_indices.added_vocab_end_index
+                - self.shard_indices.added_vocab_start_index
+            )
+            if params_dtype is None:
+                params_dtype = torch.get_default_dtype()
+            self.quant_method.create_weights(
+                self,
+                self.embedding_dim,
+                [self.num_embeddings_per_partition],
+                self.embedding_dim,
+                self.num_embeddings_padded,
+                params_dtype=params_dtype,
+                weight_loader=self.weight_loader,
+            )
         self.quant_config = quant_config
 
         if bias:

@@ -423,7 +423,10 @@ class TestDeepSeekMultiTokenPredictorLayerInitForward(unittest.TestCase):
 
 def _mtp_sp_model_extra_config(ena_sp: bool = True):
     return SimpleNamespace(
-        parall_config=SimpleNamespace(ena_seq_parallel=ena_sp),
+        parall_config=SimpleNamespace(
+            ena_seq_parallel=ena_sp,
+            ena_dp_lmhead_parallel=False,
+        ),
     )
 
 
@@ -443,7 +446,7 @@ class TestDeepSeekMultiTokenPredictorInitForwardLogits(unittest.TestCase):
     @patch.object(deepseek_mtp_mod, "NPUParallelLMHead", _FakeParallelLMHead)
     @patch.object(deepseek_mtp_mod, "RMSNorm", _FakeRMSNorm)
     @patch.object(deepseek_mtp_mod, "NPUVocabParallelEmbedding", _FakeVocabParallelEmbedding)
-    @patch.object(deepseek_mtp_mod, "LogitsProcessor", _FakeLogitsProcessor)
+    @patch.object(deepseek_mtp_mod, "NPULogitsProcessor", _FakeLogitsProcessor)
     def test_predictor_init_forward_and_compute_logits(self):
         vllm_config = _make_fake_vllm_config()
 
@@ -482,7 +485,7 @@ class TestDeepSeekMultiTokenPredictorInitForwardLogits(unittest.TestCase):
     @patch.object(deepseek_mtp_mod, "NPUParallelLMHead", _FakeParallelLMHead)
     @patch.object(deepseek_mtp_mod, "RMSNorm", _FakeRMSNorm)
     @patch.object(deepseek_mtp_mod, "NPUVocabParallelEmbedding", _FakeVocabParallelEmbedding)
-    @patch.object(deepseek_mtp_mod, "LogitsProcessor", _FakeLogitsProcessor)
+    @patch.object(deepseek_mtp_mod, "NPULogitsProcessor", _FakeLogitsProcessor)
     def test_predictor_forward_inputs_embeds_seq_parallel_calls_init_sp_with_embed_len(self):
         vllm_config = _make_fake_vllm_config()
 
@@ -534,7 +537,7 @@ class TestDeepSeekMTPInitSetMoEForward(unittest.TestCase):
     @patch.object(deepseek_mtp_mod, "NPUParallelLMHead", _FakeParallelLMHead)
     @patch.object(deepseek_mtp_mod, "RMSNorm", _FakeRMSNorm)
     @patch.object(deepseek_mtp_mod, "NPUVocabParallelEmbedding", _FakeVocabParallelEmbedding)
-    @patch.object(deepseek_mtp_mod, "LogitsProcessor", _FakeLogitsProcessor)
+    @patch.object(deepseek_mtp_mod, "NPULogitsProcessor", _FakeLogitsProcessor)
     def test_mtp_init_set_moe_and_forward(self):
         vllm_config = _make_fake_vllm_config()
 

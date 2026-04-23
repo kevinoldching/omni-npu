@@ -2643,3 +2643,80 @@ class TestUnregisterAndReregisterKVCaches:
 
         # Should not raise and should return early
         runner.reregister_kv_caches()
+
+
+class TestDPLMHeadHelpers:
+    """Tests for DP lm_head sync helpers on NPUModelRunner.
+
+    Covers:
+      - _capture_dp_pad_target: writes forward_context.dp_metadata.
+        max_tokens_across_dp_cpu onto NPUParallelLMHead._dp_pad_n.
+      - _dp_sync_main_compute_logits: calls self.model.compute_logits on
+        sample_hidden_states so idle DP ranks participate in the main
+        compute_logits DP collective in lockstep with active ranks.
+
+    Drafter-side compute_logits sync lives in patch_eagle.py's dummy_run
+    loop (pairs forward + compute_logits per spec step); see patch_eagle
+    tests for that behavior.
+    """
+
+    def _make_runner(self, *, dp_parallel_lmhead=True):
+        from omni_npu.worker.npu_model_runner import NPUModelRunner
+        runner = object.__new__(NPUModelRunner)
+        runner.dp_parallel_lmhead = dp_parallel_lmhead
+        runner.device = torch.device("cpu")
+        runner.model = MagicMock()
+        return runner
+
+    def test_capture_dp_pad_target_writes_class_attr(self):
+        from omni_npu.v1.layers.vocab_parallel_embedding import NPUParallelLMHead
+        NPUParallelLMHead._dp_pad_n = 0
+        runner = self._make_runner()
+        fc = SimpleNamespace(
+            dp_metadata=SimpleNamespace(
+                max_tokens_across_dp_cpu=torch.tensor(7),
+            ),
+        )
+        runner._capture_dp_pad_target(fc)
+        assert NPUParallelLMHead._dp_pad_n == 7
+
+    def test_capture_dp_pad_target_noop_when_flag_off(self):
+        from omni_npu.v1.layers.vocab_parallel_embedding import NPUParallelLMHead
+        NPUParallelLMHead._dp_pad_n = 0
+        runner = self._make_runner(dp_parallel_lmhead=False)
+        fc = SimpleNamespace(
+            dp_metadata=SimpleNamespace(max_tokens_across_dp_cpu=torch.tensor(99)),
+        )
+        runner._capture_dp_pad_target(fc)
+        assert NPUParallelLMHead._dp_pad_n == 0
+
+    def test_capture_dp_pad_target_noop_when_no_dp_metadata(self):
+        from omni_npu.v1.layers.vocab_parallel_embedding import NPUParallelLMHead
+        NPUParallelLMHead._dp_pad_n = 0
+        runner = self._make_runner()
+        runner._capture_dp_pad_target(SimpleNamespace(dp_metadata=None))
+        assert NPUParallelLMHead._dp_pad_n == 0
+
+    def test_dp_sync_main_skips_under_profile(self):
+        runner = self._make_runner()
+        hidden = torch.randn(3, 4)
+        runner._dp_sync_main_compute_logits(
+            hidden, np.array([1, 1, 1]), is_profile=True)
+        runner.model.compute_logits.assert_not_called()
+
+    def test_dp_sync_main_skips_when_flag_off(self):
+        runner = self._make_runner(dp_parallel_lmhead=False)
+        hidden = torch.randn(3, 4)
+        runner._dp_sync_main_compute_logits(
+            hidden, np.array([1, 1, 1]), is_profile=False)
+        runner.model.compute_logits.assert_not_called()
+
+    def test_dp_sync_main_calls_compute_logits_on_sample(self):
+        runner = self._make_runner()
+        # num_scheduled_tokens=[1,1,1,1] → cumsum-1 = [0,1,2,3], sample=full
+        hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
+        runner._dp_sync_main_compute_logits(
+            hidden, np.array([1, 1, 1, 1]), is_profile=False)
+        runner.model.compute_logits.assert_called_once()
+        (arg,), _ = runner.model.compute_logits.call_args
+        torch.testing.assert_close(arg, hidden)

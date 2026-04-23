@@ -16,7 +16,7 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import SharedFusedMoE
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from omni_npu.v1.layers.logits_processor import NPULogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
@@ -54,6 +54,7 @@ class SharedHead(nn.Module):
             config.hidden_size,
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, "head"),
+            dp_parallel=model_extra_config.parall_config.ena_dp_lmhead_parallel,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -134,7 +135,7 @@ class DeepSeekMultiTokenPredictor(nn.Module):
             config.vocab_size,
             config.hidden_size,
         )
-        self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.logits_processor = NPULogitsProcessor(config.vocab_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         # used when has mm inputs, do not need scatter
@@ -174,8 +175,9 @@ class DeepSeekMultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self.layers[str(self.mtp_start_layer_idx + current_step_idx)]
+        hidden_states = mtp_layer.shared_head(hidden_states)
         logits = self.logits_processor(
-            mtp_layer.shared_head.head, mtp_layer.shared_head(hidden_states)
+            mtp_layer.shared_head.head, hidden_states
         )
         return logits
 
