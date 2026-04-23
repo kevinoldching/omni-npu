@@ -15,18 +15,17 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.attention.layer import MLAAttention
-from vllm.model_executor.layers.linear import (
-    RowParallelLinear,
-    ColumnParallelLinear,
-    ReplicatedLinear,
-)
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.v1.attention.backends.mla.common import MLACommonMetadata
 from omni_npu.attention.backends.mome import NPUMomeAttentionMetadata
 from vllm.logger import init_logger
 
 from omni_npu.v1.utils import current_stream, on_ascend950
 from omni_npu.v1.layers.utils import yarn_get_mscale
+from omni_npu.v1.layers.linear import (
+    ColumnParallelFlashCommLinear,
+    RowParallelFlashCommLinear,
+)
 from omni_npu.model_config.config_loader.loader import model_extra_config
 from omni_npu.attention.backends.utils import SPManager, DummySPManager, lazy_init_cos_sin
 from omni_npu.layers.mome.npu_mome import ColumnParallelMOME
@@ -615,7 +614,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             self.q_lora_rank,
             eps=self.hf_config.rms_norm_eps,
         )
-        self.q_b_proj = ColumnParallelLinear(
+        self.q_b_proj = ColumnParallelFlashCommLinear(
             self.q_lora_rank,
             self.num_heads * self.qk_head_dim,
             bias=False,
@@ -628,7 +627,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             self.kv_lora_rank,
             eps=self.hf_config.rms_norm_eps,
         )
-        self.kv_b_proj = ColumnParallelLinear(
+        self.kv_b_proj = ColumnParallelFlashCommLinear(
             self.kv_lora_rank,
             self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             bias=False,
@@ -637,14 +636,13 @@ class NPUPanguSparseAttention(torch.nn.Module):
             return_bias=False,
             disable_tp=self.is_cp_layer,
         )
-        self.o_proj = RowParallelLinear(
+        self.o_proj = RowParallelFlashCommLinear(
             self.num_heads * self.v_head_dim,
             self.hidden_size,
             bias=False,
             quant_config=self.quant_config,
             reduce_results=False,
             prefix=f"{self.layer_name}.o_proj",
-            return_bias=False,
             disable_tp=True if (self.is_cp_layer) or (self.enable_flashcomm2 and not self.is_dsa_layer) else False,
         )
 
@@ -891,7 +889,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
         return target_page_size
 
     def process_weights_after_loading(self) -> None:
-        kv_b_proj_weight = self.kv_b_proj.weight.view(
+        kv_b_proj_weight = self.kv_b_proj.weight.t().contiguous()
+        kv_b_proj_weight = kv_b_proj_weight.view(
             self.num_local_heads,
             self.qk_nope_head_dim + self.v_head_dim,
             self.kv_lora_rank
@@ -1001,7 +1000,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             torch.distributed.all_to_all_single(output.flatten(), x.flatten(), group=get_tp_group().device_group)
             attn_output = output.transpose(0, 1).reshape(attn_output.shape[0] // self.tp_size, -1)
 
-        hidden_states = self.o_proj(attn_output)
+        hidden_states = self.o_proj(attn_output)[0]
 
         if self.tp_size > 1:
             if self.enable_flashcomm2 and not self.is_dsa_layer:
@@ -1398,7 +1397,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 sp_manager,
             )
 
-        hidden_states = self.o_proj(attn_output)
+        hidden_states = self.o_proj(attn_output)[0]
         return sp_manager.cp_to_sp(hidden_states)
 
     def _forward_prefill(
@@ -1588,7 +1587,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         output = torch.empty_like(attn_buf)
         torch.distributed.all_to_all_single(output.flatten(), attn_buf.flatten(), group=get_tp_group().device_group)
         attn_output = output.transpose(0, 1).reshape(-1, self.num_heads * self.v_head_dim)
-        return self.o_proj(attn_output)
+        return self.o_proj(attn_output)[0]
 
     def _apply_SWA_attention_prefill_absorb(
         self,
@@ -1644,7 +1643,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         attn_output = attn_output.transpose(0, 1).contiguous()
         attn_output = (
-            torch.matmul(attn_output, self.attn.impl.W_UV)
+            torch.matmul(attn_output, self.W_UV)
                 .transpose(1, 0)
                 .reshape(-1, self.num_local_heads * self.v_head_dim)
         )
@@ -1661,7 +1660,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
         v: torch.Tensor,
         attn_metadata: Optional[MLACommonMetadata] = None,
     ) -> torch.Tensor:
-
         sink_kv = self.kv_b_proj(
             self.kv_a_layernorm(self.param_sink_compressed_kv)
         )
@@ -2161,9 +2159,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 attn_output.shape[0], self.num_heads * self.v_head_dim,
                 device=attn_output.device, dtype=attn_output.dtype)
             full_input[:, tp_rank * local_dim : (tp_rank + 1) * local_dim] = attn_output
-            return self.o_proj(full_input)
+            return self.o_proj(full_input)[0]
 
-        hidden_states = self.o_proj(attn_output)
+        hidden_states = self.o_proj(attn_output)[0]
 
         return hidden_states
 
