@@ -117,15 +117,17 @@ def _mock_torch_npu():
     def interleave_rope(x, cos, sin):
         return x
 
-    def transpose_batchmatmul(x, weight=None, perm_y=None):
+    def transpose_batchmatmul(x, weight=None, perm_x1=None, perm_x2=None, perm_y=None):
+        # Match torch_npu.npu_transpose_batchmatmul (see npu_mla._q_absorb / _post_attn_absorb)
         if weight is not None:
-            # x: [N, T, D] or [T, N, D] depending on usage
-            # Simple matmul simulation
-            if x.dim() == 3:
-                out = torch.matmul(x, weight)
-                if perm_y is not None:
-                    out = out.permute(*perm_y)
-                return out
+            assert x.dim() == 3
+            assert weight.dim() == 3
+            x_perm = x.permute(*perm_x1) if perm_x1 else x
+            weight_perm = weight.permute(*perm_x2) if perm_x2 else weight
+            out = torch.bmm(x_perm, weight_perm)
+            if perm_y is not None:
+                out = out.permute(*perm_y)
+            return out
         return x
 
     def scatter_nd_update_(x, indices, updates):
@@ -454,8 +456,10 @@ def _mock_forward_context(
 
     class _StageMetadata:
         def __init__(self, q_lens: list, kv_lens: list, pg: int = 128):
+            # Match NPUDSA/vLLM: query_cumlens = cumsum(per-request q lens); query_start_loc = [0, ...prefix sums]
             cu_q_lens = torch.cumsum(torch.tensor(q_lens, **cfg_i32), dim=0)
-            self.query_cumlens = torch.tensor([0] + cu_q_lens.tolist(), **cfg_i32)
+            self.query_cumlens = cu_q_lens
+            self.query_start_loc = torch.tensor([0] + cu_q_lens.tolist(), **cfg_i32)
             self.seq_lens = torch.tensor(kv_lens, **cfg_i32)
             self.block_table = torch.zeros(sum(q_lens), pg, **cfg_i32)
 

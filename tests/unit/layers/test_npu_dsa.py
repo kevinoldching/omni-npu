@@ -479,6 +479,7 @@ def _make_dsa_config(
     apply_yarn_scaling=True,
     indexer_rope_interleave=False,
     kv_lora_rank=512,
+    rope_interleaved: bool = True,
 ):
     return SimpleNamespace(
         index_topk=index_topk,
@@ -493,6 +494,7 @@ def _make_dsa_config(
             "apply_yarn_scaling": apply_yarn_scaling,
         },
         rope_interleave=True,
+        rope_interleaved=rope_interleaved,
         indexer_rope_interleave=indexer_rope_interleave,
         kv_lora_rank=kv_lora_rank,
         use_mome=True,
@@ -529,6 +531,8 @@ def _mock_model_extra_config(
     mtp_remove_redundant_kv=False,
     enable_dsa=False,
     sharded_o_proj=False,
+    use_noncontiguous_kv=False,
+    kv_nz=False,
 ):
     with patch(
         f"{DSA_MODULE}.model_extra_config",
@@ -543,7 +547,8 @@ def _mock_model_extra_config(
                 enable_mlaprolog=mlaprolog_op,
                 mtp_remove_redundant_kv=mtp_remove_redundant_kv,
                 enable_dsa=enable_dsa,
-                use_noncontiguous_kv=False,
+                use_noncontiguous_kv=use_noncontiguous_kv,
+                kv_nz=kv_nz,
                 merge_q_kv_conv=False,
             ),
         ),
@@ -607,6 +612,22 @@ def _mock_forward_context(seq_lens: list, prefill: bool = True, pd_mixed: bool =
         ctx.attn_metadata.num_actual_tokens = 2
         ctx.attn_metadata.num_decode_tokens = 2
 
+    # npu_dsa_forward slices top-level slot_mapping_2d (see NPUDSAMetadataBuilder.build)
+    sm = ctx.attn_metadata.slot_mapping
+    _kv_block_size = 128  # match _make_vllm_config cache_config.block_size
+    ctx.attn_metadata.slot_mapping_2d = torch.stack(
+        [sm // _kv_block_size, sm % _kv_block_size], dim=-1
+    )
+    # Indexer.forward (use_noncontiguous_kv) reads stage metadata .slot_mapping_2d
+    if pd_mixed:
+        n = len(seq_lens)
+        ctx.attn_metadata.prefill.slot_mapping_2d = ctx.attn_metadata.slot_mapping_2d[n:]
+        ctx.attn_metadata.decode.slot_mapping_2d = ctx.attn_metadata.slot_mapping_2d[:n]
+    elif prefill and ctx.attn_metadata.prefill is not None:
+        ctx.attn_metadata.prefill.slot_mapping_2d = ctx.attn_metadata.slot_mapping_2d
+    elif not prefill and ctx.attn_metadata.decode is not None:
+        ctx.attn_metadata.decode.slot_mapping_2d = ctx.attn_metadata.slot_mapping_2d
+
     with patch(f"{DSA_MODULE}.get_forward_context", return_value=ctx):
         yield
 
@@ -644,6 +665,8 @@ def _patch_and_gen_configs(
     mscale_all_dim: bool = False,
     apply_yarn_scaling: bool = True,
     pd_mixed: bool = False,
+    use_noncontiguous_kv: bool = False,
+    rope_interleaved: bool = True,
 ):
     env = SimpleNamespace(
         seq_lens=seq_lens,
@@ -671,6 +694,7 @@ def _patch_and_gen_configs(
         apply_yarn_scaling=apply_yarn_scaling,
         indexer_rope_interleave=indexer_rope_interleave,
         kv_lora_rank=kv_lora_rank,
+        rope_interleaved=rope_interleaved,
     )
     vllm_cfg = _make_vllm_config(
         speculative_config=None,
@@ -697,6 +721,7 @@ def _patch_and_gen_configs(
             omni_cache=use_omni_cache,
             mlaprolog_op=enable_mlaprolog,
             enable_dsa=True,
+            use_noncontiguous_kv=use_noncontiguous_kv,
         ),
         patch(f"{DSA_MODULE}.get_current_vllm_config", return_value=vllm_cfg, create=True),
         # 功能模块
@@ -732,7 +757,7 @@ class TestIndexer:
                 hidden_size=env.hidden_size,
                 q_lora_rank=env.q_lora_rank,
                 quant_config=None,
-                cache_config=None,
+                cache_config=vllm_cfg.cache_config,
                 sink_len=128,
             )
             D, R = env.hidden_size, env.qk_rope_head_dim
@@ -769,11 +794,45 @@ class TestIndexer:
                 hidden_size=env.hidden_size,
                 q_lora_rank=env.q_lora_rank,
                 quant_config=None,
-                cache_config=None,
+                cache_config=vllm_cfg.cache_config,
             )
             D, R = env.hidden_size, env.qk_rope_head_dim
             QR, KI = env.q_lora_rank, cfg.index_head_dim
 
+            attn_metadata = get_forward_context().attn_metadata
+            meta = attn_metadata.prefill or attn_metadata.decode
+            T = meta.query_cumlens.flatten()[-1].item()
+            K = cfg.index_topk
+            tok_idx, ki = idx.forward(
+                x=torch.zeros(T, D, **env.cfg_bf16),
+                qr=torch.zeros(T, QR, **env.cfg_bf16),
+                cos=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
+                sin=torch.zeros(T, 1, 1, R, **env.cfg_bf16),
+                attn_metadata=meta,
+                ki_cache=torch.zeros(16, env.pg, 1, KI, **env.cfg_bf16),
+            )
+            assert tok_idx.shape == (T, 1, K)
+            assert ki.shape == (T, 1, KI)
+
+    def test_indexer_forward_noncontiguous_kv_uses_2d_slots_and_enhance(self):
+        """Covers Indexer _update_cache / _apply_lightning_indexer when use_noncontiguous_kv is True."""
+        with _patch_and_gen_configs(
+            prefill=True,
+            use_noncontiguous_kv=True,
+        ) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_dsa import Indexer, get_forward_context
+
+            idx = Indexer(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                q_lora_rank=env.q_lora_rank,
+                quant_config=None,
+                cache_config=vllm_cfg.cache_config,
+                sink_len=128,
+            )
+            D, R = env.hidden_size, env.qk_rope_head_dim
+            QR, KI = env.q_lora_rank, cfg.index_head_dim
             attn_metadata = get_forward_context().attn_metadata
             meta = attn_metadata.prefill or attn_metadata.decode
             T = meta.query_cumlens.flatten()[-1].item()
@@ -804,6 +863,8 @@ class TestNPUDeepseekSparseAttention:
         enable_mlaprolog: bool = False,
         qk_nope_head_dim: int = 64,
         rope_type: str = "deepseek_yarn",
+        use_noncontiguous_kv: bool = False,
+        rope_interleaved: bool = True,
     ):
         def init_flash_comm(linear):
             def reduce_scatter(x):
@@ -829,6 +890,8 @@ class TestNPUDeepseekSparseAttention:
             rope_type=rope_type,
             init_flash_comm=init_flash_comm,
             pd_mixed=pd_mixed,
+            use_noncontiguous_kv=use_noncontiguous_kv,
+            rope_interleaved=rope_interleaved,
         ) as (cfg, vllm_cfg, env):
             from omni_npu.v1.layers.attention.npu_dsa import (
                 NPUDeepseekSparseAttention,
@@ -855,7 +918,7 @@ class TestNPUDeepseekSparseAttention:
                 v_head_dim=env.v_head_dim,
                 q_lora_rank=env.q_lora_rank,
                 kv_lora_rank=env.kv_lora_rank,
-                cache_config=None,
+                cache_config=vllm_cfg.cache_config,
                 quant_config=None,
             )
             if ena_context_parallel and hasattr(m.attn, "impl"):
@@ -922,4 +985,12 @@ class TestNPUDeepseekSparseAttention:
     def test_prefill_decode_mixed(self):
         self._test_with_cfg(
             pd_mixed=True,
+        )
+
+    def test_decode_npu_rotary_mul_when_not_interleaved(self):
+        """Exercises _q_absorb npu_rotary_mul branch (not npu_interleave_rope)."""
+        self._test_with_cfg(
+            prefill=False,
+            rope_type="default",
+            rope_interleaved=False,
         )

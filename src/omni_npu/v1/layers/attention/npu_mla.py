@@ -58,7 +58,6 @@ from omni_npu.compilation.utils import (
 from omni_npu.v1.layers.utils import (
     yarn_get_mscale,
     named_stream,
-    calculate_page_size_padded,
 )
 from omni_npu.v1.layers.linear import (
     ColumnParallelFlashCommLinear,
@@ -93,6 +92,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.vllm_config = vllm_config
         self.hidden_size = hidden_size
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -206,10 +206,9 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                     self.sliding_window = config.sliding_window_list[config.swa_layers.index(layer_idx)]
                 elif hasattr(config, "sliding_window"):
                     self.sliding_window = config.sliding_window
-
-        # default page_size, padded when DSA exists (i.e. pangu-92B)
-        page_size_padded = None
-        block_size_padded = vllm_config.cache_config.block_size
+            elif layer_idx >= config.num_hidden_layers:
+                # MTP layer
+                self.sliding_window = config.sliding_window_list[-1]
 
         if self.use_mome:
             if self.non_cont_kv:
@@ -228,16 +227,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 self.kernel_size = getattr(config, 'router_sliding_window', 0)
                 self.cache_dtype_str = None
 
-                page_size_padded, block_size_padded = calculate_page_size_padded(
-                    cache_config=vllm_config.cache_config,
-                    cache_dtype_str=None,
-                    config=config,
-                    mome_state_shapes=self.mome_state_shapes,
-                    mome_state_dtypes=self.mome_state_dtypes,
-                    kernel_size=self.kernel_size,
-                    fake_spec_tokens=fake_num_spec_tokens,
-                )
-
                 mome_kwargs = {
                     "kernel_size": self.kernel_size,
                     "num_spec_tokens": fake_num_spec_tokens,
@@ -246,7 +235,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                     "quant_config": None,
                     "vllm_config": vllm_config,
                     "prefix": f"{prefix}.conv",
-                    "page_size_padded": page_size_padded,
                 }
                 self.conv = MomeAttention(**mome_kwargs)
             else:
@@ -258,8 +246,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 else:
                     self.merge_conv = None
                 self.o_conv = AggregateConv(self.num_local_heads * self.v_head_dim, config, vllm_config, output_parallel=True, attn_prefix=f"{prefix}.attn")
-
-        self.block_size_padded = block_size_padded
 
         if self.param_sink_number == 0:
             self.attn = MLAAttention(
@@ -294,8 +280,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 indexer=None,
                 sink_len=self.param_sink_number,
                 sliding_window=self.sliding_window,
-                page_size_padded=page_size_padded,
-                block_size_padded=block_size_padded,
             )
 
         self._register_sink_params(config)
@@ -440,8 +424,9 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         q_nope, q_pe = torch.split(q, [Q, R], dim=-1)     # TND
         q_pe = self._apply_rope(q_pe, cos, sin)           # TND
         q_nope = torch_npu.npu_transpose_batchmatmul(
-            q_nope.transpose(0, 1),       # TND -> NTD
+            q_nope,                       # TND
             weight=self.attn.impl.W_UK_T, # [Q, L]
+            perm_x1=(1, 0, 2),            # TND -> NTD
             perm_y=(1, 0, 2),             # NTD -> TND
         )
         return q_nope, q_pe # TND, TND
@@ -672,6 +657,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             )[0] # -> TND
         else: # PA
             nope_cache, rope_cache = keys
+            block_size = nope_cache.size(-2)
             cache_format = "NZ" if self.kv_nz else "ndim=3"
             nope_cache = cache_fit_shape(nope_cache, cache_format)
             rope_cache = cache_fit_shape(rope_cache, cache_format)
@@ -686,7 +672,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 "input_layout": "TND",
                 "softmax_scale": self.scaling,
                 "block_table": block_table,
-                "block_size": self.block_size_padded,
+                "block_size": block_size,
                 "actual_seq_qlen": q_cumlens,
                 "actual_seq_kvlen": kv_lens,
                 "atten_mask": NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,

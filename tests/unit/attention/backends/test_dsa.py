@@ -77,15 +77,20 @@ class TestNPUDSABackend(unittest.TestCase):
 class TestNPUDSAMetadataBuilder(unittest.TestCase):
     def test_init_success_with_valid_config(self):
         """Test NPUDSAMetadataBuilder.__init__ succeeds with valid config."""
+        max_batched = 8192
         mock_vllm_config = MagicMock()
         mock_vllm_config.speculative_config = None
         mock_vllm_config.scheduler_config.max_num_seqs = 16
+        mock_vllm_config.scheduler_config.max_num_batched_tokens = max_batched
         mock_vllm_config.kv_transfer_config = None
         mock_vllm_config.model_config.hf_config = MagicMock()
         mock_vllm_config.model_config.hf_config.param_sink_number = 128
 
         mock_kv_cache_spec = MagicMock()
         mock_kv_cache_spec.block_size = 16
+
+        cudagraph_mode = MagicMock()
+        cudagraph_mode.has_full_cudagraphs = MagicMock(return_value=False)
 
         with patch.object(mla_mod.MLACommonMetadataBuilder, "__init__", return_value=None), \
              patch.object(mla_mod, "current_platform") as mock_platform:
@@ -98,6 +103,12 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             builder.dcp_world_size = 1
             builder.aot_schedule = False
             builder.vllm_config = mock_vllm_config
+            # super().__init__ is mocked; real builder reads compilation_config and kv_cache_spec from self
+            builder.compilation_config = SimpleNamespace(
+                max_cudagraph_capture_size=None,
+                cudagraph_mode=cudagraph_mode,
+            )
+            builder.kv_cache_spec = mock_kv_cache_spec
 
             builder.__init__(
                 kv_cache_spec=mock_kv_cache_spec,
@@ -115,12 +126,16 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             self.assertEqual(builder.mc2_mask.shape, (16,))
             self.assertEqual(builder.mc2_mask.dtype, torch.bool)
             self.assertEqual(builder.sink_len, 128)
+            self.assertEqual(builder.slot_mapping_2d.shape, (max_batched, 2))
+            self.assertEqual(builder.slot_mapping_2d.dtype, torch.int64)
 
     def _new_builder_minimal(self):
         """
         Avoid calling real MLACommonMetadataBuilder.__init__.
         We'll create via __new__ and fill only attributes used by methods we test.
         """
+        cudagraph_mode = MagicMock()
+        cudagraph_mode.has_full_cudagraphs = MagicMock(return_value=False)
         b = mla_mod.NPUDSAMetadataBuilder.__new__(mla_mod.NPUDSAMetadataBuilder)
         b.uniform_decode_query_len = 1
         b.mc2_mask = torch.zeros(16, dtype=torch.bool)
@@ -132,6 +147,14 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         b._use_fi_prefill = False
         b._use_cudnn_prefill = False
         b.aot_schedule = False
+        b.kv_cache_spec = MagicMock()
+        b.kv_cache_spec.block_size = 16
+        b.compilation_config = SimpleNamespace(
+            max_cudagraph_capture_size=None,
+            cudagraph_mode=cudagraph_mode,
+        )
+        b.decode_cudagraph_max_bs = 16
+        b.slot_mapping_2d = torch.zeros(32, 2, dtype=torch.int64, device="cpu")
         return b
 
     def test_generate_activate_mask_sets_prefix_true(self):
@@ -164,6 +187,8 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
                 self.decode = None
                 self.num_actual_tokens = 0
                 self.num_reqs = 0
+                self.num_prefills = 2
+                self.num_decodes = 0
                 self.slot_mapping = torch.tensor([], dtype=torch.long)
                 self.seq_lens = torch.tensor([2, 3], dtype=torch.long)
 
@@ -176,6 +201,10 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         self.assertIs(out, fake_meta)
         self.assertTrue(torch.equal(out.prefill.seq_lens, torch.tensor([2, 3], dtype=torch.long)))
         self.assertTrue(torch.equal(out.prefill.query_cumlens, torch.tensor([2, 5], dtype=torch.long)))
+        expect_2d = torch.stack(
+            [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
+        )
+        self.assertTrue(torch.equal(out.slot_mapping_2d, expect_2d))
 
     def test_build_decode_sets_mc2_mask_without_aligning_slot_mapping(self):
         b = self._new_builder_minimal()
@@ -192,6 +221,8 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
                 self.prefill = None
                 self.num_actual_tokens = 12
                 self.num_reqs = 4
+                self.num_prefills = 0
+                self.num_decodes = 3
                 self.slot_mapping = torch.tensor([1, 2, 3], dtype=torch.long)
 
         fake_meta = _Meta()
@@ -227,6 +258,107 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
 
         self.assertIs(fake_meta.decode.mc2_mask, fake_mask)
         self.assertTrue(torch.equal(fake_meta.slot_mapping, orig_slot_mapping))
+        expect_2d = torch.stack(
+            [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
+        )
+        self.assertTrue(torch.equal(fake_meta.slot_mapping_2d, expect_2d))
+
+    def test_init_clamps_decode_cudagraph_max_bs_when_max_capture_size_set(self):
+        """Covers min(decode_cudagraph_max_bs, max_cudagraph_capture_size) in dsa __init__."""
+        mock_vllm_config = MagicMock()
+        mock_vllm_config.speculative_config = None
+        mock_vllm_config.scheduler_config.max_num_seqs = 16
+        mock_vllm_config.scheduler_config.max_num_batched_tokens = 4096
+        mock_vllm_config.kv_transfer_config = None
+        mock_vllm_config.model_config.hf_config = MagicMock()
+        mock_vllm_config.model_config.hf_config.param_sink_number = 0
+
+        mock_kv_cache_spec = MagicMock()
+        mock_kv_cache_spec.block_size = 16
+
+        cudagraph_mode = MagicMock()
+        cudagraph_mode.has_full_cudagraphs = MagicMock(return_value=False)
+
+        with patch.object(mla_mod.MLACommonMetadataBuilder, "__init__", return_value=None), \
+             patch.object(mla_mod, "current_platform") as mock_platform:
+            mock_platform.device_type = "npu"
+
+            builder = mla_mod.NPUDSAMetadataBuilder.__new__(mla_mod.NPUDSAMetadataBuilder)
+            builder._use_fi_prefill = False
+            builder._use_cudnn_prefill = False
+            builder.dcp_world_size = 1
+            builder.aot_schedule = False
+            builder.vllm_config = mock_vllm_config
+            builder.compilation_config = SimpleNamespace(
+                max_cudagraph_capture_size=4,
+                cudagraph_mode=cudagraph_mode,
+            )
+            builder.kv_cache_spec = mock_kv_cache_spec
+
+            builder.__init__(
+                kv_cache_spec=mock_kv_cache_spec,
+                layer_names=["layer0"],
+                vllm_config=mock_vllm_config,
+                device=torch.device("npu"),
+            )
+
+        self.assertEqual(builder.decode_cudagraph_max_bs, 4)
+
+    def test_build_decode_only_copies_slot_mapping_2d_into_cudagraph_buffer(self):
+        """Covers cudagraph copy path when has_full_cudagraphs and decode-only batch."""
+        cudagraph_mode = MagicMock()
+        cudagraph_mode.has_full_cudagraphs = MagicMock(return_value=True)
+        b = mla_mod.NPUDSAMetadataBuilder.__new__(mla_mod.NPUDSAMetadataBuilder)
+        b.uniform_decode_query_len = 1
+        b.mc2_mask = torch.zeros(8, dtype=torch.bool)
+        b.vllm_config = MagicMock()
+        b.vllm_config.kv_transfer_config = None
+        b.dcp_world_size = 1
+        b._use_fi_prefill = False
+        b._use_cudnn_prefill = False
+        b.aot_schedule = False
+        b.kv_cache_spec = MagicMock()
+        b.kv_cache_spec.block_size = 16
+        b.compilation_config = SimpleNamespace(
+            max_cudagraph_capture_size=None,
+            cudagraph_mode=cudagraph_mode,
+        )
+        b.decode_cudagraph_max_bs = 8
+        b.slot_mapping_2d = torch.zeros(8, 2, dtype=torch.int64)
+
+        class _Decode:
+            def __init__(self):
+                self.mc2_mask = None
+
+        class _Meta:
+            def __init__(self):
+                self.decode = _Decode()
+                self.prefill = None
+                self.num_actual_tokens = 2
+                self.num_reqs = 1
+                self.num_prefills = 0
+                self.num_decodes = 2
+                self.slot_mapping = torch.tensor([0, 1], dtype=torch.long)
+
+        fake_meta = _Meta()
+        fake_common = SimpleNamespace(seq_lens=torch.tensor([], dtype=torch.long))
+
+        with patch.object(
+            mla_mod.MLACommonMetadataBuilder, "build", return_value=fake_meta
+        ):
+            out = b.build(
+                common_prefix_len=0,
+                common_attn_metadata=fake_common,
+                fast_build=False,
+            )
+
+        expect = torch.stack(
+            [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
+        )
+        self.assertIs(out, fake_meta)
+        self.assertTrue(torch.equal(out.slot_mapping_2d, expect))
+        self.assertTrue(torch.equal(b.slot_mapping_2d[:2], expect))
+
 
 class TestNPUDSAImplInit(unittest.TestCase):
     def test_init_raises_for_unsupported_features(self):
@@ -496,8 +628,8 @@ class TestNPUDSAImplUpdateSinkKV(unittest.TestCase):
         impl.v_head_dim = 4
         sink_len = 128
 
-        # Create test sink data
-        sink_k_pe = torch.randn((sink_len, 1, impl.qk_rope_head_dim), dtype=torch.float32)
+        # Create test sink data (2D k_pe: update_sink_kv unsqueezes on dim=1; 3D would break torch.cat)
+        sink_k_pe = torch.randn((sink_len, impl.qk_rope_head_dim), dtype=torch.float32)
         sink_compressed_kv = torch.randn((sink_len, impl.qk_nope_head_dim + impl.v_head_dim), dtype=torch.float32)
 
         # Call update_sink_kv
