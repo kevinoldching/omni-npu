@@ -80,6 +80,9 @@ class NPUDSABackend(MLACommonBackend):
         elif kv_cache_spec.cache_dtype_str == "hif8_ds_mla":
             shapes = ( (656,), (128,), (1,))
             dtypes = (torch.uint8, torch.uint8, torch.float32)
+        elif kv_cache_spec.cache_dtype_str == "li_int8_ds_mla":
+            shapes = ( (576,), (130,) )
+            dtypes = (torch.bfloat16, torch.int8)
         else:
             shapes = ( (576,), (128,) )
             dtypes = (torch.bfloat16, torch.bfloat16)
@@ -222,11 +225,10 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                     table_size=prefill.block_table.size(1),
                     mome_kernel_width=mome_kernel_width,
                 )
-                if mome_kernel_width == 0:
-                    prefill.cache_fn = paged_cache(
-                        metadata.slot_mapping,
-                        prefill.query_start_loc, # [B + 1]
-                    )
+                prefill.cache_fn = paged_cache(
+                    metadata.slot_mapping,
+                    prefill.query_start_loc, # [B + 1]
+                )
 
         return metadata
 

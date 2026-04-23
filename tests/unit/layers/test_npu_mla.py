@@ -41,6 +41,7 @@ def _mock_misc(yarn_get_mscale_ret: float = 1.0):
         patch(f"{MLA_MODULE}.extract_layer_index", return_value=0),
         patch(f"{MLA_MODULE}.get_rope", return_value=None),
         patch(f"{MLA_MODULE}.yarn_get_mscale", return_value=yarn_get_mscale_ret),
+        patch("vllm.model_executor.layers.rotary_embedding.get_rope_wrapper", MagicMock(return_value=None), create=True),
     ):
         yield
 
@@ -376,6 +377,10 @@ def _make_mla_config(
     kv_lora_rank=512,
     use_mome=False,
     dtype=torch.bfloat16,
+    rope_scaling=None,
+    num_hidden_layers=60,
+    is_mtp_layer=False,
+    num_nextn_predict_layers=0,
 ):
     return SimpleNamespace(
         qk_rope_head_dim=qk_rope_head_dim,
@@ -385,6 +390,7 @@ def _make_mla_config(
             "factor": factor,
             "mscale_all_dim": mscale_all_dim,
             "apply_yarn_scaling": apply_yarn_scaling,
+            "rope_theta": 10000.0,
         },
         rope_interleaved=rope_interleaved,
         kv_lora_rank=kv_lora_rank,
@@ -392,6 +398,10 @@ def _make_mla_config(
         param_sink_number=0,  # default no sink; sink tests will override
         param_sink_with_value=False,
         dtype=dtype,
+        rope_scaling=rope_scaling,
+        num_hidden_layers=num_hidden_layers,
+        is_mtp_layer=is_mtp_layer,
+        num_nextn_predict_layers=num_nextn_predict_layers,
     )
 
 
@@ -513,6 +523,10 @@ def _patch_and_gen_configs(
     pd_mixed: bool = False,
     param_sink_number: int = 0,
     sliding_window: int = 0,
+    rope_scaling=None,
+    num_hidden_layers: int = 60,
+    is_mtp_layer: bool = False,
+    num_nextn_predict_layers: int = 0,
 ):
     env = SimpleNamespace(
         seq_lens=seq_lens,
@@ -537,6 +551,10 @@ def _patch_and_gen_configs(
         rope_interleaved=rope_interleaved,
         kv_lora_rank=kv_lora_rank,
         use_mome=use_mome,
+        rope_scaling=rope_scaling,
+        num_hidden_layers=num_hidden_layers,
+        is_mtp_layer=is_mtp_layer,
+        num_nextn_predict_layers=num_nextn_predict_layers,
     )
     # Override param_sink_number if set
     if param_sink_number > 0:
@@ -582,6 +600,11 @@ class TestNPUDeepseekMLAAttention:
         rope_type: str = "default",
         param_sink_number: int = 0,
         sliding_window: int = 0,
+        rope_interleaved: bool = True,
+        rope_scaling=None,
+        num_hidden_layers: int = 60,
+        is_mtp_layer: bool = False,
+        num_nextn_predict_layers: int = 0,
     ):
         def init_flash_comm(linear):
             def reduce_scatter(x):
@@ -606,8 +629,13 @@ class TestNPUDeepseekMLAAttention:
             init_flash_comm=init_flash_comm,
             pd_mixed=pd_mixed,
             rope_type=rope_type,
+            rope_interleaved=rope_interleaved,
             param_sink_number=param_sink_number,
             sliding_window=sliding_window,
+            rope_scaling=rope_scaling,
+            num_hidden_layers=num_hidden_layers,
+            is_mtp_layer=is_mtp_layer,
+            num_nextn_predict_layers=num_nextn_predict_layers,
         ) as (cfg, vllm_cfg, env):
             from omni_npu.v1.layers.attention.npu_mla import (
                 NPUDeepseekMLAAttention,
@@ -811,6 +839,49 @@ class TestNPUDeepseekMLAAttention:
                     "test_layer",
                 )
             assert out.shape == (t_local, D)
+
+    # ---- mrope / get_rope_wrapper tests ----
+
+    def test_no_mrope_interleaved_true(self):
+        """Without mrope_section, get_rope is used with is_neox_style=False (interleaved)."""
+        self._test_with_cfg(rope_interleaved=True)
+
+    def test_no_mrope_interleaved_false(self):
+        """Without mrope_section, get_rope is used with is_neox_style=True (neox)."""
+        self._test_with_cfg(rope_interleaved=False)
+
+    def test_mrope_without_rope_scaling(self):
+        """When rope_scaling is None, the non-mrope path is taken."""
+        self._test_with_cfg(rope_scaling=None)
+
+    def test_mrope_rope_scaling_no_mrope_section(self):
+        """When rope_scaling exists but has no mrope_section, the non-mrope path is taken."""
+        self._test_with_cfg(rope_scaling={"factor": 2.0})
+
+    def test_mrope_with_mrope_section(self):
+        """When rope_scaling has mrope_section, get_rope_wrapper is used instead of get_rope."""
+        self._test_with_cfg(
+            rope_scaling={"factor": 2.0, "mrope_section": [0, 0, 32]},
+            num_hidden_layers=60,
+        )
+
+    def test_mrope_with_mrope_section_mtp_layer(self):
+        """When is_mtp_layer=True, cache_layer uses num_nextn_predict_layers."""
+        self._test_with_cfg(
+            rope_scaling={"factor": 2.0, "mrope_section": [0, 0, 32]},
+            num_hidden_layers=60,
+            is_mtp_layer=True,
+            num_nextn_predict_layers=3,
+        )
+
+    def test_mrope_with_mrope_section_not_mtp_layer(self):
+        """When is_mtp_layer=False (default), cache_layer uses num_hidden_layers."""
+        self._test_with_cfg(
+            rope_scaling={"factor": 2.0, "mrope_section": [0, 0, 32]},
+            num_hidden_layers=60,
+            is_mtp_layer=False,
+            num_nextn_predict_layers=3,
+        )
 
 
 # Allow running directly
