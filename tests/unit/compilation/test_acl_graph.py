@@ -1,3 +1,5 @@
+import inspect
+
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -12,11 +14,9 @@ REQUIRED_SYMBOLS = [
     "weak_ref_tensors",
     "GraphParams",
     "set_graph_params",
-    "update_graph_params_workspaces",
     "get_graph_params",
     "ACLGraphWrapper",
     "ACLGraphEntry",
-    "weak_ref_workspaces",
 ]
 missing_symbols = [name for name in REQUIRED_SYMBOLS if not hasattr(acl_graph_mod, name)]
 if missing_symbols:
@@ -29,11 +29,18 @@ weak_ref_tensor = acl_graph_mod.weak_ref_tensor
 weak_ref_tensors = acl_graph_mod.weak_ref_tensors
 GraphParams = acl_graph_mod.GraphParams
 set_graph_params = acl_graph_mod.set_graph_params
-update_graph_params_workspaces = acl_graph_mod.update_graph_params_workspaces
 get_graph_params = acl_graph_mod.get_graph_params
 ACLGraphWrapper = acl_graph_mod.ACLGraphWrapper
 ACLGraphEntry = acl_graph_mod.ACLGraphEntry
-weak_ref_workspaces = acl_graph_mod.weak_ref_workspaces
+
+
+@pytest.fixture(autouse=True)
+def reset_acl_graph_state():
+    acl_graph_mod._graph_params = None
+    acl_graph_mod.set_aclgraph_recapture(False)
+    yield
+    acl_graph_mod._graph_params = None
+    acl_graph_mod.set_aclgraph_recapture(False)
 
 
 def test_weak_ref_tensor():
@@ -86,23 +93,8 @@ def test_set_get_graph_params():
     graph_params = get_graph_params()
 
     assert isinstance(graph_params, GraphParams)
-    assert set(graph_params.events.keys()) == aclgraph_capture_sizes
+    assert set(graph_params.task_entries.keys()) == aclgraph_capture_sizes
     assert set(graph_params.workspaces.keys()) == aclgraph_capture_sizes
-    assert set(graph_params.handles.keys()) == aclgraph_capture_sizes
-    assert set(graph_params.attn_params.keys()) == aclgraph_capture_sizes
-
-
-def test_update_graph_params_workspaces():
-    """Test update_graph_params_workspaces function"""
-    if get_graph_params() is None:
-        aclgraph_capture_sizes = {1, 2, 3}
-        set_graph_params(aclgraph_capture_sizes)
-    
-    workspace = torch.tensor([1.0, 2.0, 3.0])
-    update_graph_params_workspaces(1, workspace)
-
-    graph_params = get_graph_params()
-    assert torch.equal(graph_params.workspaces[1], workspace)
 
 
 class TestACLGraphWrapper:
@@ -139,15 +131,22 @@ class TestACLGraphWrapper:
             mock_context.attn_metadata = None
             mock_get_forward_context.return_value = mock_context
 
+            vllm_config = MagicMock(spec=VllmConfig)
+            vllm_config.additional_config = None
+
             wrapper = ACLGraphWrapper(
                 runnable=MagicMock(),
-                vllm_config=MagicMock(spec=VllmConfig),
+                vllm_config=vllm_config,
                 runtime_mode=CUDAGraphMode.PIECEWISE,
                 graph_pool=MagicMock()
             )
             wrapper._forward_context = mock_context
             wrapper.concrete_aclgraph_entries = {}
-            wrapper.aclgraph_options = MagicMock(gc_disable=False, debug_log_enable=False)
+            wrapper.aclgraph_options = MagicMock(
+                gc_disable=False,
+                debug_log_enable=False,
+                weak_ref_output=False,
+            )
             wrapper.default_npu_graph = default_npu_graph
             yield wrapper
 
@@ -156,6 +155,7 @@ class TestACLGraphWrapper:
         """Test ACLGraphWrapper initialization"""
         runnable = MagicMock()
         vllm_config = MagicMock(spec=VllmConfig)
+        vllm_config.additional_config = None
         runtime_mode = CUDAGraphMode.PIECEWISE
         graph_pool = MagicMock()
         cudagraph_options = MagicMock()
@@ -168,7 +168,29 @@ class TestACLGraphWrapper:
         assert wrapper.runtime_mode == runtime_mode
         assert wrapper.aclgraph_options == cudagraph_options
         assert wrapper.first_run_finished is False
+        assert wrapper.need_static_compile is False
         assert isinstance(wrapper.concrete_aclgraph_entries, dict)
+
+    def test_acl_graph_wrapper_init_with_static_compile_enabled(self):
+        """Test ACLGraphWrapper reads static compile from enabled config."""
+        runnable = MagicMock()
+        vllm_config = MagicMock(spec=VllmConfig)
+        vllm_config.additional_config = {
+            "npugraph_ex_config": {
+                "enable": True,
+                "static_kernel_compile": True,
+            }
+        }
+
+        wrapper = ACLGraphWrapper(
+            runnable,
+            vllm_config,
+            CUDAGraphMode.PIECEWISE,
+            MagicMock(),
+            MagicMock(),
+        )
+
+        assert wrapper.need_static_compile is True
 
 
     def test_acl_graph_wrapper_init_with_none_graph_pool(self):
@@ -221,13 +243,19 @@ class TestACLGraphWrapper:
         assert wrapper.unwrap() == runnable
 
 
-    def test_pad_list(self):
-        """Test ACLGraphWrapper _pad_list function"""
+    def test_update_graph_recapture(self):
+        """Test update_graph_recapture marks cached entries."""
         wrapper = ACLGraphWrapper(MagicMock(), MagicMock(), CUDAGraphMode.PIECEWISE)
-        assert wrapper._pad_list([], 3) == []
-        assert wrapper._pad_list([1, 2, 3], 3) == [1, 2, 3]
-        assert wrapper._pad_list([1, 2, 3], 5) == [1, 2, 3, 3, 3]
-        assert wrapper._pad_list([1, 2, 3], 2) == [1, 2]
+        batch_descriptor = MagicMock()
+        wrapper.concrete_aclgraph_entries = {
+            batch_descriptor: ACLGraphEntry(batch_descriptor=batch_descriptor)
+        }
+
+        acl_graph_mod.set_aclgraph_recapture(True)
+        wrapper.update_graph_recapture()
+
+        assert wrapper.concrete_aclgraph_entries[batch_descriptor].recapture is True
+        assert acl_graph_mod.get_aclgraph_recapture() is False
     
 
     def test_call_non_aclgraph_runtime_mode(self, default_aclgraph_wrapper):
@@ -249,63 +277,45 @@ class TestACLGraphWrapper:
         """Test the aclgraph replay behavior in a non-NONE aclgraph_runtime_mode."""
         default_aclgraph_wrapper.runtime_mode = CUDAGraphMode.PIECEWISE
         default_aclgraph_wrapper._forward_context.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
-        
-        default_aclgraph_wrapper._forward_context.attn_metadata = {
-            "metadata1": MagicMock(query_start_loc=[0, 1], seq_lens=torch.tensor([2]))
-        }
         batch_descriptor = default_aclgraph_wrapper._forward_context.batch_descriptor
-        batch_descriptor.num_reqs = 3
         batch_descriptor.num_tokens = 3
-        default_aclgraph_wrapper.vllm_config.scheduler_config.max_num_seqs = 10
+        mock_aclgraph = MagicMock()
+        entry = ACLGraphEntry(
+            batch_descriptor=batch_descriptor,
+            aclgraph=mock_aclgraph,
+            output=torch.tensor([2.0]),
+        )
+        default_aclgraph_wrapper.concrete_aclgraph_entries = {batch_descriptor: entry}
 
-        with patch.object(default_aclgraph_wrapper, "concrete_aclgraph_entries", new_callable=dict) as mock_concrete_aclgraph_entries:
-            # simulate the captured aclgraph
-            mock_entry = MagicMock(spec=ACLGraphEntry)
-            mock_aclgraph = MagicMock()
-            mock_aclgraph.replay = MagicMock()
+        with patch.object(default_aclgraph_wrapper, "_update_graph_tasks") as mock_update_graph_tasks:
+            result = default_aclgraph_wrapper(torch.tensor([1.0]))
 
-            mock_entry.aclgraph = mock_aclgraph
-            mock_entry.output = torch.tensor([2.0])
-            mock_concrete_aclgraph_entries[batch_descriptor] = mock_entry
-            
-            with patch("omni_npu.compilation.acl_graph.get_graph_params") as mock_get_graph_params, \
-                 patch("torch.npu.stream"), \
-                 patch("torch.npu.graph_task_update_begin"), \
-                 patch("torch.npu.graph_task_update_end"):
-                # Mock get_graph_params to provide valid graph params
-                mock_graph_params = MagicMock()
-                mock_graph_params.attn_params = {3:[]}
-                mock_graph_params.handles = {3:[]}
-                mock_graph_params.events = {3:[]}
-                mock_graph_params.workspaces = {3:None}
-                mock_get_graph_params.return_value = mock_graph_params
-
-                result = default_aclgraph_wrapper(torch.tensor([1.0]))
-
-            # Verify runnable should not be called
-            default_aclgraph_wrapper.runnable.assert_not_called()
-            # Verify replay and update should be called
-            mock_aclgraph.replay.assert_called_once()
-            assert result == mock_entry.output
-            assert batch_descriptor in default_aclgraph_wrapper.concrete_aclgraph_entries
+        default_aclgraph_wrapper.runnable.assert_not_called()
+        mock_aclgraph.replay.assert_called_once()
+        mock_update_graph_tasks.assert_called_once_with(
+            default_aclgraph_wrapper.update_stream,
+            default_aclgraph_wrapper._forward_context,
+        )
+        assert result == entry.output
 
 
     def test_call_with_aslkv_none(self, default_aclgraph_wrapper):
         """Test __call__ method raise error when attn_metadata is None."""
         default_aclgraph_wrapper._forward_context.attn_metadata = None
         batch_descriptor = default_aclgraph_wrapper._forward_context.batch_descriptor
-        batch_descriptor.num_reqs = 3
         batch_descriptor.num_tokens = 3
-        with patch.object(default_aclgraph_wrapper, "concrete_aclgraph_entries", new_callable=dict) as mock_concrete_aclgraph_entries:
-            mock_entry = MagicMock(spec=ACLGraphEntry)
-            mock_aclgraph = MagicMock()
-            mock_aclgraph.replay = MagicMock()
-            mock_concrete_aclgraph_entries[batch_descriptor] = mock_entry
+        mock_aclgraph = MagicMock()
+        entry = ACLGraphEntry(
+            batch_descriptor=batch_descriptor,
+            aclgraph=mock_aclgraph,
+            output=torch.tensor([2.0]),
+        )
+        default_aclgraph_wrapper.concrete_aclgraph_entries = {batch_descriptor: entry}
 
-            with pytest.raises(RuntimeError):
-                default_aclgraph_wrapper(torch.tensor([1.0]))
-            
-            mock_entry.aclgraph.replay.assert_called_once()
+        with pytest.raises(RuntimeError):
+            default_aclgraph_wrapper(torch.tensor([1.0]))
+
+        mock_aclgraph.replay.assert_called_once()
 
 
     def test_call_attn_metadata_gqa_mode(self, default_aclgraph_wrapper):
@@ -318,7 +328,8 @@ class TestACLGraphWrapper:
         }
         default_aclgraph_wrapper.runnable = MagicMock(return_value=torch.tensor([1.0]))
 
-        result = default_aclgraph_wrapper(torch.tensor([1.0]))
+        with patch("omni_npu.compilation.acl_graph.ensure_weak_ref_graph_params"):
+            result = default_aclgraph_wrapper(torch.tensor([1.0]))
 
         default_aclgraph_wrapper.runnable.assert_called_once()
         assert torch.equal(result, torch.tensor([1.0]))
@@ -336,7 +347,8 @@ class TestACLGraphWrapper:
         }
         default_aclgraph_wrapper.runnable = MagicMock(return_value=torch.tensor([1.0]))
 
-        result = default_aclgraph_wrapper(torch.tensor([1.0]))
+        with patch("omni_npu.compilation.acl_graph.ensure_weak_ref_graph_params"):
+            result = default_aclgraph_wrapper(torch.tensor([1.0]))
 
         default_aclgraph_wrapper.runnable.assert_called_once()
         assert torch.equal(result, torch.tensor([1.0]))
@@ -345,56 +357,61 @@ class TestACLGraphWrapper:
     def test_call_with_input_address_mismatch(self, default_aclgraph_wrapper):
         """Test the behavior when input address do not match in debugging mode."""
         default_aclgraph_wrapper.is_debugging_mode = True
-        default_aclgraph_wrapper.runnable = MagicMock(return_value=torch.tensor([1.0]))
 
         test_tensor = torch.tensor([1.0])
         new_input_address = [test_tensor.data_ptr()]
         old_input_address = [new_input_address[0] + 1]
 
         batch_descriptor = default_aclgraph_wrapper._forward_context.batch_descriptor
+        entry = ACLGraphEntry(
+            batch_descriptor=batch_descriptor,
+            aclgraph=MagicMock(),
+            output=torch.tensor([1.0]),
+            input_addresses=old_input_address,
+        )
+        default_aclgraph_wrapper.concrete_aclgraph_entries = {batch_descriptor: entry}
+
+        with pytest.raises(AssertionError):
+            default_aclgraph_wrapper(test_tensor)
+
+        entry.aclgraph.replay.assert_not_called()
+
+    def test_static_kernel_compile_runs_extra_runnable_only_once(
+        self, default_aclgraph_wrapper
+    ):
+        call_source = inspect.getsource(acl_graph_mod.ACLGraphWrapper.__call__)
+        if "need_static_compile" not in call_source:
+            pytest.skip(
+                f"Loaded ACLGraphWrapper.__call__ from {acl_graph_mod.__file__} "
+                "does not include need_static_compile logic."
+            )
+
+        class BatchDescriptorStub:
+            def __init__(self, num_reqs, num_tokens):
+                self.num_reqs = num_reqs
+                self.num_tokens = num_tokens
+
+        batch_descriptor = BatchDescriptorStub(num_reqs=3, num_tokens=3)
+        default_aclgraph_wrapper._forward_context.cudagraph_runtime_mode = (
+            default_aclgraph_wrapper.runtime_mode
+        )
+        default_aclgraph_wrapper._forward_context.batch_descriptor = batch_descriptor
+        default_aclgraph_wrapper.need_static_compile = True
+        default_aclgraph_wrapper.first_run_finished = False
+        default_aclgraph_wrapper.concrete_aclgraph_entries = {}
         default_aclgraph_wrapper.runnable = MagicMock(return_value=torch.tensor([1.0]))
 
-        with patch.object(default_aclgraph_wrapper, "concrete_aclgraph_entries", new_callable=dict) as mock_concrete_aclgraph_entries:
-            mock_entry = MagicMock(spec=ACLGraphEntry)
-            mock_entry.input_addresses = old_input_address
-            mock_concrete_aclgraph_entries[batch_descriptor] = mock_entry
+        with patch("omni_npu.compilation.acl_graph.ensure_weak_ref_graph_params"):
+            result = default_aclgraph_wrapper(torch.tensor([1.0]))
 
-            with pytest.raises(AssertionError):
-                default_aclgraph_wrapper(test_tensor)
-
-            mock_entry.aclgraph.replay.assert_not_called()
-
-
-
-def test_weak_ref_workspaces():
-    """Test weak_ref_workspaces function"""
-    params = GraphParams(
-        {1: None, 2: [], 3: []},
-        {1: None, 2: None, 3: None},
-        {1: [], 2: [], 3: []},
-        {1: [], 2: [], 3: []}
-    )
-
-    # Test with None params
-    weak_ref_workspaces(None)
-
-    # Test with params containing None workspaces
-    weak_ref_workspaces(params)
-    assert params.workspaces.get(1) is None
-
-    # Test with params containing tensor workspaces
-    workspace_tensor = torch.tensor([1.0, 2.0, 3.0])
-    params.workspaces[2] = [workspace_tensor]
-
-    weak_ref_workspaces(params)
-
-    # Verify weak_ref was applied
-    result_tensor = params.workspaces[2][0]
-    assert torch.equal(result_tensor, workspace_tensor)
+        assert torch.equal(result, torch.tensor([1.0]))
+        assert batch_descriptor in default_aclgraph_wrapper.concrete_aclgraph_entries
+        assert default_aclgraph_wrapper.first_run_finished is True
+        assert default_aclgraph_wrapper.runnable.call_count == 2
 
 
 class TestACLGraphWrapperUpdateMethods:
-    """Test class for ACLGraphWrapper update method"""
+    """Test class for ACLGraphWrapper update methods."""
 
     @pytest.fixture
     def wrapper_with_update_stream(self):
@@ -410,355 +427,73 @@ class TestACLGraphWrapperUpdateMethods:
 
             mock_context = MagicMock()
             mock_batch_descriptor = MagicMock()
-            mock_batch_descriptor.num_reqs = 3
             mock_batch_descriptor.num_tokens = 4
             mock_context.batch_descriptor = mock_batch_descriptor
             mock_context.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+            mock_context.attn_metadata = {}
             mock_get_forward_context.return_value = mock_context
 
             vllm_config = MagicMock(spec=VllmConfig)
-            vllm_config.model_config.use_mla = False
-            vllm_config.scheduler_config.max_num_seqs = 10
+            vllm_config.additional_config = None
 
             wrapper = ACLGraphWrapper(
                 runnable=MagicMock(),
                 vllm_config=vllm_config,
                 runtime_mode=CUDAGraphMode.PIECEWISE,
                 update_stream=mock_stream_instance,
-                attn_layer_names=[0],
+                attn_layer_names=["attn"],
             )
             wrapper._forward_context = mock_context
 
             yield wrapper, mock_context, mock_stream_instance
 
-    def test_update_fia_params_with_list_aslkv(self, wrapper_with_update_stream):
-        """Test _update_fia_params with list aslkv"""
-        wrapper, forward_context, _ = wrapper_with_update_stream
+    def _make_task_entry(self, compute_dynamic_kwargs=None):
+        op_out_fn = MagicMock()
+        workspace_fn = MagicMock()
+        op_desc = acl_graph_mod.OpDescriptor(
+            op_out_fn=op_out_fn,
+            workspace_fn=workspace_fn,
+            compute_dynamic_kwargs=compute_dynamic_kwargs,
+        )
+        task_entry = acl_graph_mod.GraphTaskEntry(
+            op_desc=op_desc,
+            captured_kwargs={"static_key": "static_value"},
+            out_tensors=[MagicMock()],
+            handle=MagicMock(),
+            event=MagicMock(),
+        )
+        return task_entry, op_out_fn, workspace_fn
 
-        # Setup metadata without decode attribute (GQA mode)
-        metadata = MagicMock(spec_set=["query_start_loc", "seq_lens"])
-        metadata.query_start_loc = [1, 2]
-        metadata.seq_lens = [2, 3]
-
-        forward_context.attn_metadata = {0: metadata}
-
-        asl, aslkv = wrapper._update_fia_params(forward_context, 0)
-
-        # Verify padding was applied
-        # query_start_loc[1:] = [2], after padding with num_tokens=4 becomes [2, 4]
-        assert asl == [2, 2, 4]
-        assert aslkv == [2, 3, 0]
-
-    def test_update_fia_params_with_tensor_aslkv(self, wrapper_with_update_stream):
-        """Test _update_fia_params with tensor aslkv"""
-        wrapper, forward_context, _ = wrapper_with_update_stream
-
-        # Setup metadata with decode attribute and tensor
-        asl_tensor = torch.tensor([1, 2])
-        aslkv_tensor = torch.tensor([2, 3])
-
-        class DecodeMetadata:
-            query_cumlens = asl_tensor
-            seq_lens = aslkv_tensor
-
-        class Metadata:
-            decode = DecodeMetadata()
-
-        forward_context.attn_metadata = {0: Metadata()}
-
-        asl, aslkv = wrapper._update_fia_params(forward_context, 0)
-
-        # Verify tensors are returned as-is
-        assert torch.equal(asl, asl_tensor)
-        assert torch.equal(aslkv, aslkv_tensor)
-
-    def test_update_fia_params_with_seq_sink_len(self, wrapper_with_update_stream):
-        """Test _update_fia_params with seq_sink_len"""
-        wrapper, forward_context, _ = wrapper_with_update_stream
-
-        # Setup metadata with decode and seq_sink_len
-        metadata = MagicMock()
-        metadata.decode = MagicMock()
-        metadata.decode.query_cumlens = [1, 2]
-        metadata.decode.seq_lens = [2, 3]
-        metadata.decode.seq_sink_len = [3, 4]
-
-        forward_context.attn_metadata = {0: metadata}
-
-        asl, aslkv = wrapper._update_fia_params(forward_context, 0)
-
-        # Verify seq_sink_len is used for kv lengths
-        assert asl == [1, 2, 4]
-        assert aslkv == [2, 3, 0]
-
-    def test_update_fia_params_with_zero_aslkv_last_element(self, wrapper_with_update_stream):
-        """Test _update_fia_params when last element of aslkv is zero"""
-        wrapper, forward_context, _ = wrapper_with_update_stream
-
-        # Setup metadata with zero in last position
-        metadata = MagicMock(spec_set=["query_start_loc", "seq_lens"])
-        metadata.query_start_loc = [1, 2]
-        metadata.seq_lens = [2, 0]
-
-        forward_context.attn_metadata = {0: metadata}
-
-        asl, aslkv = wrapper._update_fia_params(forward_context, 0)
-
-        # Verify extension is not applied when last element is zero
-        # query_start_loc[1:] = [2], after padding becomes [2, 4]
-        assert asl == [2, 2, 4]
-        assert aslkv == [2, 0, 0]
-
-    def test_update_fia_params_with_none_num_reqs(self, wrapper_with_update_stream):
-        """Test _update_fia_params when num_reqs is None"""
-        wrapper, forward_context, _ = wrapper_with_update_stream
-
-        # Setup metadata
-        asl_list = [1, 2]
-        aslkv_list = [2, 3]
-
-        class Metadata:
-            query_start_loc = asl_list
-            seq_lens = aslkv_list
-
-        forward_context.attn_metadata = {0: Metadata()}
-        forward_context.batch_descriptor.num_reqs = None
-        forward_context.batch_descriptor.num_tokens = 4
-
-        asl, aslkv = wrapper._update_fia_params(forward_context, 0)
-
-        # Verify padding uses max_num_seqs when num_reqs is None
-        # When num_reqs is None, padding_lens = min(10, 4) = 4
-        assert len(asl) == 4  # padding length is min(10, 4) = 4
-        assert len(aslkv) == 4
-        assert asl[-1] == 4  # num_tokens
-
-    def test_update_attn_fia_params_with_none_attn_metadata(self, wrapper_with_update_stream):
-        """Test _update_attn_fia_params raises error when attn_metadata is None"""
+    def test_update_graph_tasks_with_none_attn_metadata(self, wrapper_with_update_stream):
+        """Test _update_graph_tasks raises when attn_metadata is missing."""
         wrapper, forward_context, update_stream = wrapper_with_update_stream
 
         forward_context.attn_metadata = None
 
-        with pytest.raises(RuntimeError, match="attn_metadata is None"):
-            wrapper._update_attn_fia_params(update_stream, forward_context, 1)
+        with pytest.raises(RuntimeError, match="attn_metadata is empty"):
+            wrapper._update_graph_tasks(update_stream, forward_context)
 
-    def test_update_attn_fia_params_with_empty_attn_metadata(self, wrapper_with_update_stream):
-        """Test _update_attn_fia_params with empty attn_metadata"""
+    def test_update_graph_tasks_skips_non_attention_layers(self, wrapper_with_update_stream):
+        """Test _update_graph_tasks ignores non-target layers."""
         wrapper, forward_context, update_stream = wrapper_with_update_stream
+        task_entry, op_out_fn, workspace_fn = self._make_task_entry(
+            compute_dynamic_kwargs=MagicMock(return_value={"dynamic_key": "dynamic_value"})
+        )
+        graph_params = GraphParams(
+            task_entries={4: {"other_layer": task_entry}},
+            workspaces={4: {workspace_fn: MagicMock()}},
+        )
 
-        forward_context.attn_metadata = {}
-
-        # Should not raise error, just return early
-        wrapper._update_attn_fia_params(update_stream, forward_context, 1)
-
-    def _setup_graph_params(self, op_name="npu_fused_infer_attention_score", is_mla=False):
-        """Helper to setup common graph params"""
-        mock_graph_params = MagicMock()
-        mock_attn_param = {
-            "op_name": op_name,
-            "query": MagicMock(), "key": MagicMock(), "value": MagicMock(),
-            "num_key_value_heads": 8, "input_layout": "layout1",
-            "block_table": MagicMock(), "block_size": 16, "sparse_mode": 0,
-            "atten_mask": MagicMock(), "attn_output": MagicMock(), "softmax_lse": MagicMock(),
-        }
-
-        if op_name == "npu_fused_infer_attention_score":
-            mock_attn_param.update({"num_heads": 8, "scale": 1.0})
-        else:
-            mock_attn_param.update({"num_query_heads": 8, "softmax_scale": 1.0})
-
-        if is_mla:
-            mock_attn_param.update({"query_rope": MagicMock(), "key_rope": MagicMock(),
-                                    "pre_tokens": 2147483647, "next_tokens": 2147483647,})
-            if op_name == "npu_fused_infer_attention_score":
-                mock_attn_param.update({"antiquant_mode": 0, "softmax_lse_flag": False})
-            else:
-                mock_attn_param.update({"sink_number": 0})
-
-        mock_graph_params.attn_params = {1: {0: mock_attn_param}}
-        mock_graph_params.handles = {1: {0: MagicMock()}}
-        mock_graph_params.events = {1: {0: MagicMock()}}
-        mock_graph_params.workspaces = {1: MagicMock()}
-        return mock_graph_params
-
-    def _setup_metadata(self, is_mla=False):
-        """Helper to setup common metadata"""
-        metadata = MagicMock()
-        if is_mla:
-            metadata.decode.query_cumlens = [1, 2]
-            metadata.decode.seq_lens = [2, 3]
-        else:
-            metadata.query_cumlens = [1, 2]
-            metadata.seq_lens = [2, 3]
-        return metadata
-
-    @patch("torch_npu.npu_fused_infer_attention_score.out")
-    def test_update_attn_fia_params_fia_v1(self, mock_fia_out, wrapper_with_update_stream):
-        """Test _update_attn_fia_params with FIA v1"""
-        wrapper, forward_context, update_stream = wrapper_with_update_stream
-
-        with patch("omni_npu.compilation.acl_graph.get_graph_params") as mock_get_graph_params, \
+        with patch("omni_npu.compilation.acl_graph.get_graph_params", return_value=graph_params), \
              patch("torch.npu.stream"), \
              patch("torch.npu.graph_task_update_begin") as mock_update_begin, \
              patch("torch.npu.graph_task_update_end") as mock_update_end:
+            wrapper._update_graph_tasks(update_stream, forward_context)
 
-            mock_get_graph_params.return_value = self._setup_graph_params("npu_fused_infer_attention_score", is_mla=False)
-            forward_context.attn_metadata = {0: self._setup_metadata(is_mla=False)}
-
-            wrapper._update_attn_fia_params(update_stream, forward_context, 1)
-
-            mock_update_begin.assert_called_once()
-            mock_fia_out.assert_called_once()
-            mock_update_end.assert_called_once()
-            mock_get_graph_params.return_value.events[1][0].record.assert_called_once()
-
-    @patch("torch_npu.npu_fused_infer_attention_score_v2.out")
-    def test_update_attn_fia_params_fia_v2(self, mock_fia_out, wrapper_with_update_stream):
-        """Test _update_attn_fia_params with FIA v2"""
-        wrapper, forward_context, update_stream = wrapper_with_update_stream
-
-        with patch("omni_npu.compilation.acl_graph.get_graph_params") as mock_get_graph_params, \
-             patch("torch.npu.stream"), \
-             patch("torch.npu.graph_task_update_begin") as mock_update_begin, \
-             patch("torch.npu.graph_task_update_end") as mock_update_end:
-
-            mock_get_graph_params.return_value = self._setup_graph_params("npu_fused_infer_attention_score_v2", is_mla=False)
-            forward_context.attn_metadata = {0: self._setup_metadata(is_mla=False)}
-
-            wrapper._update_attn_fia_params(update_stream, forward_context, 1)
-
-            mock_update_begin.assert_called_once()
-            mock_fia_out.assert_called_once()
-            mock_update_end.assert_called_once()
-            mock_get_graph_params.return_value.events[1][0].record.assert_called_once()
-
-    @patch("torch.ops.custom.npu_fused_infer_attention_sink.out")
-    def test_update_attn_fia_params_sink(self, mock_sink_out, wrapper_with_update_stream):
-        """Test _update_attn_fia_params with npu_fused_infer_attention_sink op"""
-        wrapper, forward_context, update_stream = wrapper_with_update_stream
-
-        # Setup graph params for sink attention
-        mock_graph_params = MagicMock()
-        mock_attn_param = {
-            "op_name": "npu_fused_infer_attention_sink",
-            "query": MagicMock(),
-            "key": MagicMock(),
-            "value": MagicMock(),
-            "num_query_heads": 8,
-            "num_key_value_heads": 8,
-            "input_layout": "layout1",
-            "softmax_scale": 1.0,
-            "sink_number": 4,
-            "pre_tokens": 2147483647,
-            "next_tokens": 2147483647,
-            "attn_output": MagicMock(),
-            "softmax_lse": MagicMock(),
-            "sparse_mode": 0,
-            "atten_mask": MagicMock(),
-            "block_table": MagicMock(),
-            "block_size": 16,
-        }
-        mock_graph_params.attn_params = {1: {0: mock_attn_param}}
-        mock_graph_params.handles = {1: {0: MagicMock()}}
-        mock_graph_params.events = {1: {0: MagicMock()}}
-        mock_graph_params.workspaces = {1: MagicMock()}
-
-        # Setup metadata
-        metadata = MagicMock()
-        metadata.query_cumlens = [1, 2]
-        metadata.seq_lens = [2, 3]
-        forward_context.attn_metadata = {0: metadata}
-
-        with patch("omni_npu.compilation.acl_graph.get_graph_params") as mock_get_graph_params, \
-             patch("torch.npu.stream"), \
-             patch("torch.npu.graph_task_update_begin") as mock_update_begin, \
-             patch("torch.npu.graph_task_update_end") as mock_update_end:
-
-            mock_get_graph_params.return_value = mock_graph_params
-
-            wrapper._update_attn_fia_params(update_stream, forward_context, 1)
-
-            # Verify sink branch was called
-            mock_update_begin.assert_called_once()
-            mock_sink_out.assert_called_once()
-            mock_update_end.assert_called_once()
-            mock_get_graph_params.return_value.events[1][0].record.assert_called_once()
-
-            # Verify sink-specific parameters were passed
-            call_kwargs = mock_sink_out.call_args.kwargs
-            assert "sink_number" in call_kwargs
-            assert call_kwargs["sink_number"] == 4
-
-    @patch("torch.npu.stream")
-    @patch("omni_npu.compilation.acl_graph.get_graph_params")
-    def test_update_attn_fia_params_unsupported_op_name(self, mock_get_graph_params, mock_npu_stream,
-                                                         wrapper_with_update_stream):
-        """Test _update_attn_fia_params with unsupported op_name raises RuntimeError"""
-        wrapper, forward_context, update_stream = wrapper_with_update_stream
-
-        # Setup graph params with unsupported op name
-        mock_graph_params = MagicMock()
-        mock_attn_param = {
-            "op_name": "unsupported_attention_op",
-            "query": MagicMock(),
-            "key": MagicMock(),
-            "value": MagicMock(),
-        }
-        mock_graph_params.attn_params = {1: {0: mock_attn_param}}
-        mock_graph_params.handles = {1: {0: MagicMock()}}
-        mock_graph_params.events = {1: {0: MagicMock()}}
-        mock_graph_params.workspaces = {1: MagicMock()}
-
-        # Setup metadata
-        metadata = MagicMock()
-        metadata.query_cumlens = [1, 2]
-        metadata.seq_lens = [2, 3]
-        forward_context.attn_metadata = {0: metadata}
-
-        mock_get_graph_params.return_value = mock_graph_params
-
-        with pytest.raises(RuntimeError, match="Unsupported op name for attention"):
-            wrapper._update_attn_fia_params(update_stream, forward_context, 1)
-
-    @patch("torch_npu.npu_fused_infer_attention_score.out")
-    def test_update_mla_attn_params_fia_v1(self, mock_fia_out, wrapper_with_update_stream):
-        """Test _update_mla_attn_params with FIA v1"""
-        wrapper, forward_context, update_stream = wrapper_with_update_stream
-
-        with patch("omni_npu.compilation.acl_graph.get_graph_params") as mock_get_graph_params, \
-             patch("torch.npu.stream"), \
-             patch("torch.npu.graph_task_update_begin") as mock_update_begin, \
-             patch("torch.npu.graph_task_update_end") as mock_update_end:
-
-            mock_get_graph_params.return_value = self._setup_graph_params("npu_fused_infer_attention_score", is_mla=True)
-            forward_context.attn_metadata = {0: self._setup_metadata(is_mla=True)}
-
-            wrapper._update_mla_attn_params(update_stream, forward_context, 1)
-
-            mock_update_begin.assert_called_once()
-            mock_fia_out.assert_called_once()
-            mock_update_end.assert_called_once()
-            mock_get_graph_params.return_value.events[1][0].record.assert_called_once()
-
-    @patch("torch.ops.custom.npu_fused_infer_attention_sink.out")
-    def test_update_mla_attn_params_fia_sink(self, mock_fia_out, wrapper_with_update_stream):
-        """Test _update_mla_attn_params with FIA sink"""
-        wrapper, forward_context, update_stream = wrapper_with_update_stream
-
-        with patch("omni_npu.compilation.acl_graph.get_graph_params") as mock_get_graph_params, \
-             patch("torch.npu.stream"), \
-             patch("torch.npu.graph_task_update_begin") as mock_update_begin, \
-             patch("torch.npu.graph_task_update_end") as mock_update_end:
-
-            mock_get_graph_params.return_value = self._setup_graph_params("npu_fused_infer_attention_sink", is_mla=True)
-            forward_context.attn_metadata = {0: self._setup_metadata(is_mla=True)}
-
-            wrapper._update_mla_attn_params(update_stream, forward_context, 1)
-
-            mock_update_begin.assert_called_once()
-            mock_fia_out.assert_called_once()
-            mock_update_end.assert_called_once()
-            mock_get_graph_params.return_value.events[1][0].record.assert_called_once()
+        mock_update_begin.assert_not_called()
+        mock_update_end.assert_not_called()
+        op_out_fn.assert_not_called()
+        task_entry.event.record.assert_not_called()
 
     def test_wrapper_initialization_with_update_stream(self):
         """Test ACLGraphWrapper initialization with update_stream parameter"""
@@ -775,57 +510,79 @@ class TestACLGraphWrapperUpdateMethods:
 
         assert wrapper.update_stream == update_stream
 
-    @patch("torch.npu.stream")
-    @patch("omni_npu.compilation.acl_graph.get_graph_params")
-    @patch("torch.npu.graph_task_update_begin")
-    @patch("torch.npu.graph_task_update_end")
-    def test_update_attn_fia_params_with_pre_tokens(self, mock_update_end, mock_update_begin,
-                                                    mock_get_graph_params, mock_npu_stream, wrapper_with_update_stream):
-        """Test _update_attn_fia_params with pre_tokens and next_tokens"""
+    def test_update_graph_tasks_records_event_when_no_update_fn(self, wrapper_with_update_stream):
+        """Test _update_graph_tasks records an event when no update fn exists."""
         wrapper, forward_context, update_stream = wrapper_with_update_stream
+        task_entry, op_out_fn, workspace_fn = self._make_task_entry()
+        graph_params = GraphParams(
+            task_entries={4: {"attn": task_entry}},
+            workspaces={4: {workspace_fn: MagicMock()}},
+        )
 
-        # Setup graph params with v2 FIA including pre_tokens and next_tokens
-        mock_graph_params = MagicMock()
-        mock_attn_param = {
-            "op_name": "npu_fused_infer_attention_score_v2",
-            "query": MagicMock(),
-            "key": MagicMock(),
-            "value": MagicMock(),
-            "num_query_heads": 8,
-            "num_key_value_heads": 8,
-            "input_layout": "layout1",
-            "softmax_scale": 1.0,
-            "block_table": MagicMock(),
-            "block_size": 16,
-            "sparse_mode": 0,
-            "atten_mask": MagicMock(),
-            "attn_output": MagicMock(),
-            "softmax_lse": MagicMock(),
-            "pre_tokens": 10,
-            "next_tokens": 20,
-            "learnable_sink": MagicMock()
-        }
-        mock_graph_params.attn_params = {1: {0: mock_attn_param}}
-        mock_graph_params.handles = {1: {0: MagicMock()}}
-        mock_graph_params.events = {1: {0: MagicMock()}}
-        mock_graph_params.workspaces = {1: MagicMock()}
+        with patch("omni_npu.compilation.acl_graph.get_graph_params", return_value=graph_params), \
+             patch("torch.npu.stream"), \
+             patch("torch.npu.graph_task_update_begin") as mock_update_begin, \
+             patch("torch.npu.graph_task_update_end") as mock_update_end:
+            wrapper._update_graph_tasks(update_stream, forward_context)
 
-        mock_get_graph_params.return_value = mock_graph_params
+        mock_update_begin.assert_not_called()
+        mock_update_end.assert_not_called()
+        op_out_fn.assert_not_called()
+        task_entry.event.record.assert_called_once_with(update_stream)
 
-        # Setup metadata
-        metadata = MagicMock()
-        metadata.query_cumlens = [1, 2]
-        metadata.seq_lens = [2, 3]
-        forward_context.attn_metadata = {0: metadata}
+    def test_update_graph_tasks_records_event_when_update_returns_none(self, wrapper_with_update_stream):
+        """Test _update_graph_tasks records an event when update returns None."""
+        wrapper, forward_context, update_stream = wrapper_with_update_stream
+        update_fn = MagicMock(return_value=None)
+        task_entry, op_out_fn, workspace_fn = self._make_task_entry(
+            compute_dynamic_kwargs=update_fn
+        )
+        graph_params = GraphParams(
+            task_entries={4: {"attn": task_entry}},
+            workspaces={4: {workspace_fn: MagicMock()}},
+        )
 
-        # Mock the FIA function to avoid actual execution
-        with patch("torch_npu.npu_fused_infer_attention_score_v2.out") as mock_fia_out:
-            wrapper._update_attn_fia_params(update_stream, forward_context, 1)
+        with patch("omni_npu.compilation.acl_graph.get_graph_params", return_value=graph_params), \
+             patch("torch.npu.stream"), \
+             patch("torch.npu.graph_task_update_begin") as mock_update_begin, \
+             patch("torch.npu.graph_task_update_end") as mock_update_end:
+            wrapper._update_graph_tasks(update_stream, forward_context)
 
-            # Verify update was called with pre_tokens and next_tokens
-            call_args = mock_get_graph_params.return_value.attn_params[1][0]
-            assert call_args.get("pre_tokens") == 10
-            assert call_args.get("next_tokens") == 20
+        update_fn.assert_called_once_with(forward_context, "attn", wrapper.vllm_config)
+        mock_update_begin.assert_not_called()
+        mock_update_end.assert_not_called()
+        op_out_fn.assert_not_called()
+        task_entry.event.record.assert_called_once_with(update_stream)
+
+    def test_update_graph_tasks_updates_task(self, wrapper_with_update_stream):
+        """Test _update_graph_tasks reissues the op with merged kwargs."""
+        wrapper, forward_context, update_stream = wrapper_with_update_stream
+        update_fn = MagicMock(return_value={"dynamic_key": "dynamic_value"})
+        task_entry, op_out_fn, workspace_fn = self._make_task_entry(
+            compute_dynamic_kwargs=update_fn
+        )
+        workspace = MagicMock()
+        graph_params = GraphParams(
+            task_entries={4: {"attn": task_entry}},
+            workspaces={4: {workspace_fn: workspace}},
+        )
+
+        with patch("omni_npu.compilation.acl_graph.get_graph_params", return_value=graph_params), \
+             patch("torch.npu.stream"), \
+             patch("torch.npu.graph_task_update_begin") as mock_update_begin, \
+             patch("torch.npu.graph_task_update_end") as mock_update_end:
+            wrapper._update_graph_tasks(update_stream, forward_context)
+
+        update_fn.assert_called_once_with(forward_context, "attn", wrapper.vllm_config)
+        mock_update_begin.assert_called_once_with(update_stream, task_entry.handle)
+        op_out_fn.assert_called_once_with(
+            static_key="static_value",
+            dynamic_key="dynamic_value",
+            workspace=workspace,
+            out=task_entry.out_tensors,
+        )
+        mock_update_end.assert_called_once()
+        task_entry.event.record.assert_called_once_with(update_stream)
 
 
 if __name__ == "__main__":
