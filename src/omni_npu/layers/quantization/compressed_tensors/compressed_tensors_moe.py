@@ -292,6 +292,14 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             self.planner.record_activation(self.moe_layer_idx, prepare_permute_result.expert_tokens, support_multi_stream=False)
 
         use_grouped_matmul_finalize_routing = (strategy == "agrs" and prepare_permute_result.row_idx_type == 1)
+        finalize_params = None
+        if use_grouped_matmul_finalize_routing and model_extra_config.operator_opt_config.moe_multi_stream_tune:
+            self.sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.sub_stream):
+                finalize_params = strategy_impl.prepare_finalize_params(
+                    layer, topk_ids, prepare_permute_result
+                )
+
         output = self.apply_experts(
             layer=layer,
             prepare_permute_result=prepare_permute_result,
@@ -299,17 +307,18 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             use_grouped_matmul_finalize_routing=use_grouped_matmul_finalize_routing
         )
 
+        if finalize_params is not None:
+            cur_stream.wait_stream(self.sub_stream)
+
         shared_output = None
         if layer.shared_experts is not None:
             self.sub_stream.wait_stream(cur_stream)
             with torch.npu.stream(self.sub_stream):
                 if layer.shared_experts.gate_up_proj.tp_size > 1:
-                    # Shared experts with TP>1 require full hidden_states;
-                    # output is all-reduced later.
                     shared_output = layer.shared_experts(hidden_states)
                 else:
                     shared_output = layer.shared_experts(x_slice)
-        
+
         if enable_prefetch:
             self.sub_stream.wait_stream(cur_stream)
             with torch.npu.stream(self.sub_stream):
@@ -322,6 +331,7 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             topk_ids,
             topk_weights,
             prepare_permute_result,
+            finalize_params=finalize_params,
         )
 
         if layer.shared_experts is not None or enable_prefetch:

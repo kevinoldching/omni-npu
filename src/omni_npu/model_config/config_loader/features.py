@@ -16,8 +16,8 @@ def apply_eager_mode_config(model_extra_config):
     """Apply eager-mode modifications to the given ModelExtraConfig.
 
     """
+    
     if model_extra_config.task_config.graph_mode == "eager_mode":
-        model_extra_config.operator_opt_config.moe_multi_stream_tune = False
         model_extra_config.operator_opt_config.enable_scmoe_multi_stream = False
         model_extra_config.operator_opt_config.enable_super_kernel = False
         model_extra_config.operator_opt_config.enable_prefetch = False

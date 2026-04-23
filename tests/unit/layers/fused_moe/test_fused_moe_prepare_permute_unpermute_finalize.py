@@ -664,3 +664,210 @@ def test_strategy_selector_non_a2_tp_dp_branches(prepare_module):
 
     assert strategy_small == "agrs"
     assert strategy_large == "all2all"
+
+
+def _cpu_arange(original_arange):
+    def wrapper(*args, **kwargs):
+        kwargs.pop("device", None)
+        return original_arange(*args, **kwargs)
+    return wrapper
+
+
+def test_prepare_finalize_params_returns_none_no_quant(prepare_module):
+    module, stubs = prepare_module
+    layer = SimpleNamespace(
+        global_num_experts=4, quant_config=None, w13_weight=torch.zeros(2, 1, 1),
+    )
+    handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    result = handler.prepare_finalize_params(
+        layer=layer,
+        topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+        agrs_prepare_permute_result=module.AGRSPreparePermuteResult(
+            hidden_states_sorted_by_experts=torch.zeros(4, 3),
+            expert_tokens=torch.tensor([2, 2], dtype=torch.int32),
+            dynamic_scale=None, row_idx_type=1,
+        ),
+    )
+    assert result is None
+
+
+def test_prepare_finalize_params_returns_none_for_row_idx_0(prepare_module):
+    module, stubs = prepare_module
+    layer = SimpleNamespace(
+        global_num_experts=4, quant_config=object(), w13_weight=torch.zeros(2, 1, 1),
+    )
+    handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    result = handler.prepare_finalize_params(
+        layer=layer,
+        topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+        agrs_prepare_permute_result=module.AGRSPreparePermuteResult(
+            hidden_states_sorted_by_experts=torch.zeros(4, 3),
+            expert_tokens=torch.tensor([2, 2], dtype=torch.int32),
+            dynamic_scale=None, row_idx_type=0,
+        ),
+    )
+    assert result is None
+
+
+def test_prepare_finalize_params_w8a8(prepare_module, monkeypatch):
+    module, stubs = prepare_module
+    monkeypatch.setattr(module.torch, "arange", _cpu_arange(torch.arange))
+    layer = SimpleNamespace(
+        global_num_experts=4, quant_config=object(), dp_size=1,
+        w2_weight_scale=torch.ones(2, 3, dtype=torch.bfloat16),
+        w2_bias=torch.zeros(2, 3, dtype=torch.bfloat16),
+        w13_weight=torch.zeros(2, 1, 1),
+    )
+    handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    handler.batch_size = 2
+    prepare_result = module.AGRSPreparePermuteResult(
+        hidden_states_sorted_by_experts=torch.zeros(4, 3),
+        expert_tokens=torch.tensor([2, 2], dtype=torch.int32),
+        dynamic_scale=torch.ones(4),
+        expanded_row_idx=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        gathered_topk_ids=torch.tensor([[0, 1], [0, 1]], dtype=torch.int32),
+        dtype=torch.float16, row_idx_type=1,
+    )
+    result = handler.prepare_finalize_params(
+        layer=layer,
+        topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+        agrs_prepare_permute_result=prepare_result,
+    )
+    assert isinstance(result, module.AGRSFinalizeParams)
+    assert result.expanded_row_idx is not None
+    assert result.row_index.dtype == torch.int64
+    assert result.batch_size == prepare_result.gathered_topk_ids.shape[0]
+    assert result.w2_bias is layer.w2_bias
+
+
+def test_prepare_finalize_params_w4a8(prepare_module, monkeypatch):
+    module, stubs = prepare_module
+    monkeypatch.setattr(module.torch, "arange", _cpu_arange(torch.arange))
+    w2_int4_scale = torch.ones(2, 3, dtype=torch.float32)
+    w2_bias = torch.zeros(2, 3)
+    layer = SimpleNamespace(
+        global_num_experts=4, quant_config=object(),
+        w2_weight_int4_scale=w2_int4_scale, w2_weight_bias=w2_bias,
+        w13_weight=torch.zeros(2, 1, 1), dp_size=1,
+    )
+    handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    handler.batch_size = 2
+    prepare_result = module.AGRSPreparePermuteResult(
+        hidden_states_sorted_by_experts=torch.zeros(4, 3),
+        expert_tokens=torch.tensor([2, 2], dtype=torch.int32),
+        dynamic_scale=torch.ones(4), row_idx_type=1,
+        expanded_row_idx=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        gathered_topk_ids=torch.tensor([[0, 1], [0, 1]], dtype=torch.int32),
+    )
+    result = handler.prepare_finalize_params(
+        layer=layer,
+        topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+        agrs_prepare_permute_result=prepare_result,
+    )
+    assert result.w2_scale is w2_int4_scale
+    assert result.w2_bias is w2_bias
+
+
+def test_unpermute_finalize_with_finalize_params(prepare_module, monkeypatch):
+    module, stubs = prepare_module
+    monkeypatch.setattr(module.torch, "arange", _cpu_arange(torch.arange))
+    stubs.torch_npu.npu_grouped_matmul_finalize_routing.return_value = torch.ones(2, 3, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        quant_config=object(), dp_size=1,
+        w2_weight=torch.ones(2, 3, 2, dtype=torch.int8),
+    )
+    handler = module.AGRSPrepPmtAndUnpmtFinal(
+        SimpleNamespace(global_num_experts=4, w13_weight=torch.zeros(2, 1, 1))
+    )
+    handler.batch_size = 2
+    finalize_params = module.AGRSFinalizeParams(
+        expanded_row_idx=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        row_index=torch.tensor([0, 0, 1, 1], dtype=torch.int64),
+        batch_size=4,
+        w2_scale=torch.ones(2, 3, dtype=torch.float32),
+        w2_bias=None,
+    )
+    prepare_result = module.AGRSPreparePermuteResult(
+        hidden_states_sorted_by_experts=torch.zeros(4, 3),
+        expert_tokens=torch.tensor([2, 2], dtype=torch.int32),
+        dynamic_scale=torch.ones(4),
+        expanded_row_idx=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        gathered_topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+        dtype=torch.float16, row_idx_type=1,
+    )
+    y = handler.unpermute_finalize(
+        layer=layer,
+        hidden_states=(torch.ones(4, 3, dtype=torch.int8), torch.ones(4)),
+        topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+        topk_weights=torch.ones(2, 2, dtype=torch.float32),
+        agrs_prepare_permute_result=prepare_result,
+        finalize_params=finalize_params,
+    )
+    assert y.dtype == torch.float16
+    kwargs = stubs.torch_npu.npu_grouped_matmul_finalize_routing.call_args.kwargs
+    assert kwargs["logit"] is not None
+    assert kwargs["row_index"] is finalize_params.row_index
+    assert kwargs["output_bs"] == 4
+    assert kwargs["scale"] is finalize_params.w2_scale
+
+
+def test_unpermute_finalize_serial_prefill_gmmfr_float_cast(prepare_module, monkeypatch):
+    """Serial fallback path with prefill_grouped_matmul_finalize_routing casts sorted_topk_weight to float."""
+    module, stubs = prepare_module
+    monkeypatch.setattr(module.torch, "arange", _cpu_arange(torch.arange))
+
+    # Enable prefill GMMFR config
+    module.model_extra_config = SimpleNamespace(
+        operator_opt_config=SimpleNamespace(
+            decode_moe_dispatch_combine=False,
+            prefill_grouped_matmul_finalize_routing=True,
+        )
+    )
+
+    layer = SimpleNamespace(
+        global_num_experts=4,
+        quant_config=object(),
+        dp_size=1,
+        w2_weight=torch.ones(2, 3, 2, dtype=torch.int8),
+        w2_weight_scale=torch.ones(2, 3, dtype=torch.bfloat16),
+        w2_bias=torch.zeros(2, 3, dtype=torch.bfloat16),
+    )
+    stubs.torch_npu.npu_grouped_matmul_finalize_routing.return_value = torch.ones(2, 3, dtype=torch.bfloat16)
+
+    handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    handler.batch_size = 2
+
+    prepare_result = module.AGRSPreparePermuteResult(
+        hidden_states_sorted_by_experts=torch.zeros(4, 3),
+        expert_tokens=torch.tensor([2, 2], dtype=torch.int32),
+        dynamic_scale=torch.ones(4),
+        expert_range=[0, 4],
+        expanded_row_idx=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        gathered_topk_ids=torch.tensor([[0, 1], [0, 1]], dtype=torch.int32),
+        dtype=torch.float16,
+        row_idx_type=1,
+    )
+    hidden_states = (
+        torch.ones(4, 3, dtype=torch.int8),
+        torch.tensor([1.0, 1.1, 1.0, 1.1], dtype=torch.float32),
+    )
+    # Call without finalize_params -> serial fallback path
+    y = handler.unpermute_finalize(
+        layer=SimpleNamespace(
+            quant_config=object(),
+            w2_weight=torch.ones(2, 3, 2, dtype=torch.int8),
+            w2_weight_scale=torch.ones(2, 3, dtype=torch.bfloat16),
+            w2_bias=torch.zeros(2, 3, dtype=torch.bfloat16),
+            dp_size=1,
+        ),
+        hidden_states=hidden_states,
+        topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+        topk_weights=torch.ones(2, 2, dtype=torch.float32),
+        agrs_prepare_permute_result=prepare_result,
+        finalize_params=None,
+    )
+
+    assert y.dtype == torch.float16
+    kwargs = stubs.torch_npu.npu_grouped_matmul_finalize_routing.call_args.kwargs
+    # sorted_topk_weight should be float32 due to .float() cast
+    assert kwargs["logit"].dtype == torch.float32

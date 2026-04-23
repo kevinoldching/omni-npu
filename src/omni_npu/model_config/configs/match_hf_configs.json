@@ -275,7 +275,7 @@
         "n_shared_experts": 1,
         "moe_intermediate_size": 1024
     },
-    "minimax-m2.5": {
+    "minimax_m2": {
         "model_type": "minimax_m2",
         "hidden_size": 3072,
         "num_attention_heads": 48,

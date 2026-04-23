@@ -64,6 +64,16 @@ class AGRSPreparePermuteResult(PreparePermuteResult):
     row_idx_type: Optional[int] = 0
 
 
+@dataclass
+class AGRSFinalizeParams:
+    """Pre-computed params for grouped_matmul_finalize_routing."""
+    expanded_row_idx: torch.Tensor
+    row_index: torch.Tensor
+    batch_size: int
+    w2_scale: torch.Tensor
+    w2_bias: Optional[torch.Tensor]
+
+
 class FusedMoEPreparePermuteAndUnpermuteFinalize(ABC):
     def __init__(self, layer):
         self.num_experts = layer.global_num_experts
@@ -217,7 +227,7 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         else:
             attn_metadata = get_forward_context().attn_metadata
             is_prefill = attn_metadata is None or attn_metadata[next(iter(attn_metadata))].num_prefills > 0
-            if self.is_a2_device and not is_prefill:
+            if self.is_a2_device and (not is_prefill or model_extra_config.operator_opt_config.prefill_grouped_matmul_finalize_routing):
                 row_idx_type = 1
             moe_quant_config = getattr(layer.quant_method, "moe_quant_config", None)
             if moe_quant_config and moe_quant_config.use_hifloat8_w8a8:
@@ -259,6 +269,48 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
             row_idx_type=row_idx_type
         )
 
+    def prepare_finalize_params(
+        self,
+        layer: torch.nn.Module,
+        topk_ids: torch.Tensor,
+        agrs_prepare_permute_result: AGRSPreparePermuteResult,
+    ) -> Optional[AGRSFinalizeParams]:
+        """Pre-compute finalize routing params on a separate stream."""
+        if layer.quant_config is None:
+            return None
+        if agrs_prepare_permute_result.row_idx_type != 1:
+            return None
+
+        expanded_row_idx = agrs_prepare_permute_result.expanded_row_idx
+        gathered_topk_ids = agrs_prepare_permute_result.gathered_topk_ids
+        expert_tokens = agrs_prepare_permute_result.expert_tokens
+
+        batch_size = gathered_topk_ids.shape[0]
+        range1 = torch.arange(0, expanded_row_idx.shape[0], dtype=torch.int32, device="npu")
+        range2 = range1 * GROUPED_FINALIZE_ROW_INDEX_STRIDE
+        mask = (range1 >= torch.sum(expert_tokens)).to(torch.int32)
+        expanded_row_idx += range2 * mask
+        expanded_row_idx = expanded_row_idx % expanded_row_idx.shape[0]
+        expanded_row_idx = torch.clamp(expanded_row_idx, min=0, max=expanded_row_idx.shape[0] - 1)
+        row_index = expanded_row_idx // gathered_topk_ids.shape[-1]
+        row_index = row_index.to(torch.int64)
+
+        is_w4a8 = hasattr(layer, "w2_weight_int4_scale")
+        if is_w4a8:
+            w2_scale = layer.w2_weight_int4_scale
+            w2_bias = layer.w2_weight_bias
+        else:
+            w2_scale = layer.w2_weight_scale.to(torch.float)
+            w2_bias = layer.w2_bias if hasattr(layer, "w2_bias") else None
+
+        return AGRSFinalizeParams(
+            expanded_row_idx=expanded_row_idx,
+            row_index=row_index,
+            batch_size=batch_size,
+            w2_scale=w2_scale,
+            w2_bias=w2_bias,
+        )
+
     def unpermute_finalize(
         self,
         layer: torch.nn.Module,
@@ -266,6 +318,7 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         agrs_prepare_permute_result: AGRSPreparePermuteResult,
+        finalize_params: Optional[AGRSFinalizeParams] = None,
     ) -> torch.Tensor:
         expanded_row_idx = agrs_prepare_permute_result.expanded_row_idx
         gathered_topk_ids = agrs_prepare_permute_result.gathered_topk_ids
@@ -276,7 +329,25 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
 
         if layer.quant_config is not None:
             # TODO wjc: 1.hif8 gmmfr adaption 2. add share_experts_output.
-            if row_idx_type == 1:
+            if row_idx_type == 1 and finalize_params is not None:
+                x, pertoken_scale = hidden_states
+                sorted_topk_weight = torch.index_select(
+                    gathered_topk_weights.reshape(-1), 0, finalize_params.expanded_row_idx
+                ).float()
+                y = torch_npu.npu_grouped_matmul_finalize_routing(
+                    x, layer.w2_weight, expert_tokens,
+                    scale=finalize_params.w2_scale,
+                    bias=finalize_params.w2_bias,
+                    pertoken_scale=pertoken_scale,
+                    shared_input=None,
+                    logit=sorted_topk_weight,
+                    row_index=finalize_params.row_index,
+                    output_bs=finalize_params.batch_size,
+                    shared_input_weight=1.0,
+                    group_list_type=1,
+                    shared_input_offset=0
+                ).to(agrs_prepare_permute_result.dtype)
+            elif row_idx_type == 1:
                 x, pertoken_scale = hidden_states
                 batch_size = gathered_topk_ids.shape[0]
                 range1 = torch.arange(0, expanded_row_idx.shape[0], dtype=torch.int32, device="npu")
@@ -286,6 +357,8 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
                 expanded_row_idx = expanded_row_idx % expanded_row_idx.shape[0]
                 expanded_row_idx = torch.clamp(expanded_row_idx, min=0, max=expanded_row_idx.shape[0] - 1)
                 sorted_topk_weight = torch.index_select(gathered_topk_weights.reshape(-1), 0, expanded_row_idx)
+                if model_extra_config.operator_opt_config.prefill_grouped_matmul_finalize_routing:
+                    sorted_topk_weight = sorted_topk_weight.float()
                 row_index = expanded_row_idx // gathered_topk_ids.shape[-1]
                 row_index = row_index.to(torch.int64)
 

@@ -44,8 +44,14 @@ class DummyNPUFusedMoEMethodBase:
         return strategy_impl.prepare_permute(layer, x, topk_ids)
 
     def apply_unpermute_finalize(
-        self, strategy_impl, layer, hidden_states, topk_ids, topk_weights, result
+        self, strategy_impl, layer, hidden_states, topk_ids, topk_weights, result,
+        finalize_params=None,
     ):
+        if finalize_params is not None:
+            return strategy_impl.unpermute_finalize(
+                layer, hidden_states, topk_ids, topk_weights, result,
+                finalize_params=finalize_params,
+            )
         return strategy_impl.unpermute_finalize(
             layer, hidden_states, topk_ids, topk_weights, result
         )
@@ -67,15 +73,24 @@ class DummyPreparePermuteResult:
         self.row_idx_type = row_idx_type
 
 
+class DummyFinalizeParams:
+    """Dummy finalize params for testing multi-stream path."""
+    pass
+
+
 class DummyStrategyImpl:
-    def __init__(self, prepare_result, final_output=None):
+    def __init__(self, prepare_result, final_output=None, finalize_params=None):
         self._prepare_result = prepare_result
         self._final_output = final_output
+        self._finalize_params = finalize_params
 
     def prepare_permute(self, layer, x, topk_ids):
         return self._prepare_result
 
-    def unpermute_finalize(self, layer, hidden_states, topk_ids, topk_weights, result):
+    def prepare_finalize_params(self, layer, topk_ids, result):
+        return self._finalize_params
+
+    def unpermute_finalize(self, layer, hidden_states, topk_ids, topk_weights, result, finalize_params=None):
         if self._final_output is None:
             return hidden_states
         return self._final_output
@@ -1005,3 +1020,78 @@ def test_w4a8_apply_experts_finalize_routing_returns_intermediate(compressed_moe
     assert result[1] is swiglu_scale
     # w2 matmul should NOT be called (only gate_up matmul)
     assert torch_npu.npu_grouped_matmul.call_count == 1
+
+
+def test_apply_multistream_finalize_with_moe_multi_stream_tune(compressed_moe_module, monkeypatch):
+    """When moe_multi_stream_tune=True and agrs+decode, multi-stream finalize path is used."""
+    layer = MockMoELayer(use_ep=True)
+    layer.quant_config = object()
+    finalize_params = DummyFinalizeParams()
+    method = _make_method(compressed_moe_module, layer)
+    method.select_communication_strategy = lambda n: (
+        "agrs",
+        DummyStrategyImpl(
+            _make_prepare_result(dynamic_scale=torch.ones(3), row_idx_type=1),
+            final_output=torch.full((3, 4), 4.0),
+            finalize_params=finalize_params,
+        ),
+    )
+    method.apply_experts = MagicMock(
+        return_value=(torch.ones(3, 3, dtype=torch.int8), torch.ones(3))
+    )
+
+    # Enable moe_multi_stream_tune
+    compressed_moe_module.model_extra_config.operator_opt_config.moe_multi_stream_tune = True
+
+    output = method.apply(
+        layer=MockMoELayer(use_ep=True),
+        hidden_states=torch.randn(3, 4, dtype=torch.bfloat16),
+        router_logits=torch.randn(3, 2, dtype=torch.float32),
+        top_k=1,
+        renormalize=False,
+    )
+
+    # Verify multi-stream path was taken
+    assert method.apply_experts.call_count == 1
+    assert torch.equal(output, torch.full((3, 4), 4.0))
+
+    # Reset
+    compressed_moe_module.model_extra_config.operator_opt_config.moe_multi_stream_tune = False
+
+
+def test_apply_multistream_with_shared_experts(compressed_moe_module, monkeypatch):
+    """Multi-stream finalize + shared_experts: verify sync before shared_experts."""
+    layer = MockMoELayer(use_ep=True)
+    finalize_params = DummyFinalizeParams()
+    layer.quant_config = object()
+
+    shared = MagicMock(return_value=torch.full((3, 4), 6.0))
+    shared.gate_up_proj = SimpleNamespace(tp_size=1)
+    layer.shared_experts = shared
+
+    method = _make_method(compressed_moe_module, layer)
+    method.select_communication_strategy = lambda n: (
+        "agrs",
+        DummyStrategyImpl(
+            _make_prepare_result(dynamic_scale=torch.ones(3), row_idx_type=1),
+            final_output=torch.full((3, 4), 4.0),
+            finalize_params=finalize_params,
+        ),
+    )
+    method.apply_experts = MagicMock(return_value=torch.full((3, 4), 3.0))
+
+    compressed_moe_module.model_extra_config.operator_opt_config.moe_multi_stream_tune = True
+
+    hidden_states = torch.randn(3, 4, dtype=torch.bfloat16)
+    output = method.apply(
+        layer=layer,
+        hidden_states=hidden_states,
+        router_logits=torch.randn(3, 2, dtype=torch.float32),
+        top_k=1,
+        renormalize=False,
+    )
+
+    assert shared.call_count == 1
+    assert isinstance(output, tuple)
+
+    compressed_moe_module.model_extra_config.operator_opt_config.moe_multi_stream_tune = False

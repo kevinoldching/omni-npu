@@ -1,0 +1,7 @@
+{
+    "model_parallel_config": {},
+    "operator_optimization_config": {
+        "moe_multi_stream_tune": true,
+        "prefill_grouped_matmul_finalize_routing": true
+    }
+}

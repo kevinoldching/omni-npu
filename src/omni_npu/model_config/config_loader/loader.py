@@ -115,6 +115,7 @@ class ModelOperatorOptConfig:
     gmm_nz: bool = True
     moe_multi_stream_tune: bool = False
     unquant_bmm_nz: bool = True
+    prefill_grouped_matmul_finalize_routing: bool = False
     decode_moe_dispatch_combine: bool = False
     enable_super_kernel: bool = False
     enable_mlaprolog: bool = False

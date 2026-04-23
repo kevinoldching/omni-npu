@@ -44,9 +44,15 @@ class NPUFusedMoEMethodBase(ABC):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         prepare_permute_result: PreparePermuteResult,
+        finalize_params=None,
     ):
+        if finalize_params is not None:
+            return prepare_permute_and_unpermute_finalize.unpermute_finalize(
+                layer, hidden_states, topk_ids, topk_weights, prepare_permute_result,
+                finalize_params=finalize_params,
+            )
         return prepare_permute_and_unpermute_finalize.unpermute_finalize(
-            layer, hidden_states, topk_ids, topk_weights, prepare_permute_result
+            layer, hidden_states, topk_ids, topk_weights, prepare_permute_result,
         )
 
     @abstractmethod
