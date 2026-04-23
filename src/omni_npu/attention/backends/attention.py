@@ -40,6 +40,7 @@ from omni_npu.compilation.utils import (
 
 from omni_npu.attention.backends.utils import register_attention_backend
 from omni_npu.model_config.config_loader.loader import model_extra_config
+from omni_npu.plugin_decorators import attn_decorator
 
 NZ_DIM = 16
 VLLM_NPU_ATTN = "VLLM_NPU_ATTN"
@@ -239,6 +240,7 @@ class NPUAttentionBackendImpl(AttentionImpl[NPUMetadata]):
         self.sparse_mode = 4 if sliding_window else 3
         self.sink_len = sink_len
 
+    @attn_decorator(type='gqa')
     def forward(
         self,
         layer: AttentionLayer,

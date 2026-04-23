@@ -22,7 +22,7 @@ from vllm.model_executor.custom_op import CustomOp
 from omni_npu.attention.backends.mome import NPUPanguMomeBackend, NPUMomeAttentionMetadata
 from omni_npu.layers.mome.mome_rl import ColumnParallelMOMERL
 from omni_npu.v1.utils import on_ascend950
-from omni_npu.plugin_decorators import mome_attn_decorator
+from omni_npu.plugin_decorators import attn_decorator
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 
 
@@ -280,7 +280,7 @@ class NPUMoMEPatch(VLLMPatch):
                 is_prefill=is_prefill,
             )
 
-        @mome_attn_decorator
+        @attn_decorator(type='mome')
         def apply_mome_conv(
             self,
             x: torch.Tensor,

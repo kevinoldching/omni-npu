@@ -49,7 +49,7 @@ except ImportError:
 from omni_npu.attention.backends.mla import NPUMLAImpl, NPUMLAMetadata
 from omni_npu.model_config.config_loader.loader import model_extra_config
 from omni_npu.attention.backends.utils import cache_fit_shape, SPManager
-from omni_npu.plugin_decorators import mla_attn_decorator
+from omni_npu.plugin_decorators import attn_decorator
 from omni_npu.compilation.utils import (
     capture_graph_task,
     OP_FIA_V1,
@@ -573,7 +573,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             offset += seg_len
         return result
 
-    @mla_attn_decorator
+    @attn_decorator(type='mla')
     def _apply_attention(self,
         q_nope: torch.Tensor,             # [T, N, kv_lora_rank]
         q_pe: torch.Tensor,               # [T, N, qk_rope_head_dim]

@@ -16,6 +16,7 @@ from omni_npu.plugin_decorators import (
     load_model_decorator,
     init_config_decorator,
     prepare_inputs_decorator,
+    attn_decorator,
 )
 
 
@@ -740,6 +741,194 @@ class TestCachedEntryPoints:
         assert call_count[0] == 1
 
         _cached_eps.clear()
+
+
+class TestAttnDecorator:
+    """Tests for the unified attn_decorator function."""
+
+    def setup_method(self):
+        """Clear cached entry points before each test."""
+        _cached_eps.clear()
+
+    def test_attn_decorator_creates_correct_entry_point_group(self, monkeypatch):
+        """Test that attn_decorator constructs the correct entry point group from type."""
+        mock_plugin = Mock()
+        mock_plugin.pre_attn = Mock()
+        mock_plugin.post_attn = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "test_plugin"
+
+        captured_groups = []
+
+        def mock_entry_points(group):
+            captured_groups.append(group)
+            if group == "omni.test_type_attn_decorators":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = attn_decorator(type='test_type')
+
+        @decorator
+        def test_func():
+            return "result"
+
+        test_func()
+
+        # Verify the entry point group was constructed correctly
+        assert "omni.test_type_attn_decorators" in captured_groups
+        mock_plugin.pre_attn.assert_called_once()
+        mock_plugin.post_attn.assert_called_once()
+
+    def test_attn_decorator_with_dsa_type(self, monkeypatch):
+        """Test attn_decorator with type='dsa'."""
+        mock_plugin = Mock()
+        mock_plugin.pre_attn = Mock()
+        mock_plugin.post_attn = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "dsa_plugin"
+
+        def mock_entry_points(group):
+            if group == "omni.dsa_attn_decorators":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = attn_decorator(type='dsa')
+
+        @decorator
+        def _apply_attention(arg1, kwarg1=None):
+            return "attention_result"
+
+        result = _apply_attention("input", kwarg1="value")
+
+        assert result == "attention_result"
+        mock_plugin.pre_attn.assert_called_once_with("input", kwarg1="value")
+        mock_plugin.post_attn.assert_called_once()
+
+    def test_attn_decorator_with_mla_type(self, monkeypatch):
+        """Test attn_decorator with type='mla'."""
+        mock_plugin = Mock()
+        mock_plugin.pre_attn = Mock()
+        mock_plugin.post_attn = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "mla_plugin"
+
+        def mock_entry_points(group):
+            if group == "omni.mla_attn_decorators":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = attn_decorator(type='mla')
+
+        @decorator
+        def _apply_attention(self, q, k, v):
+            return "mla_result"
+
+        result = _apply_attention("self", "q", "k", "v")
+
+        assert result == "mla_result"
+        mock_plugin.pre_attn.assert_called_once_with("self", "q", "k", "v")
+
+    def test_attn_decorator_with_mome_type(self, monkeypatch):
+        """Test attn_decorator with type='mome'."""
+        mock_plugin = Mock()
+        mock_plugin.pre_attn = Mock()
+        mock_plugin.post_attn = Mock()
+
+        mock_ep = Mock()
+        mock_ep.load = Mock(return_value=lambda: mock_plugin)
+        mock_ep.name = "mome_plugin"
+
+        def mock_entry_points(group):
+            if group == "omni.mome_attn_decorators":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = attn_decorator(type='mome')
+
+        @decorator
+        def apply_mome_conv(x):
+            return "mome_result"
+
+        result = apply_mome_conv("input")
+
+        assert result == "mome_result"
+        mock_plugin.pre_attn.assert_called_once_with("input")
+        mock_plugin.post_attn.assert_called_once()
+
+    def test_attn_decorator_no_plugins_registered(self, monkeypatch):
+        """Test attn_decorator when no plugins are registered for the type."""
+        def mock_entry_points(group):
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        decorator = attn_decorator(type='unknown')
+
+        @decorator
+        def test_func(x):
+            return x * 2
+
+        result = test_func(5)
+        assert result == 10
+
+    def test_attn_decorator_failed_to_load_plugin(self, monkeypatch):
+        """Test attn_decorator handles plugin loading failure gracefully."""
+        mock_ep = Mock()
+        mock_ep.load = Mock(side_effect=ImportError("Plugin not found"))
+        mock_ep.name = "failing_plugin"
+
+        def mock_entry_points(group):
+            if group == "omni.fail_attn_decorators":
+                return [mock_ep]
+            return []
+
+        monkeypatch.setattr(
+            "omni_npu.plugin_decorators.entry_points",
+            mock_entry_points
+        )
+
+        mock_logger = Mock()
+        monkeypatch.setattr("omni_npu.plugin_decorators.logger", mock_logger)
+
+        decorator = attn_decorator(type='fail')
+
+        @decorator
+        def test_func():
+            return "done"
+
+        result = test_func()
+
+        assert result == "done"
+        mock_logger.warning.assert_called()
 
 
 if __name__ == "__main__":

@@ -159,23 +159,35 @@ prepare_inputs_decorator = create_plugin_decorator(
     post_method="post_prepare_inputs"
 )
 
-dsa_attn_decorator = create_plugin_decorator(
-    entry_point_group="omni.dsa_attn_decorators",
-    pre_method="pre_attn",
-    post_method="post_attn"
-)
+def attn_decorator(type: str):
+    """
+    Unified attention decorator factory.
 
-mla_attn_decorator = create_plugin_decorator(
-    entry_point_group="omni.mla_attn_decorators",
-    pre_method="pre_attn",
-    post_method="post_attn"
-)
+    This decorator provides a unified interface for all attention types,
+    allowing plugins to hook into pre_attn and post_attn phases.
 
-mome_attn_decorator = create_plugin_decorator(
-    entry_point_group="omni.mome_attn_decorators",
-    pre_method="pre_attn",
-    post_method="post_attn"
-)
+    Args:
+        type: Attention type, e.g., 'dsa', 'mla', 'mome', 'compress_mqa', 'mqa'
+
+    Returns:
+        A decorator that applies plugin pre/post hooks for the specified attention type
+
+    Example:
+        @attn_decorator(type='dsa')
+        def _apply_attention(...): ...
+
+    The decorator will look for entry points in the group "omni.{type}_attn_decorators"
+    and call pre_attn/post_attn methods on the loaded plugin classes.
+    """
+    entry_point_group = f"omni.{type}_attn_decorators"
+
+    return create_plugin_decorator(
+        entry_point_group=entry_point_group,
+        pre_method="pre_attn",
+        post_method="post_attn"
+    )
+
+
 
 post_model_forward_decorator = create_plugin_decorator(
     entry_point_group="omni.model_forward_decorators",

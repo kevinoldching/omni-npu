@@ -47,7 +47,7 @@ from omni_npu.attention.backends.utils import (
     SPManager,
     DummySPManager,
 )
-from omni_npu.plugin_decorators import dsa_attn_decorator
+from omni_npu.plugin_decorators import attn_decorator
 from omni_npu.model_config.config_loader.loader import model_extra_config
 from omni_npu.v1.layers.utils import yarn_get_mscale, calculate_page_size_padded
 from omni_npu.v1.layers.linear import (
@@ -645,7 +645,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             k_pe = k_pe.view(-1, 1, R)
             return nope_cache, rope_cache, k_nope, k_pe
 
-    @dsa_attn_decorator
+    @attn_decorator(type='dsa')
     def _apply_attention( # absorb
         self,
         q_nope: torch.Tensor, # [T, N, D]
