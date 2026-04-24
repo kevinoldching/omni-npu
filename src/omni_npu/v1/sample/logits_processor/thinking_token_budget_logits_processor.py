@@ -14,28 +14,25 @@ from vllm.v1.sample.logits_processor.interface import (
     MoveDirectionality,
 )
 
-
 class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
     """Limits the number of tokens allowed inside a 'thinking' section."""
 
     def __init__(
-            self, vllm_config: VllmConfig, device: torch.device, is_pin_memory: bool
+        self, vllm_config: "VllmConfig", device: torch.device, is_pin_memory: bool
     ):
-        reasoning_config = getattr(vllm_config, "reasoning_config", None)
+        reasoning_config = vllm_config.reasoning_config
         max_num_reqs = vllm_config.scheduler_config.max_num_seqs
 
         # Check if thinking is enabled
-        self.is_enabled = (
-                reasoning_config is not None and reasoning_config.is_thinking_enabled
-        )
+        self.is_enabled = reasoning_config is not None
+        logger.info(f"Reasoning config: {reasoning_config}")
         if self.is_enabled:
-            logger.info("ThinkingTokenBudgetLogitsProcessor enable.")
+            logger.info(f"ThinkingTokenBudgetLogitsProcessor enable.")
 
         self.think_start_token_ids = getattr(
             reasoning_config, "think_start_token_ids", []
         )
         self.think_end_token_ids = getattr(reasoning_config, "think_end_token_ids", [])
-        self.thinking_token_budget = getattr(reasoning_config, "thinking_token_budget", 0)
 
         self.pin_memory = is_pin_memory
         self.device = device
@@ -63,6 +60,7 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
     def _find_last_sequence_index(target_list: list[int], token_ids: list[int]) -> int:
         """
         Returns the index of the last occurrence of token_ids in target_list.
+
         Args:
           target_list (list[int]): The list of token IDs.
           token_ids (list[int]): The sequence of token IDs to find.
@@ -70,15 +68,17 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
         if not token_ids:
             return -1
         for i in range(len(target_list) - len(token_ids), -1, -1):
-            if target_list[i: i + len(token_ids)] == token_ids:
+            if target_list[i : i + len(token_ids)] == token_ids:
                 return i
         return -1
 
     def _init_state_entry(
-            self, prompt_tok_ids: list[int] | None, thinking_token_budget: int
+        self, prompt_tok_ids: list[int] | None, thinking_token_budget: int
     ) -> dict[str, Any]:
         """Initializes the tracking state for a given sequence index."""
         if prompt_tok_ids is None:
+            last_start = -1
+            last_end = -1
             in_think = False
             think_count = 0
         else:
@@ -91,7 +91,7 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
             in_think = last_start > last_end
             if in_think:
                 think_count = len(prompt_tok_ids) - (
-                        last_start + len(self.think_start_token_ids)
+                    last_start + len(self.think_start_token_ids)
                 )
             else:
                 think_count = 0
@@ -111,8 +111,10 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
 
     def _update_think_state(self, state: dict[str, Any]):
         """Updates the state based on newly generated output tokens."""
+        logger.info(f"ThinkingTokenBudgetLogitsProcessor update state: {state}")
         if not state.get("in_end", False) and state.get("check_count_down", 0) > 0:
             state["check_count_down"] -= 1
+            return
 
         output = state.get("output_tok_ids", [])
         if not output:
@@ -178,14 +180,14 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
                 remaining_budget = max(
                     0, state["thinking_token_budget"] - state["think_count"]
                 )
-                state["check_count_down"] = remaining_budget
+                state["check_count_down"] = max(0, remaining_budget - 1)
             else:
                 state["check_count_down"] = state["thinking_token_budget"]
 
             # Check if need to transition to end mode
             if (
-                    state["in_think"]
-                    and state["think_count"] >= state["thinking_token_budget"]
+                state["in_think"]
+                and state["think_count"] >= state["thinking_token_budget"]
             ):
                 state["in_think"] = False
                 state["in_end"] = True
@@ -213,10 +215,10 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
         if not self.is_enabled:
             return
         if batch_update:
-            for index, sample_params, prompt_tok_ids, output_tok_ids in batch_update.added:
+            for index, params, prompt_tok_ids, output_tok_ids in batch_update.added:
                 thinking_token_budget = None
-                if hasattr(sample_params, 'extra_args') and sample_params.extra_args:
-                    thinking_token_budget = sample_params.extra_args.get("thinking_token_budget")
+                if hasattr(params, 'extra_args') and params.extra_args:
+                    thinking_token_budget = params.extra_args.get("thinking_token_budget")
 
                 if thinking_token_budget is not None:
                     self._state[index] = self._init_state_entry(
@@ -232,13 +234,16 @@ class ThinkingTokenBudgetLogitsProcessor(LogitsProcessor):
 
             for i1, i2, direction in batch_update.moved:
                 if direction == MoveDirectionality.SWAP:
-                    state1 = self._state.get(i1, {})
-                    state2 = self._state.get(i2, {})
-                    if state1 or state2:
-                        self._state[i1] = state2
+                    state1 = self._state.pop(i1, None)
+                    state2 = self._state.pop(i2, None)
+                    if state1 is not None:
                         self._state[i2] = state1
+                    if state2 is not None:
+                        self._state[i1] = state2
                 else:
-                    self._state[i2] = self._state.pop(i1, {})
+                    state = self._state.pop(i1, None)
+                    if state is not None:
+                        self._state[i2] = state
 
         for state in self._state.values():
             self._update_think_state(state)

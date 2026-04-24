@@ -1,84 +1,99 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+
 
 import argparse
-import dataclasses
 import json
-from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:
-    pass
-else:
-    UsageContext = Any
-# Backward compatibility for OpenAI client versions
-try:  # For older openai versions (< 1.100.0)
-    from openai.types.responses import ResponseTextConfig
-except ImportError:  # For newer openai versions (>= 1.100.0)
-    from openai.types.responses import ResponseFormatTextConfig as ResponseTextConfig
-from omni_npu.v1.config import ReasoningConfig
-from omni_npu.vllm_patches.core import VLLMPatch, register_patch
-
-from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm import EngineArgs
+from vllm import EngineArgs, SamplingParams
+from vllm.config import VllmConfig
 from vllm.entrypoints.openai.protocol import ChatCompletionRequest
 from vllm.logger import logger
-from vllm.config import VllmConfig
-from vllm import SamplingParams
 
-"""
-Passing args reasoning_config  
-"""
+from omni_npu.v1.config import ReasoningConfig
+from omni_npu.v1.sample.logits_processor import ThinkingTokenBudgetLogitsProcessor
+from omni_npu.vllm_patches.core import VLLMPatch, register_patch
+from omni_npu.vllm_patches.patches.common.patch_args_utils import (
+    EngineArgsPatch as _EngineArgsPatchUpstream,
+    VllmConfigPatch as _VllmConfigPatchUpstream,
+)
+
+# 在覆盖已注册的「EngineArgsPatch」之前，从 patch_args_utils 保存上游实现。
+# add_cli_args / create_engine_config 为「静态/实例」形态，直接引用即可。
+# from_cli_args 为 classmethod：若写 _EngineArgsPatchUpstream.from_cli_args（绑定方法），
+# 再调用时 cls 会固定为上游类；此处取 .__func__ 得到裸函数，在子类中可写成
+# _orig_ea_from_cli_args(cls, args)，使 cls 为本次调用的类（如 EngineArgs），
+# 与 patch_args_utils 里 _original_from_cli_args(cls, args) 的传递方式一致。
+_orig_ea_add_cli_args = _EngineArgsPatchUpstream.add_cli_args
+_orig_ea_from_cli_args = _EngineArgsPatchUpstream.from_cli_args.__func__
+_orig_ea_create_engine_config = _EngineArgsPatchUpstream.create_engine_config
+
+
+def _relay_patch_attrs(
+        dst_cls: type,
+        src_cls: type,
+        *,
+        exclude: tuple[str, ...] = (),
+) -> None:
+    """从上游 patch 类把指定属性复用到本模块的 patch 类上。"""
+    for name in src_cls._attr_names_to_apply:
+        if name in exclude:
+            continue
+        if name in src_cls.__dict__:
+            setattr(dst_cls, name, src_cls.__dict__[name])
+
+
+# ---------------------------------------------------------------------------
+# Relay-patch: VllmConfig — upstream fields + ``reasoning_config``.
+# ---------------------------------------------------------------------------
 
 
 @register_patch("VllmConfigPatch", VllmConfig)
 class VllmConfigPatch(VLLMPatch):
-    """
-    Patch to VllmConfig to support reasoning model configurations.
-    """
-    _attr_names_to_apply = ['reasoning_config']
+    """Relay ``patch_args_utils.VllmConfigPatch`` and add ``reasoning_config``."""
 
+    _attr_names_to_apply = list(_VllmConfigPatchUpstream._attr_names_to_apply) + [
+        "reasoning_config",
+    ]
     reasoning_config: ReasoningConfig | None = None
 
 
-_original_add_cli_args = EngineArgs.add_cli_args
+_relay_patch_attrs(VllmConfigPatch, _VllmConfigPatchUpstream)
+
+
+# ---------------------------------------------------------------------------
+# Relay-patch: EngineArgs — upstream methods + reasoning.
+# ---------------------------------------------------------------------------
 
 
 @register_patch("EngineArgsPatch", EngineArgs)
 class EngineArgsPatch(VLLMPatch):
-    """
-    Patch to EngineArgs to support reasoning-related CLI arguments.
-    """
+    """Relay ``patch_args_utils.EngineArgsPatch`` and add reasoning CLI / config."""
 
-    _attr_names_to_apply = ['reasoning_config', 'add_cli_args', 'from_cli_args']
-
+    _attr_names_to_apply = list(_EngineArgsPatchUpstream._attr_names_to_apply) + [
+        "reasoning_config",
+    ]
     reasoning_config: ReasoningConfig | None = None
 
     @staticmethod
-    def add_cli_args(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
-        """Shared CLI arguments for vLLM engine."""
-        parser: FlexibleArgumentParser = _original_add_cli_args(parser)
-        # adapter reasoning_config
+    def add_cli_args(parser):
+        parser = _orig_ea_add_cli_args(parser)
+        # Adapter group for reasoning_config, kept independent of upstream groups.
         vllm_group = parser.add_argument_group(
             title="VllmConfig",
             description=VllmConfig.__doc__,
         )
-        vllm_group.add_argument("--reasoning-config", **ReasoningConfig.as_argparse_dict())
+        vllm_group.add_argument(
+            "--reasoning-config",
+            **ReasoningConfig.as_argparse_dict(),
+        )
         return parser
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace):
-        attrs = [attr.name for attr in dataclasses.fields(cls)]
+        instance = _orig_ea_from_cli_args(cls, args)
 
-        engine_args_dict = {
-            attr: getattr(args, attr)
-            for attr in attrs if hasattr(args, attr)
-        }
-
-        instance = cls(**engine_args_dict)
-
-        # adapter reasoning_config
-        reasoning_config_var = "reasoning_config"
-        raw_reasoning = getattr(args, reasoning_config_var, None)
+        raw_reasoning = getattr(args, "reasoning_config", None)
         if raw_reasoning:
             try:
                 if isinstance(raw_reasoning, str):
@@ -86,11 +101,39 @@ class EngineArgsPatch(VLLMPatch):
                     instance.reasoning_config = ReasoningConfig(**config_dict)
                 else:
                     instance.reasoning_config = raw_reasoning
-            except Exception as exception:
-                logger.error(f"Error parsing {reasoning_config_var}: {exception}")
+            except Exception as exc:  # noqa: BLE001 - surface any parse failure
+                logger.error("Error parsing reasoning_config: %s", exc)
                 instance.reasoning_config = None
         return instance
 
+    def create_engine_config(
+            self,
+            usage_context=None,
+            headless: bool = False,
+    ) -> VllmConfig:
+        vllm_config = _orig_ea_create_engine_config(
+            self, usage_context, headless
+        )
+
+        reasoning_config = getattr(self, "reasoning_config", None)
+        if reasoning_config is not None and vllm_config.model_config is not None:
+            reasoning_config.initialize_token_ids(vllm_config.model_config)
+            vllm_config.reasoning_config = reasoning_config
+
+            if getattr(reasoning_config, "is_thinking_enabled", False):
+                model_config = vllm_config.model_config
+                existing = list(model_config.logits_processors or [])
+                if ThinkingTokenBudgetLogitsProcessor not in existing:
+                    existing.append(ThinkingTokenBudgetLogitsProcessor)
+                    model_config.logits_processors = existing
+        return vllm_config
+
+
+_relay_patch_attrs(
+    EngineArgsPatch,
+    _EngineArgsPatchUpstream,
+    exclude=("add_cli_args", "from_cli_args", "create_engine_config"),
+)
 
 """
 Passing args thinking_token_budget  
@@ -157,7 +200,6 @@ class SamplingParamsPatch(VLLMPatch):
 Adding LogitsProcessors to BUILTIN_LOGITS_PROCESSORS
 """
 import vllm.v1.sample.logits_processor as lp_module
-from omni_npu.v1.sample.logits_processor import ThinkingTokenBudgetLogitsProcessor
 
 if ThinkingTokenBudgetLogitsProcessor not in lp_module.BUILTIN_LOGITS_PROCESSORS:
     lp_module.BUILTIN_LOGITS_PROCESSORS.append(ThinkingTokenBudgetLogitsProcessor)
