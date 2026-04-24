@@ -6,6 +6,7 @@
         }
     },
     "operator_optimization_config": {
+        "use_aicpu_fa_tiling": true,
         "use_noncontiguous_kv": true
     }
 }

@@ -356,7 +356,6 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
             )
 
         self.assertEqual(result.prefill.sink_len, 128)
-        self.assertEqual(result.prefill.query_start_loc_list, [0, 3])
         self.assertEqual(result.prefill.query_cumlens, [3])
         self.assertEqual(result.prefill.seq_lens, [128])
 
@@ -638,7 +637,7 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
             k_scale = torch.tensor(1.0, dtype=dtype, device=device)
 
             metadata = MagicMock(
-                prefill=type("PrefillMeta", (), {"query_start_loc_list": [0, 8]})(),
+                prefill=type("PrefillMeta", (), {"query_cumlens": [8]})(),
                 decode=None,
                 num_actual_tokens=8,
                 num_prefills=1,
@@ -810,7 +809,6 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
                     (),
                     {
                         "query_start_loc": [0, T],
-                        "query_start_loc_list": [0, T],
                         "query_cumlens": [T],
                         "seq_lens": [T + sink_len],
                         "block_table": torch.randint(
@@ -927,7 +925,6 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
                     (),
                     {
                         "query_start_loc": [0, T],
-                        "query_start_loc_list": [0, T],
                         "query_cumlens": [T],
                         "seq_lens": [T + sink_len],
                         "block_table": torch.randint(
@@ -1171,7 +1168,6 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
                     (),
                     {
                         "query_start_loc": [0, T],
-                        "query_start_loc_list": [0, T],
                         "query_cumlens": [T],
                         "seq_lens": [T + sink_len],
                         "block_table": torch.randint(
@@ -1483,3 +1479,150 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
             )  # e.g., (2, 1, 32, 128)
             # self.assertIsNone(extra)
             print("_forward_decode test passed!")
+
+    def test_build_decode_with_aicpu_fa_tiling(self):
+        import omni_npu.attention.backends.mla as mla_mod
+
+        builder = self.mla_setup["builder"].__new__(self.mla_setup["builder"])
+        builder.reorder_batch_threshold = 0
+        builder.vllm_config = MagicMock()
+        builder.vllm_config.kv_transfer_config = None
+        builder.dcp_world_size = 1
+
+        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+        seq_lens_device = torch.tensor([10, 20], dtype=torch.int32)
+        query_start_loc_cpu = torch.tensor([0, 1, 2], dtype=torch.int32)
+        query_start_loc_device = torch.tensor([0, 1, 2], dtype=torch.int32)
+
+        with patch.object(
+            mla_mod.model_extra_config.operator_opt_config,
+            "use_aicpu_fa_tiling",
+            True,
+        ):
+            result = builder._build_decode(
+                block_table_tensor=block_table,
+                seq_lens_device=seq_lens_device,
+                max_seq_len=20,
+                query_start_loc_cpu=query_start_loc_cpu,
+                query_start_loc_device=query_start_loc_device,
+                num_decode_tokens=2,
+                dcp_tot_seq_lens_device=None,
+            )
+
+        self.assertIs(result.seq_lens, seq_lens_device)
+        self.assertTrue(torch.equal(result.query_cumlens, query_start_loc_device[1:]))
+        self.assertEqual(result.num_tokens, 2)
+
+    def test_build_decode_without_aicpu_fa_tiling(self):
+        import omni_npu.attention.backends.mla as mla_mod
+
+        builder = self.mla_setup["builder"].__new__(self.mla_setup["builder"])
+        builder.reorder_batch_threshold = 0
+        builder.vllm_config = MagicMock()
+        builder.vllm_config.kv_transfer_config = None
+        builder.dcp_world_size = 1
+
+        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+        seq_lens_device = torch.tensor([10, 20], dtype=torch.int32)
+        query_start_loc_cpu = torch.tensor([0, 1, 2], dtype=torch.int32)
+        query_start_loc_device = torch.tensor([0, 1, 2], dtype=torch.int32)
+
+        with patch.object(
+            mla_mod.model_extra_config.operator_opt_config,
+            "use_aicpu_fa_tiling",
+            False,
+        ):
+            result = builder._build_decode(
+                block_table_tensor=block_table,
+                seq_lens_device=seq_lens_device,
+                max_seq_len=20,
+                query_start_loc_cpu=query_start_loc_cpu,
+                query_start_loc_device=query_start_loc_device,
+                num_decode_tokens=2,
+                dcp_tot_seq_lens_device=None,
+            )
+
+        self.assertEqual(result.seq_lens, [10, 20])
+        self.assertEqual(result.query_cumlens, [1, 2])
+        self.assertEqual(result.num_tokens, 2)
+
+    def test_build_decode_with_kv_transfer_config(self):
+        import omni_npu.attention.backends.mla as mla_mod
+
+        builder = self.mla_setup["builder"].__new__(self.mla_setup["builder"])
+        builder.reorder_batch_threshold = 0
+        builder.vllm_config = MagicMock()
+        builder.vllm_config.kv_transfer_config = MagicMock()
+        builder.dcp_world_size = 1
+        builder.mc2_mask = torch.zeros(256, dtype=torch.bool)
+
+        decode_meta = self.mla_setup["decode_metadata"](
+            block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+            seq_lens=[10],
+            query_cumlens=[1],
+            dcp_tot_seq_lens=None,
+        )
+
+        metadata = MagicMock(
+            prefill=None,
+            decode=decode_meta,
+            num_prefills=0,
+            num_decodes=1,
+        )
+        common_attn_metadata = MagicMock()
+
+        with patch.object(
+            mla_mod.MLACommonMetadataBuilder, "build", return_value=metadata
+        ):
+            result = builder.build(
+                common_prefix_len=0,
+                common_attn_metadata=common_attn_metadata,
+                fast_build=False,
+            )
+
+        self.assertIsNotNone(result.decode.mc2_mask)
+        self.assertTrue(result.decode.mc2_mask[0].item())
+
+    def test_build_decode_with_sink_len(self):
+        import omni_npu.attention.backends.mla as mla_mod
+
+        builder = self.mla_setup["builder"].__new__(self.mla_setup["builder"])
+        builder.reorder_batch_threshold = 0
+        builder.vllm_config = MagicMock()
+        builder.vllm_config.kv_transfer_config = None
+        builder.dcp_world_size = 1
+        builder.sink_len = 64
+
+        decode_meta = self.mla_setup["decode_metadata"](
+            block_table=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+            seq_lens=[0, 5],
+            query_cumlens=[1, 2],
+            dcp_tot_seq_lens=None,
+        )
+
+        metadata = MagicMock(
+            prefill=None,
+            decode=decode_meta,
+            num_prefills=0,
+            num_decodes=2,
+        )
+        common_attn_metadata = MagicMock()
+
+        with (
+            patch.object(
+                mla_mod.MLACommonMetadataBuilder, "build", return_value=metadata
+            ),
+            patch.object(
+                mla_mod.model_extra_config.operator_opt_config,
+                "use_aicpu_fa_tiling",
+                False,
+            ),
+        ):
+            result = builder.build(
+                common_prefix_len=0,
+                common_attn_metadata=common_attn_metadata,
+                fast_build=False,
+            )
+
+        self.assertEqual(result.decode.sink_len, 64)
+        self.assertEqual(result.decode.seq_lens, [64, 5])
