@@ -60,7 +60,7 @@ from omni_npu.plugin_decorators import (
     init_config_decorator,
     prepare_inputs_decorator,
 )
-from omni_npu.v1.layers.vocab_parallel_embedding NPUParallelLMHead
+from omni_npu.v1.layers.vocab_parallel_embedding import NPUParallelLMHead
 from omni_npu.model_config.config_loader.loader import model_extra_config
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -86,7 +86,7 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         with switch_torch_device():
             super().__init__(vllm_config, device)
-
+        self.dp_parallel_lmhead = model_extra_config.parall_config.ena_dp_lmhead_parallel
         # is_mm_prefix_lm is used in _build_attention_metadata
         self.is_mm_prefix_lm = self.model_config.is_mm_prefix_lm
 
