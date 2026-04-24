@@ -60,7 +60,8 @@ from omni_npu.plugin_decorators import (
     init_config_decorator,
     prepare_inputs_decorator,
 )
-
+from omni_npu.v1.layers.vocab_parallel_embedding NPUParallelLMHead
+from omni_npu.model_config.config_loader.loader import model_extra_config
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -300,6 +301,7 @@ class NPUModelRunner(GPUModelRunner):
             self._build_conv_context()
         forward_context = get_forward_context()
         forward_context.capturing = False
+        self._capture_dp_pad_target(forward_context)
         return self.model(
             input_ids=input_ids,
             positions=positions,
@@ -728,6 +730,42 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(self.model, ACLGraphWrapper):
             return self.model.unwrap()
         return self.model
+    def _capture_dp_pad_target(self, forward_context) -> None:
+        """Stash the DP all_gather pad target on the NPUParallelLMHead
+        class — same value across all instances (max sample count across
+        DP). Read from forward_context.dp_metadata.max_tokens_across_dp_cpu
+        (CPU tensor, int() is free). Called inside set_forward_context;
+        compute_logits afterwards reads the class attribute and skips its
+        own per-call DP size-allgather + host sync."""
+        if not self.dp_parallel_lmhead:
+            return
+        dp_meta = getattr(forward_context, "dp_metadata", None)
+        if dp_meta is None:
+            return
+        NPUParallelLMHead._dp_pad_n = int(dp_meta.max_tokens_across_dp_cpu)
+
+    # --- DP lm_head sync helper -------------------------------------------
+    # When dp_parallel_lmhead is on, NPULogitsProcessor._get_logits issues
+    # DP collectives (allgather + all_to_all) inside compute_logits. Active
+    # ranks hit these naturally; idle DP ranks go through _dummy_run, which
+    # doesn't call compute_logits on its own, so we trigger it here to match
+    # the active rank's order. Drafter-side sync happens inside the drafter
+    # dummy_run loop (patch_eagle.py), pairing forward+compute_logits per
+    # spec iteration with active rank's propose.
+
+    def _dp_sync_main_compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+        num_scheduled_tokens: np.ndarray,
+        is_profile: bool,
+    ) -> None:
+        if not self.dp_parallel_lmhead or is_profile:
+            return
+        logit_indices = torch.from_numpy(
+            np.cumsum(num_scheduled_tokens) - 1
+        ).to(self.device, non_blocking=True)
+        sample_hs = hidden_states[logit_indices]
+        self.model.compute_logits(sample_hs)
 
     @torch.inference_mode()
     def _dummy_run(
@@ -979,6 +1017,7 @@ class NPUModelRunner(GPUModelRunner):
                     self._build_conv_context(dummy=True)
                 forward_context = get_forward_context()
                 forward_context.capturing = False
+                self._capture_dp_pad_target(forward_context)
                 outputs = self.model(
                     input_ids=input_ids,
                     positions=positions,
@@ -991,7 +1030,7 @@ class NPUModelRunner(GPUModelRunner):
                 hidden_states, _ = outputs
             else:
                 hidden_states = outputs
-
+            self._dp_sync_main_compute_logits(hidden_states, num_scheduled_tokens, is_profile)
             if self.speculative_config and self.speculative_config.use_eagle():
                 assert isinstance(self.drafter, EagleProposer)
                 # Adapt start: enable mtp acl graph mode
@@ -1020,6 +1059,7 @@ class NPUModelRunner(GPUModelRunner):
                     num_tokens,
                     use_cudagraphs=use_cudagraphs,
                     is_graph_capturing=is_graph_capturing,
+                    is_profile=is_profile,
                 )
                 # Adapt end: to pass attn_metadata
 

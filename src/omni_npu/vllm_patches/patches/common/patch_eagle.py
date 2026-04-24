@@ -208,6 +208,7 @@ class EagleProposerPatch(VLLMPatch):
         num_tokens: int,
         use_cudagraphs=True,
         is_graph_capturing=False,
+        is_profile: bool = False,
     ) -> None:
 
         assert self.runner.batch_execution_and_padding_state is not None, \
@@ -257,14 +258,28 @@ class EagleProposerPatch(VLLMPatch):
                     input_ids = self.input_ids[:num_input_tokens]
                     inputs_embeds = None
 
-                self.model(
+                ret_hidden_states = self.model(
                     input_ids=input_ids,
                     positions=self._get_positions(num_input_tokens),
                     hidden_states=self.hidden_states[:num_input_tokens],
                     inputs_embeds=inputs_embeds,
                     spec_step_idx=fwd_idx if self.n_predict > 1 else 0,
                 )
-
+                # Mirror active rank's per-iter (forward, compute_logits)
+                # order so idle DP ranks stay lock-step on the DP collectives
+                # inside compute_logits. Active's propose/propose_multi_mtp
+                # interleaves these two calls per spec step; batching all
+                # compute_logits after the loop deadlocks with num_spec > 1.
+                if getattr(self.runner, "dp_parallel_lmhead", False) and not is_profile:
+                    last_hs = (
+                        ret_hidden_states if self.method == "mtp"
+                        else ret_hidden_states[0]
+                    )
+                    sample_hs = last_hs[:1]
+                    if self.method == "mtp" and self.n_predict > 1:
+                        self.model.compute_logits(sample_hs, spec_step_idx=fwd_idx)
+                    else:
+                        self.model.compute_logits(sample_hs)
 
     def load_model(self, target_model: nn.Module) -> None:
         draft_model_config = self.vllm_config.speculative_config.draft_model_config
