@@ -87,10 +87,6 @@ class NPUPanguIndexer(torch.nn.Module):
             prefix=f"{self.layer_name}.wq_b",
             return_bias=False,
         )
-        if self.cache_config.cache_dtype in ["hif8_ds_mla", "fp8_ds_mla"]:
-            self.wq_b.weight.data = torch.ones_like(self.wq_b.weight.data)
-            self.wq_b.weight_scale.data = torch.ones_like(self.wq_b.weight_scale.data)
-
         self.wk = ReplicatedLinear(
             self.hidden_size,
             self.index_head_dim,
@@ -174,20 +170,29 @@ class NPUPanguIndexer(torch.nn.Module):
         else:
             metadata = attn_metadata.decode
 
-        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
-            q_scale = torch.ones(
-                (q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device,
-            )
-            q_hif8 = torch_npu.npu_dtype_cast(q, torch_npu.hifloat8)
+        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla", "fp8_ds_mla"]:
+            if self.cache_config.cache_dtype == "hif8_ds_mla":
+                q_scale = torch.ones(
+                    (q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device,
+                )
+                q_quant = torch_npu.npu_dtype_cast(q, torch_npu.hifloat8)
+                query_dtype = torch_npu.hifloat8
+                key_dtype = torch_npu.hifloat8
+            else:  # fp8_ds_mla
+                q_quant, q_scale = torch_npu.npu_dynamic_quant(
+                    q, dst_type=torch.float8_e4m3fn
+                )
+                query_dtype = None
+                key_dtype = None
 
             return torch_npu.npu_quant_lightning_indexer(
-                query=q_hif8,
+                query=q_quant,
                 key=kv_cache[1].unsqueeze(-2) if len(kv_cache[1].shape) == 3 else kv_cache[1],
                 weights=weights,
                 query_dequant_scale=q_scale,
                 key_dequant_scale=kv_cache[2],
-                actual_seq_lengths_query=metadata.query_cumlens,
-                actual_seq_lengths_key=metadata.seq_lens,
+                actual_seq_lengths_query=metadata.query_cumlens.clone().to(torch.int32),
+                actual_seq_lengths_key=metadata.seq_lens.clone().to(torch.int32),
                 block_table=metadata.block_table,
                 query_quant_mode=0,
                 key_quant_mode=0,
@@ -195,8 +200,8 @@ class NPUPanguIndexer(torch.nn.Module):
                 layout_key="PA_BSND",
                 sparse_count=self.index_topk,
                 sparse_mode=3,
-                query_dtype=torch_npu.hifloat8,
-                key_dtype=torch_npu.hifloat8
+                query_dtype=query_dtype,
+                key_dtype=key_dtype
             )
         elif self.cache_config.cache_dtype in ["int8_ds_mla", "li_int8_ds_mla"]:
             q_int8, q_scale = torch_npu.npu_dynamic_quant(q)
@@ -318,6 +323,23 @@ class NPUPanguIndexer(torch.nn.Module):
                 kv_cache[2],
                 slot_indices_c8,
                 k_scale,
+            )
+            return True
+
+        elif self.on_ascend950 and self.cache_config.cache_dtype in ["fp8_ds_mla"]:
+            k_fp8, k_scale = torch_npu.npu_dynamic_quant(
+                k, dst_type=torch.float8_e4m3fn
+            )
+
+            torch_npu.npu_scatter_nd_update_(
+                kv_cache[1],
+                slot_indices_c8,
+                k_fp8,
+            )
+            torch_npu.npu_scatter_nd_update_(
+                kv_cache[2],
+                slot_indices_c8,
+                k_scale.unsqueeze(-1),
             )
             return True
 
@@ -577,16 +599,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
             vllm_config.kv_transfer_config.kv_role == "kv_producer")
         assert model_extra_config.operator_opt_config.use_noncontiguous_kv
         self.enable_flashcomm2 = model_extra_config.parall_config.enable_flashcomm2
-        self.dummy_value_cache = torch.zeros(
-            (1, cache_config.block_size, 1, self.kv_lora_rank),
-            device='npu',
-            dtype=torch.bfloat16,
-        )
-        self.dummy_value_cache_hif8 = torch.zeros(
-            (1, cache_config.block_size, 1, 656),
-            device='npu',
-            dtype=torch.uint8,
-        )
 
         if self.is_cp_layer:
             max_num_reqs = vllm_config.scheduler_config.max_num_seqs
@@ -601,6 +613,17 @@ class NPUPanguSparseAttention(torch.nn.Module):
         self.quant_cache_dtype = ["hif8_ds_mla", "fp8_ds_mla", "int8_ds_mla"]
         self.block_size = self.cache_config.block_size
         self.block_size_c8 = 2 * self.block_size
+
+        self.dummy_value_cache = torch.zeros(
+            (1, self.block_size_c8, 1, self.kv_lora_rank),
+            device='npu',
+            dtype=torch.bfloat16,
+        )
+        self.dummy_value_cache_hif8_fp8 = torch.zeros(
+            (1, self.block_size_c8, 1, 656),
+            device='npu',
+            dtype=torch.uint8,
+        )
 
         self._init_MLA_weights()
         self._init_rotary_emb()
@@ -1769,18 +1792,30 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         q = torch.cat([q_nope, q_pe], dim=-1)
 
-        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
+        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla", "fp8_ds_mla"]:
+            if self.cache_config.cache_dtype == "hif8_ds_mla":
+                key_dtype = torch_npu.hifloat8
+                value_dtype = torch_npu.hifloat8
+                key = kv_cache[0].unsqueeze(2) if len(kv_cache[0].shape) == 3 else kv_cache[0]
+                value = self.dummy_value_cache_hif8_fp8
+            else:  # fp8_ds_mla
+                key_dtype = None
+                value_dtype = None
+                key = kv_cache[0].unsqueeze(2) if len(kv_cache[0].shape) == 3 else kv_cache[0]
+                value = self.dummy_value_cache_hif8_fp8
+                key = key.view(torch.float8_e4m3fn)
+                value = value.view(torch.float8_e4m3fn)
             attn_output = torch_npu._npu_kv_quant_sparse_flash_attention_pioneer(
                 query=q,
-                key=kv_cache[0].unsqueeze(2) if len(kv_cache[0].shape) == 3 else kv_cache[0],
-                value=self.dummy_value_cache_hif8,
+                key=key,
+                value=value,
                 sparse_indices=topk_indices,
                 scale_value=self.scaling,
                 key_quant_mode=2,
                 value_quant_mode=2,
                 block_table=metadata.block_table,
-                actual_seq_lengths_query=metadata.query_cumlens,
-                actual_seq_lengths_kv=metadata.seq_lens,
+                actual_seq_lengths_query=metadata.query_cumlens.clone(),
+                actual_seq_lengths_kv=metadata.seq_lens.clone(),
                 sparse_block_size=1,
                 layout_query="TND",
                 layout_kv="PA_BSND",
@@ -1789,8 +1824,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 quant_scale_repo_mode=1,
                 tile_size=128,
                 rope_head_dim=64,
-                key_dtype=torch_npu.hifloat8,
-                value_dtype=torch_npu.hifloat8,
+                key_dtype=key_dtype,
+                value_dtype=value_dtype,
                 key_sink=self.sink_kv,
                 value_sink=self.sink_k_nope
             )
@@ -1965,31 +2000,48 @@ class NPUPanguSparseAttention(torch.nn.Module):
         topk_indices: Optional[torch.Tensor] = None,
     ):
         # DSA layer c8 shape
-        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
+        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla", "fp8_ds_mla"]:
             actual_seq_kvlen = attn_metadata.slot_mapping.shape[0]
             k_nope = k_nope[:actual_seq_kvlen, ...]
             k_pe = k_pe[:actual_seq_kvlen, ...]
             cos = cos[:actual_seq_kvlen, ...]
             sin = sin[:actual_seq_kvlen, ...]
 
-            k_nope = self.kv_a_layernorm(k_nope)
-            k_nope_scale = torch.ones(
-                (k_nope.shape[0], k_nope.shape[1] // 128), dtype=torch.float32, device=k_nope.device,
-            )
-            k_nope_hif8 = torch_npu.npu_dtype_cast(k_nope, torch_npu.hifloat8)
             k_pe = torch_npu.npu_rotary_mul(
                 k_pe.view(-1, 1, 1, self.qk_rope_head_dim),
                 cos.view(-1, 1, 1, self.qk_rope_head_dim),
                 sin.view(-1, 1, 1, self.qk_rope_head_dim),
             ).squeeze(1).squeeze(1)
 
-            kv = torch.cat(
-                [k_nope_hif8, k_pe.view(torch.uint8), k_nope_scale.view(torch.uint8)],
-                dim=-1,
-            )
+            k_nope = self.kv_a_layernorm(k_nope)
+            if self.cache_config.cache_dtype == "hif8_ds_mla":
+                k_nope_scale = torch.ones(
+                    (k_nope.shape[0], k_nope.shape[1] // 128), dtype=torch.float32, device=k_nope.device,
+                )
+                k_nope_quant = torch_npu.npu_dtype_cast(k_nope, torch_npu.hifloat8)
+            else:  # fp8_ds_mla
+                tile_size = 128
+                k_nope_shape = k_nope.shape
+                shape_with_tile = (*k_nope_shape[:-1], k_nope_shape[-1] // tile_size, tile_size)
+                k_nope_quant, k_nope_scale = torch_npu.npu_dynamic_quant(
+                    k_nope.view(shape_with_tile), dst_type=torch.float8_e4m3fn
+                )
+                k_nope_quant = k_nope_quant.view(k_nope_shape)
+                k_nope_scale = k_nope_scale.view(k_nope_shape[:-1] + (k_nope_shape[-1] // tile_size,))
+            if self.cache_config.cache_dtype == "hif8_ds_mla":
+                kv = torch.cat(
+                    [k_nope_quant, k_pe.view(torch.uint8), k_nope_scale.view(torch.uint8)],
+                    dim=-1,
+                )
+            else:  # fp8_ds_mla
+                kv = torch.cat(
+                    [k_nope_quant.view(torch.uint8), k_pe.view(torch.uint8), k_nope_scale.view(torch.uint8)],
+                    dim=-1,
+                )
+
             slot_indices = torch.stack([
-                attn_metadata.slot_mapping // self.block_size,
-                attn_metadata.slot_mapping % self.block_size,
+                attn_metadata.slot_mapping // self.block_size_c8,
+                attn_metadata.slot_mapping % self.block_size_c8,
                 ], dim=1,
             )
             torch_npu.npu_scatter_nd_update_(

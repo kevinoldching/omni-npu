@@ -234,11 +234,19 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
                 x_scale = torch.ones((x.shape[0], ), dtype=torch.float32, device=x.device)
                 x_fp8 = torch_npu.npu_dtype_cast(x, torch_npu.hifloat8)
                 x_quant = x_fp8.view(dtype=torch.int8)
+            elif moe_quant_config and moe_quant_config.use_mxfp8_w8a8:
+                # OCP MXFP8: E4M3 data + E8M0 block scale (one scale per 32 elements
+                # along the channel dim). Scale shape is (M, K // 32) uint8.
+                # x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
+                # x_quant = x_fp8
+                x_quant = x
+                x_scale = None
             else:
                 x_int8, x_scale = torch_npu.npu_dynamic_quant(x)
                 x_quant = x_int8
             x_quant = get_ep_group().all_gather(x_quant, dim=0)
-            x_scale = get_ep_group().all_gather(x_scale, dim=0)
+            if x_scale is not None:
+                x_scale = get_ep_group().all_gather(x_scale, dim=0)
             gathered_topk_ids = get_ep_group().all_gather(topk_ids, dim=0)
             expanded_x, expanded_row_idx, expert_tokens, dynamic_scale = torch_npu.npu_moe_init_routing_v2(
                 x_quant,
@@ -255,6 +263,9 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
                 quant_mode=-1,
                 row_idx_type=row_idx_type,
             )
+        # TODO init routing will support mxfp8 scale at 0430
+        if layer.quant_method.moe_quant_config is not None and layer.quant_method.moe_quant_config.use_mxfp8_w8a8:
+            expanded_x, dynamic_scale = torch_npu.npu_dynamic_mx_quant(expanded_x, dst_type=torch.float8_e4m3fn)
         if layer.quant_config is not None:
             expanded_row_idx = torch.clamp(expanded_row_idx, min=0, max=expanded_row_idx.shape[0] - 1)
         return AGRSPreparePermuteResult(
@@ -548,6 +559,9 @@ class CommunicationStrategySelector:
                         strategy = "agrs"
                     else:
                         strategy = "all2all"
+        elif self.is_a5_device:
+            # Only supports AGRS on A5 now
+            strategy = "agrs"
         else:
             # TP or DP only
             if self.dp_size == 1 or self.tp_size == 1:

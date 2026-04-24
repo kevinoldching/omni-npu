@@ -48,6 +48,8 @@ from omni_npu.compilation.utils import (
 from omni_npu.attention.backends.utils import register_attention_backend, _maybe_padded_raw_tensor_to_strided_caches
 from omni_npu.model_config.config_loader.loader import model_extra_config
 
+logger = init_logger(__name__)
+
 try:
     import omni_training_custom_ops
 except:
@@ -56,10 +58,6 @@ try:
     import omni_custom_ops
 except:
     logger.warning_once("Failed to import omni_custom_ops")
-
-
-logger = init_logger(__name__)
-
 
 NPUMLA = "NPUMLA"
 

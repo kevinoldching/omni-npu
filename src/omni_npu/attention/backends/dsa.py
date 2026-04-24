@@ -72,8 +72,8 @@ class NPUDSABackend(MLACommonBackend):
         kv_cache_spec: "DSAAttentionSpec",
     ) -> tuple[torch.Tensor, ...]:
         if kv_cache_spec.cache_dtype_str == "fp8_ds_mla":
-            shapes = ( (656,), (132,) )
-            dtypes = (torch.fp8, torch.int8)  # TODO: replace fp8 with float8_e4m3fn or float8_e5m2
+            shapes = ( (656,), (128,), (1,))
+            dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float32)
         elif kv_cache_spec.cache_dtype_str == "int8_ds_mla":
             shapes = ( (656,), (130,) )
             dtypes = (torch.int8, torch.int8)

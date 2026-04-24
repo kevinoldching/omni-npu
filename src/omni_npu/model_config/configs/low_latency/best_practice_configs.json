@@ -114,5 +114,15 @@
                 "config_file": "openpangu_v2/pangu_v2_moe_hif8_a5_hybrid.json"
             }
         }
+    },
+    {
+        "model": "pangu_v2_moe_92B",
+        "hardware": "A5",
+        "precision": "mxfp8",
+        "configs": {
+            "hybrid": {
+                "config_file": "openpangu_v2/pangu_v2_moe_mxfp8_a5_hybrid.json"
+            }
+        }
     }
 ]
