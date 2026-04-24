@@ -243,16 +243,10 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                     init_zigzag=True,
                 )
 
-        if metadata is not None:
-            cache_dtype_str = self.vllm_config.cache_config.cache_dtype
-            if (on_ascend950() and cache_dtype_str == "hif8_ds_mla") or cache_dtype_str == "int8_ds_mla":
-                block_size = 2 * self.kv_cache_spec.block_size
-            else:
-                block_size = self.kv_cache_spec.block_size
-            
+        if metadata is not None:            
             slot_mapping_2d = torch.stack([
-                metadata.slot_mapping // block_size,
-                metadata.slot_mapping % block_size,
+                metadata.slot_mapping // self.kv_cache_spec.block_size,
+                metadata.slot_mapping % self.kv_cache_spec.block_size,
             ], dim=-1)
 
             # For cudagraph: copy to persistent buffer if applicable
