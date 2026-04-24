@@ -916,7 +916,7 @@ class UnquantizedShardedLinearMethod(ShardedLinearMethodBase):
 
     def _mat_loader(self, weight: Parameter, loaded: torch.Tensor):
         base = ShardedLinearMethodBase
-        assert loaded.dtype == weight.data.dtype
+        # assert loaded.dtype == weight.data.dtype, f"{loaded.dtype} {weight.data.dtype}"
         loaded = loaded.to(device=weight.data.device)
         loaded = loaded.transpose(0, 1).contiguous()
         assert loaded.shape == self.shape

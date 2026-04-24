@@ -2,7 +2,6 @@
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 from typing import Optional, Union
-from contextlib import contextmanager
 
 import torch
 import torch_npu
@@ -48,7 +47,13 @@ except ImportError:
 
 from omni_npu.attention.backends.mla import NPUMLAImpl, NPUMLAMetadata
 from omni_npu.model_config.config_loader.loader import model_extra_config
-from omni_npu.attention.backends.utils import cache_fit_shape, SPManager
+from omni_npu.attention.backends.utils import (
+    cache_fit_shape,
+    get_batch_desc,
+    sp_disabled,
+    lazy_zero_like,
+    SPManager,
+)
 from omni_npu.plugin_decorators import attn_decorator
 from omni_npu.compilation.utils import (
     capture_graph_task,
@@ -76,7 +81,8 @@ except:
 
 class NPUDeepseekMLAAttention(torch.nn.Module):
 
-    def __init__(self,
+    def __init__(
+        self,
         vllm_config: VllmConfig,
         config: PretrainedConfig,
         hidden_size: int,
@@ -92,7 +98,6 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        self.vllm_config = vllm_config
         self.hidden_size = hidden_size
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -100,6 +105,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         self.v_head_dim = v_head_dim
         self.q_lora_rank = q_lora_rank
         self.kv_lora_rank = kv_lora_rank
+        self.default_cfg = {"device": current_platform.device_type, "dtype": config.dtype}
 
         self.num_heads = num_heads
         tp_size = get_tensor_model_parallel_world_size()
@@ -117,7 +123,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         self.ena_sp = model_extra_config.parall_config.ena_seq_parallel
         self.mla_absorb = model_extra_config.operator_opt_config.enable_prefill_mla_absorb_pa
         self.use_mome = getattr(config, "use_mome", False)
-        self.non_cont_kv = model_extra_config.operator_opt_config.use_noncontiguous_kv
+        self.noncontiguous_kv = model_extra_config.operator_opt_config.use_noncontiguous_kv
         self.param_sink_number = getattr(config, "param_sink_number", 0)
         self.num_spec_tokens = vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config is not None else 0
 
@@ -211,7 +217,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 self.sliding_window = config.sliding_window_list[-1]
 
         if self.use_mome:
-            if self.non_cont_kv:
+            if self.noncontiguous_kv:
                 num_extra_token = 1 if self.is_pd_disagg else 0
                 fake_num_spec_tokens = max(self.num_spec_tokens, num_extra_token)
                 self.mome_state_shapes = (
@@ -281,8 +287,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 sink_len=self.param_sink_number,
                 sliding_window=self.sliding_window,
             )
-
-        self._register_sink_params(config)
+            self._register_sink_params(config)
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -292,52 +297,21 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         self.post_weight_load()
 
     def _register_sink_params(self, config):
-        if self.param_sink_number > 0:
-            self.param_sink_with_value = getattr(config, "param_sink_with_value", False)
-            self.param_sink_k_pe = torch.nn.Parameter(
-                torch.empty(
-                    (
-                        self.param_sink_number,
-                        self.qk_rope_head_dim,
-                    ),
-                    device=current_platform.device_type,
-                    dtype=config.dtype,
-                )
-            )
-            set_weight_attrs(
-                self.param_sink_k_pe,
-                {
-                    "output_dim": 1,
-                    "weight_loader": self.sink_kv_weight_loader,
-                },
-            )
-            if self.param_sink_with_value:
-                self.param_sink_compressed_kv = torch.nn.Parameter(
-                    torch.empty(
-                        (
-                            self.param_sink_number,
-                            self.kv_lora_rank,
-                        ),
-                        device=current_platform.device_type,
-                        dtype=config.dtype,
-                    )
-                )
-                set_weight_attrs(
-                    self.param_sink_compressed_kv,
-                    {
-                        "output_dim": 1,
-                        "weight_loader": self.sink_kv_weight_loader,
-                    },
-                )
-            else:
-                self.param_sink_compressed_kv = torch.zeros(
-                    (
-                        self.param_sink_number,
-                        self.kv_lora_rank,
-                    ),
-                    device=current_platform.device_type,
-                    dtype=config.dtype,
-                )
+        weight_attrs = {
+            "output_dim": 1,
+            "weight_loader": self.sink_kv_weight_loader,
+        }
+
+        self.param_sink_k_pe = torch.empty(
+            self.param_sink_number, self.qk_rope_head_dim, **self.default_cfg)
+        self.param_sink_k_pe = torch.nn.Parameter(self.param_sink_k_pe)
+        set_weight_attrs(self.param_sink_k_pe, weight_attrs)
+
+        self.param_sink_compressed_kv = torch.zeros(
+            self.param_sink_number, self.kv_lora_rank, **self.default_cfg)
+        if getattr(config, "param_sink_with_value", False):
+            self.param_sink_compressed_kv = torch.nn.Parameter(self.param_sink_compressed_kv)
+            set_weight_attrs(self.param_sink_compressed_kv, weight_attrs)
 
     def sink_kv_weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         output_dim = getattr(param, "output_dim", None)
@@ -372,7 +346,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         assert param_data.shape == loaded_weight.shape
         param_data.copy_(loaded_weight)
 
-    def post_weight_load(self) -> None:
+    def post_weight_load(self):
         if self._init_wuk_t_uv and getattr(self.attn.impl, "W_UK_T", None) is not None:
             is_weight_nz = getattr(self.kv_b_proj.weight, "is_weight_nz", False)
             if is_weight_nz:
@@ -385,7 +359,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         if self.param_sink_number > 0:
             param_sink_compressed_kv = self.kv_a_layernorm(self.param_sink_compressed_kv)
             self.attn.update_sink_kv(self.param_sink_k_pe, param_sink_compressed_kv)
-        if self.use_mome and not self.non_cont_kv:
+        if self.use_mome and not self.noncontiguous_kv:
             if self.merge_q_kv_conv and self.merge_conv is not None:
                 self.merge_conv.merge_conv.weight.data = torch.cat([self.qa_conv.merge_conv.weight.data, self.compresskv_conv.merge_conv.weight.data], dim=0).contiguous()
                 self.merge_conv.conv_weight = self.merge_conv.merge_conv.weight.data.squeeze(1).transpose(0, 1).contiguous()
@@ -398,22 +372,24 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         x_int8, scale = torch_npu.npu_dynamic_quant(x)
         return {"x_int8": x_int8, "pertoken_scale": scale}
 
-    def _apply_rope(self,
-        x: torch.Tensor,   # TD or TND OR BNSD
+    def _apply_rope(
+        self,
+        x: torch.Tensor,   # BNSD or TND or TD
         cos: torch.Tensor, # BNSD
         sin: torch.Tensor, # BNSD
     ) -> torch.Tensor:
         assert x.dim() in [2, 3, 4]
         assert cos.dim() == 4 and sin.dim() == 4
-        tok, dim, shape = x.size(0), x.size(-1), x.shape
-        x = x.view(tok, -1, 1, dim) # BNSD
+        T, D, shape = x.size(0), x.size(-1), x.shape
+        x = x.view(T, -1, 1, D) # BNSD
         if self.rope_interleaved:
             x = torch_npu.npu_interleave_rope(x, cos, sin)
         else:
             x = torch_npu.npu_rotary_mul(x, cos, sin)
         return x.view(shape)
 
-    def _q_absorb(self,
+    def _q_absorb(
+        self,
         q_lora: torch.Tensor, # TD
         cos: torch.Tensor,    # BNSD
         sin: torch.Tensor,    # BNSD
@@ -424,33 +400,33 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         q_nope, q_pe = torch.split(q, [Q, R], dim=-1)     # TND
         q_pe = self._apply_rope(q_pe, cos, sin)           # TND
         q_nope = torch_npu.npu_transpose_batchmatmul(
-            q_nope,                       # TND
+            q_nope.transpose(0, 1),       # TND -> NTD
             weight=self.attn.impl.W_UK_T, # [Q, L]
-            perm_x1=(1, 0, 2),            # TND -> NTD
             perm_y=(1, 0, 2),             # NTD -> TND
         )
         return q_nope, q_pe # TND, TND
 
-    def _kv_norm_rope_cache(self,
+    def _kv_norm_rope_cache(
+        self,
         latent_kv: torch.Tensor, # TD
         cos: torch.Tensor,       # BNSD
         sin: torch.Tensor,       # BNSD
-        slots: torch.Tensor | NPUMLAMetadata = None, # None for dummy_run
-        kv_cache: tuple[torch.Tensor] = None,        # None for dummy_run
+        slots: torch.Tensor | NPUMLAMetadata | None, # None for dummy_run
+        kv_cache: tuple[torch.Tensor] | None,        # None for dummy_run
         fused_op: bool = True,
-    ) -> tuple[torch.Tensor]: # k_nope: T1D, k_pe: T1D
+    ) -> tuple[torch.Tensor, torch.Tensor]: # k_nope: T1D, k_pe: T1D
         R, L = self.qk_rope_head_dim, self.kv_lora_rank
         slots = getattr(slots, "slot_mapping", slots)
         assert latent_kv.dim() == 2 and latent_kv.size(1) == R + L
-        assert slots is None or slots.size(0) == latent_kv.size(0), f"{slots.shape} {latent_kv.shape}"
+        assert slots is None or slots.size(0) == latent_kv.size(0)
         valid_cache = None not in [kv_cache, slots]
         nope_cache, rope_cache = kv_cache or (None, None)
 
-        if valid_cache and fused_op and self.non_cont_kv:
+        if valid_cache and fused_op and self.noncontiguous_kv:
             k_pe, k_nope = torch.ops.custom.npu_ai_infra_kv_rmsnorm_rope_cache_v2(
-                latent_kv.view(-1, 1, 1, L + R), # T11D
+                latent_kv.view(-1, 1, 1, L + R), # BNSD
                 self.kv_a_layernorm.weight,
-                cos, sin, # B11D
+                cos, sin, # BNSD
                 slots,
                 cache_fit_shape(rope_cache, "ndim=4"),
                 cache_fit_shape(nope_cache, "ndim=4"),
@@ -462,11 +438,11 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 quant_mode="none",
                 is_output_kv=True,
             )
-        elif valid_cache and self.rope_interleaved:
+        elif valid_cache and fused_op and self.rope_interleaved:
             _, _, k_pe, k_nope = torch_npu.npu_kv_rmsnorm_rope_cache(
-                latent_kv.view(-1, 1, 1, L + R), # T11D
+                latent_kv.view(-1, 1, 1, L + R), # BNSD
                 self.kv_a_layernorm.weight,
-                cos, sin, # B11D
+                cos, sin, # BNSD
                 slots,
                 cache_fit_shape(rope_cache, "ndim=4"),
                 cache_fit_shape(nope_cache, "ndim=4"),
@@ -484,10 +460,10 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 def update(x: torch.Tensor, cache: torch.Tensor):
                     torch_npu.npu_scatter_nd_update_(
                         cache.view(-1, 1, cache.size(-1)), # T1D
-                        slots.view(-1, 1),                 # TD
+                        slots.view(-1, 1),                 # T1
                         x.view(-1, 1, x.size(-1)),         # T1D
                     )
-                assert not self.non_cont_kv
+                assert not self.noncontiguous_kv
                 update(k_nope, nope_cache)
                 update(k_pe, rope_cache)
         return k_nope.view(-1, 1, L), k_pe.view(-1, 1, R)
@@ -502,35 +478,34 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             perm_y=(1, 0, 2),
         ).reshape(-1, N * V) # T,ND
 
+    # ========================= mome =========================
+
+    def _apply_mome(self, x: torch.Tensor, state_indice, get_mome_args):
+        if self.noncontiguous_kv:
+            return self.conv(x, state_indice, **get_mome_args())
+        conv = [self.qa_conv, self.compresskv_conv, self.o_conv]
+        return x + conv[state_indice](x, **get_mome_args())
+
     def _maybe_mome_q(self, q: torch.Tensor, get_mome_args):
-        if self.use_mome:
-            if self.non_cont_kv:
-                q = self.conv(q, state_indice=0, **get_mome_args())
-            else:
-                q = q + self.qa_conv(q, **get_mome_args())
-        return q
+        return self._apply_mome(q, 0, get_mome_args) if self.use_mome else q
 
     def _maybe_mome_kv(self, kv: torch.Tensor, get_mome_args):
-        L, R = self.kv_lora_rank, self.qk_rope_head_dim
         if self.use_mome:
+            L, R = self.kv_lora_rank, self.qk_rope_head_dim
             kv_c, k_pe = kv.split([L, R], dim=-1)
-            if self.non_cont_kv:
-                kv_c = self.conv(kv_c, state_indice=1, **get_mome_args())
-            else:
-                kv_c = kv_c + self.compresskv_conv(kv_c, **get_mome_args())
+            kv_c = self._apply_mome(kv_c, 1, get_mome_args)
             kv = torch.cat([kv_c, k_pe], dim=-1)
         return kv
 
     def _maybe_mome_out(self, out: torch.Tensor, get_mome_args):
         if self.use_mome:
-            if self.non_cont_kv:
+            if self.kv_b_proj.tp_size > 1:
+                assert self.kv_b_proj.tp_size == get_tp_group().world_size
                 out = get_tp_group().all_gather(out, dim=1)
-                out = self.conv(out, state_indice=2, **get_mome_args())
-                if self.o_proj.tp_size > 1:
-                    out = split_tensor_along_last_dim(out, num_partitions=self.o_proj.tp_size)
-                    out = out[self.o_proj.tp_rank].contiguous()
-            else:
-                out = out + self.o_conv(out, **get_mome_args())
+            out = self._apply_mome(out, 2, get_mome_args)
+            if self.o_proj.tp_size > 1:
+                out = split_tensor_along_last_dim(out, num_partitions=self.o_proj.tp_size)
+                out = out[self.o_proj.tp_rank].contiguous()
         return out
 
     # ========================= attention =========================
@@ -558,8 +533,9 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             offset += seg_len
         return result
 
-    @attn_decorator(type='mla')
-    def _apply_attention(self,
+    @attn_decorator(type="mla")
+    def _apply_attention(
+        self,
         q_nope: torch.Tensor,             # [T, N, kv_lora_rank]
         q_pe: torch.Tensor,               # [T, N, qk_rope_head_dim]
         keys: tuple[torch.Tensor] = None, # [2], TND or kv_cache, None for dummy_run
@@ -581,7 +557,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
 
         if None in [q_cumlens, kv_lens, keys]:                        # dummy run
             return (torch.zeros_like(q_nope) if values is None else   # absorb
-                q_nope.new_zeros(q_nope.size(0), *values.shape[-2:])) # no_absorb
+                q_nope.new_zeros(*q_nope.shape[:2], values.size(-1))) # no_absorb
 
         if self.param_sink_number > 0:
             return self._apply_sink_attention(
@@ -597,7 +573,8 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 num_tokens, layer_name,
             )
 
-    def _apply_sink_attention(self,
+    def _apply_sink_attention(
+        self,
         q_nope: torch.Tensor,        # TND
         q_pe: torch.Tensor,          # TND
         keys: tuple[torch.Tensor],   # [2], TND or kv_cache
@@ -620,7 +597,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             window_size = NPUMLAImpl.MAX_WINDOW_SIZE
 
         if block_table is None: # not PA
-            if self.non_cont_kv:
+            if self.noncontiguous_kv:
                 assert None not in [sink_k_nope, sink_k_pe, sink_v]
                 extra_args = {
                     "actual_seq_kvlen": q_cumlens,
@@ -637,7 +614,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             assert num_tokens is None or q_nope.size(0) == num_tokens
             k_nope, k_pe = keys
             values = k_nope if values is None else values # absorb or not
-            out = q_nope.new_empty(q_nope.size(0), *values.shape[-2:]) # TND
+            out = q_nope.new_empty(*q_nope.shape[:2], values.size(-1)) # TND
             out[:valid_tok] = torch.ops.custom.npu_fused_infer_attention_sink(
                 query=q_nope[:valid_tok].contiguous(),
                 query_rope=q_pe[:valid_tok],
@@ -680,7 +657,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 "pre_tokens": window_size,
                 "next_tokens": 0,
             }
-            if self.non_cont_kv:
+            if self.noncontiguous_kv:
                 kwargs.update({
                     "key_sink": self.attn.sink_compressed_kv.unsqueeze(1),
                     "value_sink": self.attn.sink_compressed_kv.unsqueeze(1),
@@ -691,7 +668,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                     "sink_number": self.param_sink_number,
                 })
             num_tokens = num_tokens or q_nope.size(0)
-            out = q_nope.new_empty(num_tokens, *q_nope.shape[-2:]) # TND
+            out = q_nope.new_empty(num_tokens, *q_nope.shape[1:]) # TND
             lse = q_nope.new_empty(num_tokens) # [T]
             if get_forward_context().capturing:
                 capture_graph_task(
@@ -706,7 +683,8 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             out = out.transpose(0, 1) # TND -> NTD
         return out
 
-    def _apply_standard_attention(self,
+    def _apply_standard_attention(
+        self,
         q_nope: torch.Tensor,        # TND
         q_pe: torch.Tensor,          # TND
         keys: tuple[torch.Tensor],   # [2], TND or kv_cache
@@ -731,7 +709,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             assert value.dim() in [3, 4]
 
             assert num_tokens is None or num_tokens == q_nope.size(0)
-            out = q_nope.new_zeros(q_nope.size(0), *value.shape[-2:])
+            out = q_nope.new_zeros(*q_nope.shape[:2], value.size(-1))
             out[:valid_tok] = torch.ops.npu.npu_fused_infer_attention_score(
                 q_nope[:valid_tok],
                 k_nope,
@@ -750,7 +728,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             )[0] # -> TND
         else: # PA
             nope_cache, rope_cache = keys
-            block_size = nope_cache.size(-2)
+            block_size = nope_cache.size(1)
             cache_format = "NZ" if self.kv_nz else "ndim=4"
             nope_cache = cache_fit_shape(nope_cache, cache_format)
             rope_cache = cache_fit_shape(rope_cache, cache_format)
@@ -795,7 +773,8 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
     def forward(self, x, cos, sin): # adapter
         return torch.ops.vllm.npu_mla_forward(x, cos, sin, self.prefix)
 
-    def _forward_decode(self,
+    def _forward_decode(
+        self,
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
@@ -805,13 +784,14 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         assert attn_metadata is not None
         kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
         def get_mome_args():
-            if self.non_cont_kv:
+            if self.noncontiguous_kv:
                 return {}
             else:
                 return {
                     "force_decode": True if pd_mixed_flag == 1 else False,
                     "short_prefill": True if pd_mixed_flag == 2 else False,
                 }
+        x = self._maybe_quant(x)
 
         q_lora = self.q_a_proj(x)[0]                       # TD
         q_lora = self._maybe_mome_q(q_lora, get_mome_args) # TD
@@ -831,29 +811,33 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             num_tokens=q_nope.size(0),
             layer_name=f"{self.prefix}.attn", # for capture
         ) # -> NTD
-        out = self._post_attn_absorb(out)                   # NTD -> T,ND
+        out = self._post_attn_absorb(out)              # NTD -> T,ND
         out = self._maybe_mome_out(out, get_mome_args) # [T, ND]
-        return self.o_proj.forward(out)[0]             # TD
+        return self.o_proj(out)[0]                     # TD
 
-    def _forward_prefill(self,
-        hidden_states: torch.Tensor,
+    def _forward_prefill(
+        self,
+        x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         attn_metadata: "NPUMLAPrefillMetadata" = None,
         pd_mixed_flag: bool = False,
     ) -> torch.Tensor:
         def get_mome_args():
-            if self.non_cont_kv:
+            if self.noncontiguous_kv:
                 return {"is_prefill": True}
             else:
                 return {"only_prefill": bool(pd_mixed_flag)}
 
+        if not self.ena_sp:
+            x = self._maybe_quant(x)
         if self.mla_absorb or getattr(attn_metadata, "chunked_context", None) is not None:
-            return self._forward_prefill_absorb_pa(hidden_states, cos, sin, get_mome_args, attn_metadata)
+            return self._forward_prefill_absorb_pa(x, cos, sin, get_mome_args, attn_metadata)
         else:
-            return self._forward_prefill_standard(hidden_states, cos, sin, get_mome_args, attn_metadata)
+            return self._forward_prefill_standard(x, cos, sin, get_mome_args, attn_metadata)
 
-    def _forward_prefill_absorb_pa(self,
+    def _forward_prefill_absorb_pa(
+        self,
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
@@ -874,15 +858,17 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             q_cumlens, kv_lens, block_table = None, None, None
             kv_cache = None
 
-        q = self.q_a_proj(x)[0]                  # TD
-        q = self._maybe_mome_q(q, get_mome_args) # TD
-        q = self.q_a_layernorm(q)                # TD
-        if sp_manager:
+        q = self.q_a_proj(x)[0]                    # TD
+        if self.ena_sp and self.use_mome:
+            q = sp_manager.ag_tokens(q)            # TD
+        q = self._maybe_mome_q(q, get_mome_args)   # TD
+        q = self.q_a_layernorm(q)                  # TD
+        if self.ena_sp and not self.use_mome:
             q = sp_manager.ag_tokens(q)            # TD
         q_nope, q_pe = self._q_absorb(q, cos, sin) # TND
 
         kv = self.kv_a_proj_with_mqa(x)[0]          # TD
-        if sp_manager:
+        if self.ena_sp:
             kv = sp_manager.ag_tokens(kv)           # TD
         kv = self._maybe_mome_kv(kv, get_mome_args) # TD
         self._kv_norm_rope_cache(kv, cos, sin, attn_metadata, kv_cache)
@@ -894,12 +880,17 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             block_table=block_table, # [B, *]
         ) # -> NTD
         out = self._post_attn_absorb(out) # NTD -> T,ND
-        out = self._maybe_mome_out(out, get_mome_args) # [T, ND]
-        if sp_manager:
-            out = sp_manager.align_tokens(out) # [T, ND]
-        return self.o_proj.forward(out)[0]     # TD
+        out = self._maybe_mome_out(out, get_mome_args)
 
-    def _forward_prefill_standard(self,
+        if sp_manager and self.o_proj.tp_size > 1:
+            out = sp_manager.align_tokens(out)
+        out = self.o_proj(out)[0] # T,ND -> TD
+        if sp_manager and self.o_proj.tp_size == 1:
+            out = sp_manager.slice_tokens(out)
+        return out
+
+    def _forward_prefill_standard(
+        self,
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
@@ -924,16 +915,19 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         sink_k_nope, sink_k_pe, sink_v = None, None, None
 
         q = self.q_a_proj(x)[0]                  # TD
+        if self.ena_sp and self.use_mome:
+            q = sp_manager.ag_tokens(q)          # TD
         q = self._maybe_mome_q(q, get_mome_args) # TD
         q = self.q_a_layernorm(q)                # TD
-        if sp_manager:
-            q = sp_manager.ag_tokens(q)                 # TD
+        if self.ena_sp and not self.use_mome:
+            q = sp_manager.ag_tokens(q)          # TD
+
         q = self.q_b_proj(q)[0].view(-1, N, QK + R)     # TND
         q_nope, q_pe = torch.split(q, [QK, R],  dim=-1) # TND
         q_pe = self._apply_rope(q_pe, cos, sin)         # TND
 
         kv = self.kv_a_proj_with_mqa(x)[0] # TD
-        if sp_manager:
+        if self.ena_sp:
             kv = sp_manager.ag_tokens(kv)             # TD
         kv = self._maybe_mome_kv(kv, get_mome_args)   # TD
         kv_a, k_pe = self._kv_norm_rope_cache(
@@ -941,7 +935,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         kv_a, k_pe = kv_a.squeeze(1), k_pe.squeeze(1) # TD
 
         if self.param_sink_number > 0:
-            if self.non_cont_kv:
+            if self.noncontiguous_kv:
                 sink_kv = self.kv_b_proj.forward(self.attn.sink_compressed_kv)[0] # [T, ND]
                 sink_kv = sink_kv.view(-1, N, QK + V)                             # TND
                 sink_k_nope, sink_v = torch.split(sink_kv, [QK, V], dim=-1)       # TND
@@ -971,35 +965,31 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             sink_v=sink_v,           # TND
         ).view(-1, N * V)            # [T, ND]
 
-        out = self._maybe_mome_out(out, get_mome_args) # [T, ND]
-        if sp_manager:
-            out = sp_manager.align_tokens(out) # [T, ND]
-        return self.o_proj.forward(out)[0]     # TD
+        out = self._maybe_mome_out(out, get_mome_args) # fit o_proj.tp_size
+        if sp_manager and self.o_proj.tp_size > 1:
+            out = sp_manager.align_tokens(out)
+        out = self.o_proj(out)[0] # T,ND -> TD
+        if sp_manager and self.o_proj.tp_size == 1:
+            out = sp_manager.slice_tokens(out)
+        return out
 
 
 def npu_mla_forward(
-    hidden_states: torch.Tensor,
+    hs: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
     layer_name: str,
 ) -> torch.Tensor:
-    in_tok = hidden_states.shape[0]
-    def _pad_to_in_tok(x: torch.Tensor):
-        tok = x.size(0)
-        if tok == in_tok:
-            return x
-        assert tok <= in_tok, f"err: out({tok}) > in({in_tok})"
-        y = x.new_empty(in_tok, *x.shape[1:])
-        y[:tok] = x
-        return y
-
     forward_context = get_forward_context()
     self: NPUDeepseekMLAAttention = forward_context.no_compile_layers[layer_name]
     attn_metadata: NPUMLAMetadata = forward_context.attn_metadata
     if isinstance(attn_metadata, dict):
         attn_metadata = attn_metadata[f"{self.prefix}.attn"]
+    p_slice, d_slice, has_prefill, has_decode = get_batch_desc(attn_metadata)
+    prefill = getattr(attn_metadata, "prefill", None) # None for dummy_run
+    decode = getattr(attn_metadata, "decode", None)   # None for dummy_run
 
-    if self.param_sink_number > 0 and not self.non_cont_kv:
+    if self.param_sink_number > 0 and not self.noncontiguous_kv:
         assert self.attn.sink_k_pe is not None and self.attn.sink_compressed_kv is not None, (
             "sink_k_pe and sink_compressed_kv have not been prepared"
         )
@@ -1008,95 +998,28 @@ def npu_mla_forward(
             if self_kv_cache is not None and len(self_kv_cache) > 0:
                 self.attn.populate_sink_kv(self_kv_cache[0], self_kv_cache[1])
 
-    if attn_metadata is None:
-        output = self._forward_prefill(hidden_states, cos, sin, attn_metadata)
-        if self.ena_sp:
-            if self.o_proj.tp_size == 1:
-                tp_size = get_tensor_model_parallel_world_size()
-                tp_rank = get_tensor_model_parallel_rank()
-                chunk_size = output.shape[0] // tp_size
-                begin = chunk_size * tp_rank
-                end = begin + chunk_size
-                output = output[begin:end]
-        return output
-
-    @contextmanager
-    def sp_disabled():
-        out = hidden_states.clone()
-        if self.ena_sp:
-            y_transform = self.o_proj.y_transform
-            if self.o_proj.y_transform == "ReduceScatter":
-                self.o_proj.y_transform = "AllReduce"
-            sp_manager = SPManager.init_sp(sp_group=get_tp_group(), tok=cos.size(0))
-            x = sp_manager.ag_tokens(hidden_states)
-            y = torch.zeros_like(x)
-            self.ena_sp = False
-            yield x, y, out
-            self.ena_sp = True
-            out.copy_(sp_manager.slice_tokens(y))
-            self.o_proj.y_transform = y_transform
-        else:
-            yield hidden_states, out, out
-
-    num_actual_tokens = attn_metadata.num_actual_tokens
-    num_decode_tokens = attn_metadata.num_decode_tokens
-    num_prefill_tokens = num_actual_tokens - num_decode_tokens
-
-    d_slice = slice(0, num_decode_tokens)
-    p_slice = slice(num_decode_tokens, num_actual_tokens)
-    if attn_metadata.decode is not None:
-        attn_metadata.decode.slot_mapping = attn_metadata.slot_mapping[d_slice]
-    if attn_metadata.prefill is not None:
-        attn_metadata.prefill.slot_mapping = attn_metadata.slot_mapping[p_slice]
-
-    has_decode = attn_metadata.num_decodes > 0
-    has_prefill = attn_metadata.num_prefills > 0
-    assert has_decode == bool(num_decode_tokens > 0)
-    assert has_prefill == bool(num_prefill_tokens > 0)
-
     if has_decode and has_prefill:
-        with sp_disabled() as (x, y, output):
+        with sp_disabled(self, hs) as (x, y, out):
             y[p_slice] = self._forward_prefill(
-                self._maybe_quant(x[p_slice]),
-                cos[p_slice], sin[p_slice],
-                attn_metadata.prefill,
-                pd_mixed_flag=True,
-            )
+                x[p_slice], cos[p_slice], sin[p_slice], prefill, pd_mixed_flag=True)
+            # short prefill in decode or pure decode
+            pd_mixed_flag = 2 if attn_metadata.num_decode_tokens > attn_metadata.num_decodes else 1
             y[d_slice] = self._forward_decode(
-                self._maybe_quant(x[d_slice]),
-                cos[d_slice], sin[d_slice],
-                attn_metadata.decode,
-                # short prefill in decode or pure decode
-                pd_mixed_flag=2 if num_decode_tokens > attn_metadata.num_decodes else 1,
-            )
+                x[d_slice], cos[d_slice], sin[d_slice], decode, pd_mixed_flag)
     elif has_prefill:
         # SP: hidden is this rank's slice, cos/sin are full-length, matching _forward_prefill's ag_tokens;
         # Non-SP: slice the effective prefill segment by global batch index.
+        out = lazy_zero_like(hs)
         if self.ena_sp:
-            output = self._forward_prefill(
-                hidden_states, cos, sin,
-                attn_metadata.prefill)
-            if self.o_proj.tp_size == 1:
-                tp_size = get_tensor_model_parallel_world_size()
-                tp_rank = get_tensor_model_parallel_rank()
-                chunk_size = output.shape[0] // tp_size
-                begin = chunk_size * tp_rank
-                end = begin + chunk_size
-                output = output[begin:end]
+            out[:] = self._forward_prefill(hs, cos, sin, prefill)
         else:
-            output = self._forward_prefill(
-                self._maybe_quant(hidden_states[p_slice]),
-                cos[p_slice], sin[p_slice],
-                attn_metadata.prefill)
+            out[p_slice] = self._forward_prefill(
+                hs[p_slice], cos[p_slice], sin[p_slice], prefill)
     else: # has_decode
-        with sp_disabled() as (x, y, output):
+        with sp_disabled(self, hs) as (x, y, out):
             y[d_slice] = self._forward_decode(
-                self._maybe_quant(x[d_slice]),
-                cos[d_slice], sin[d_slice],
-                attn_metadata.decode,
-                pd_mixed_flag=3 if self.ena_sp else 0,
-            )
-    return _pad_to_in_tok(output)
+                x[d_slice], cos[d_slice], sin[d_slice], decode)
+    return out.tensor()
 
 def npu_mla_forward_fake(
     hidden_states: torch.Tensor,

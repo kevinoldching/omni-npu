@@ -126,8 +126,6 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             self.assertEqual(builder.mc2_mask.shape, (16,))
             self.assertEqual(builder.mc2_mask.dtype, torch.bool)
             self.assertEqual(builder.sink_len, 128)
-            self.assertEqual(builder.slot_mapping_2d.shape, (max_batched, 2))
-            self.assertEqual(builder.slot_mapping_2d.dtype, torch.int64)
 
     def _new_builder_minimal(self):
         """
@@ -154,7 +152,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             cudagraph_mode=cudagraph_mode,
         )
         b.decode_cudagraph_max_bs = 16
-        b.slot_mapping_2d = torch.zeros(32, 2, dtype=torch.int64, device="cpu")
+        b.slot_mapping = torch.zeros(32, dtype=torch.int64, device="cpu")
         return b
 
     def test_generate_activate_mask_sets_prefix_true(self):
@@ -204,7 +202,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         expect_2d = torch.stack(
             [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
         )
-        self.assertTrue(torch.equal(out.slot_mapping_2d, expect_2d))
+        self.assertTrue(torch.equal(out.get_slot_mapping_2d(), expect_2d))
 
     def test_build_decode_sets_mc2_mask_without_aligning_slot_mapping(self):
         b = self._new_builder_minimal()
@@ -261,7 +259,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         expect_2d = torch.stack(
             [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
         )
-        self.assertTrue(torch.equal(fake_meta.slot_mapping_2d, expect_2d))
+        self.assertTrue(torch.equal(fake_meta.get_slot_mapping_2d(), expect_2d))
 
     def test_init_clamps_decode_cudagraph_max_bs_when_max_capture_size_set(self):
         """Covers min(decode_cudagraph_max_bs, max_cudagraph_capture_size) in dsa __init__."""
@@ -324,7 +322,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             cudagraph_mode=cudagraph_mode,
         )
         b.decode_cudagraph_max_bs = 8
-        b.slot_mapping_2d = torch.zeros(8, 2, dtype=torch.int64)
+        b.slot_mapping = torch.zeros(8, dtype=torch.int64)
 
         class _Decode:
             def __init__(self):
@@ -356,8 +354,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
         )
         self.assertIs(out, fake_meta)
-        self.assertTrue(torch.equal(out.slot_mapping_2d, expect))
-        self.assertTrue(torch.equal(b.slot_mapping_2d[:2], expect))
+        self.assertTrue(torch.equal(out.get_slot_mapping_2d(), expect))
 
 
 class TestNPUDSAImplInit(unittest.TestCase):

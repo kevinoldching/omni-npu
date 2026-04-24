@@ -6,9 +6,10 @@ import torch
 import numpy as np
 from functools import wraps
 from importlib.metadata import entry_points
+from contextlib import contextmanager
 
 from vllm.utils.math_utils import cdiv
-from vllm.distributed import GroupCoordinator
+from vllm.distributed import GroupCoordinator, get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -491,6 +492,18 @@ class SPManager:
             it.slice_src(sp).copy_(it.slice_dst(tmp))
         return sp
 
+    def sp_to_tp(self, sp_x: torch.Tensor): # reorg SP/CP to TP
+        assert sp_x.dim() == 2 # [T, nD]
+        n = self.sp_size
+        D = sp_x.size(1) // n
+        sp_x = sp_x.view(-1, n, D)               # [T, n, D]          
+        sp_x = sp_x.transpose(0, 1).contiguous() # [n, T, D]
+        tp_x = torch.empty_like(sp_x)
+        torch.distributed.all_to_all_single(
+            tp_x.view(n, -1), sp_x.view(n, -1),
+            [1] * n, [1] * n, group=self.sp_comm,
+        )
+        return tp_x.view(-1, D) # [nT, D]
 
     @lazy_init
     def _scheme_cp_slice(self, cumlens: np.ndarray):
@@ -772,7 +785,8 @@ class SPManager:
 
 class DummySPManager:
 
-    def __init__(self, sp_group: GroupCoordinator):
+    def __init__(self, sp_group: GroupCoordinator = None):
+        sp_group = sp_group or get_tp_group()
         self.sp_size = sp_group.world_size
         # in dummy_run, we assert token_num divisible by sp_size
 
@@ -797,6 +811,9 @@ class DummySPManager:
     def ag_tokens(self, x: torch.Tensor):
         return torch.cat([x] * self.sp_size)
 
+    def sp_to_tp(self, x: torch.Tensor):
+        return x.view(x.size(0) * self.sp_size, -1)
+
     def cp_attn_meta(self) -> tuple:
         return None, None, None, None
 
@@ -808,6 +825,81 @@ class DummySPManager:
 
     def mome_split_and_cat(self, x: torch.Tensor):
         return x
+
+
+def get_batch_desc(attn_metadata=None):
+    if attn_metadata is None: # dummy_run
+        return slice(0, None), slice(0, 0), True, False
+
+    num_actual_tokens = attn_metadata.num_actual_tokens
+    num_decode_tokens = attn_metadata.num_decode_tokens
+    num_prefill_tokens = num_actual_tokens - num_decode_tokens
+
+    d_slice = slice(0, num_decode_tokens)
+    p_slice = slice(num_decode_tokens, num_actual_tokens)
+    has_decode = attn_metadata.num_decodes > 0
+    has_prefill = attn_metadata.num_prefills > 0
+    assert has_decode == bool(num_decode_tokens > 0)
+    assert has_prefill == bool(num_prefill_tokens > 0)
+
+    def slice_slot_mapping(m, s):
+        if m is not None:
+            m.slot_mapping = attn_metadata.slot_mapping[s]
+            if hasattr(attn_metadata, "get_slot_mapping_2d"):
+                m.slot_mapping_2d = attn_metadata.get_slot_mapping_2d()[s]
+
+    slice_slot_mapping(attn_metadata.prefill, p_slice)
+    slice_slot_mapping(attn_metadata.decode, d_slice)
+    return p_slice, d_slice, has_prefill, has_decode
+
+
+def lazy_zero_like(like: torch.Tensor):
+    class Tensor:
+        def __init__(self, like: torch.Tensor):
+            self.val = None
+            self.shape = like.shape
+            self.cfg = {"device": like.device, "dtype": like.dtype}
+
+        def tensor(self):
+            if self.val is None:
+                self.val = torch.zeros(self.shape, **self.cfg)
+            return self.val
+
+        def __setitem__(self, key, value):
+            if self.val is None and self.shape == value.shape:
+                self.val = value # directly ref
+            else:
+                self.tensor()[key] = value
+    return Tensor(like)
+
+@contextmanager
+def sp_disabled(
+    self: "Attention",
+    hidden_states: torch.Tensor,
+    sp_group: GroupCoordinator = None,
+):
+    assert hasattr(self, "ena_sp")
+    assert hasattr(self, "o_proj")
+    out = lazy_zero_like(hidden_states)
+    if self.ena_sp:
+        self.ena_sp = False
+        if hasattr(self.o_proj, "y_transform"):
+            y_transform = self.o_proj.y_transform
+            if y_transform == "ReduceScatter":
+                self.o_proj.y_transform = "AllReduce"
+
+        sp_group = sp_group or get_tp_group()
+        x = sp_group.all_gather(hidden_states, dim=0)
+        y = lazy_zero_like(x)
+        yield x, y, out
+        y = y.tensor().split(hidden_states.size(0))
+        out[:] = y[sp_group.rank_in_group]
+
+        self.ena_sp = True
+        if hasattr(self.o_proj, "y_transform"):
+            self.o_proj.y_transform = y_transform
+    else:
+        yield hidden_states, out, out
 
 
 def paged_scatter(

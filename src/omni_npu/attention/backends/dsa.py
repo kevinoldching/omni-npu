@@ -150,7 +150,7 @@ class NPUDSADecodeMetadata(MLACommonDecodeMetadata):
 
 @dataclass
 class NPUDSAMetadata(MLACommonMetadata[NPUDSADecodeMetadata]):
-    slot_mapping_2d: torch.Tensor = None
+    get_slot_mapping_2d = lambda: None
 
 
 class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
@@ -191,12 +191,6 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                 self.decode_cudagraph_max_bs,
                 self.compilation_config.max_cudagraph_capture_size,
             )
-
-        self.slot_mapping_2d = torch.empty(
-            (vllm_config.scheduler_config.max_num_batched_tokens, 2),
-            dtype=torch.int64,
-            device=device,
-        )
 
     def _build_decode(
         self,
@@ -253,26 +247,15 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                         prefill.query_start_loc, # [B + 1]
                     )
 
-        if metadata is not None:
-            slot_mapping_2d = torch.stack([
-                metadata.slot_mapping // self.kv_cache_spec.block_size,
-                metadata.slot_mapping % self.kv_cache_spec.block_size,
-            ], dim=-1)
-
-            # For cudagraph: copy to persistent buffer if applicable
-            if (
-                metadata.num_prefills == 0
-                and metadata.num_decodes <= self.decode_cudagraph_max_bs
-                and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
-            ):
-                self.slot_mapping_2d[:metadata.num_decodes].copy_(
-                    slot_mapping_2d[:metadata.num_decodes], non_blocking=True
-                )
-                slot_mapping_2d = self.slot_mapping_2d[:metadata.num_decodes]
-
-            metadata.slot_mapping_2d = slot_mapping_2d
+        # slot_mapping_2d for op "npu_ai_infra_scatter_block_update_"
+        # for graph capture, only called inside model
+        metadata.get_slot_mapping_2d = self._lazy_slot_mapping_2d(metadata.slot_mapping)
 
         return metadata
+
+    def _lazy_slot_mapping_2d(self, slots):
+        pg = self.kv_cache_spec.block_size
+        return lambda: torch.stack([slots // pg, slots % pg], dim=-1)
 
     def _generate_activate_mask(self, actual_seqs_num):
         self.mc2_mask.fill_(False)
