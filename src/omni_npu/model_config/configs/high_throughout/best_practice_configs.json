@@ -112,7 +112,7 @@
         }
     },
     {
-        "model": "gpt-oss",
+        "model": "gpt_oss",
         "hardware": "A3",
         "precision": "w8a8c16",
         "configs":{
@@ -122,7 +122,7 @@
         }
     },
     {
-        "model": "gpt-oss",
+        "model": "gpt_oss",
         "hardware": "A2",
         "precision": "w8a8c16",
         "configs":{

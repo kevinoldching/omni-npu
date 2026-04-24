@@ -20,6 +20,7 @@
         }
     },
     "operator_optimization_config": {
-        "decode_moe_dispatch_combine": true
+        "decode_moe_dispatch_combine": true,
+        "enable_prefetch": false
     }
 }
