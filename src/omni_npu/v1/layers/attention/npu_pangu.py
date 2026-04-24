@@ -2026,10 +2026,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
             # indexer_q parallel with indexer_k/w on main
             q_lora_event.wait(self.side_stream)
-
-            # Prefetch LI kvcache (indexer key cache = kv_cache[1]) before LI q_projection
-            torch_npu.npu_prefetch(kv_cache[1], q_lora, 20000000)
-
             indexer_q = self.indexer.wq_b(q_lora)
 
             # Wait for indexer_k/w from main before rope
@@ -2079,10 +2075,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
             topk_indices = self.indexer._apply_lightning_indexer(
                 indexer_q, indexer_weights, attn_metadata, kv_cache,
             )
-
-            # Prefetch SFA kvcache (main attention latent cache = kv_cache[0]) after LI
-            torch_npu.npu_prefetch(kv_cache[0], topk_indices, 20000000)
-
             # record_stream for k_nope/k_pe since main will use them for kvrmsnorm
             k_nope.record_stream(main_stream)
             k_pe.record_stream(main_stream)
