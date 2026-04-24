@@ -217,14 +217,22 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> NPUDSAMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+
+        metadata = super().build(
+            common_prefix_len, common_attn_metadata, fast_build
+        )
         if metadata.decode is not None and self.vllm_config.kv_transfer_config is not None:
             # for pd-mixed, TP is used, no need to use mc2_mask
-            metadata.decode.mc2_mask = self._generate_activate_mask(metadata.num_actual_tokens)
+            metadata.decode.mc2_mask = self._generate_activate_mask(
+                metadata.num_actual_tokens
+            )
 
         if metadata.prefill is not None:
-            metadata.prefill.query_cumlens = torch.cumsum(metadata.prefill.query_start_loc[1:] - metadata.prefill.query_start_loc[:-1], dim=0, dtype=torch.int32)
-            metadata.prefill.seq_lens = common_attn_metadata.seq_lens[-metadata.prefill.query_cumlens.shape[0]:]
+            metadata.prefill.query_cumlens = metadata.prefill.query_start_loc[1:]
+            metadata.prefill.seq_lens = common_attn_metadata.seq_lens[
+                metadata.num_decodes : metadata.num_decodes + metadata.num_prefills
+            ]
+
             if model_extra_config.parall_config.ena_context_parallel:
                 slot_mapping = metadata.slot_mapping[:metadata.num_actual_tokens]
                 metadata.prefill.sp_manager = SPManager(

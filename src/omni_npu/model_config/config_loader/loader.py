@@ -130,6 +130,7 @@ class ModelOperatorOptConfig:
 
     omni_disable_npu_add_rms_norm: bool = False
     use_noncontiguous_kv: bool = False
+    use_aicpu_fa_tiling: bool = False
     merge_q_kv_conv: bool = False # 是否合并qa_conv和compresskv_conv
 
     gmm_fr_token_threshold: int = 0 # 开启gmm_fr的token数阈值，小于等于阈值时开启，默认不开启

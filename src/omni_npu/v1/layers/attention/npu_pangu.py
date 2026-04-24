@@ -555,6 +555,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         self.is_prefill_node = (self.is_pd_disagg and \
             vllm_config.kv_transfer_config.kv_role == "kv_producer")
         assert model_extra_config.operator_opt_config.use_noncontiguous_kv
+        self.use_aicpu_fa_tiling = model_extra_config.operator_opt_config.use_aicpu_fa_tiling
         self.enable_flashcomm2 = model_extra_config.parall_config.enable_flashcomm2
         self.dummy_value_cache = torch.zeros(
             (1, cache_config.block_size, 1, self.kv_lora_rank),
@@ -1096,8 +1097,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         attn_metadata: Optional[MLACommonMetadata] = None,
     ) -> torch.Tensor:
 
-        query_cumlens = attn_metadata.decode.query_cumlens
-        num_actual_tokens = query_cumlens[-1]
+        num_actual_tokens = attn_metadata.decode.num_tokens
         kwargs = {
             "query": q_nope[:num_actual_tokens],
             "key": kv_cache[0],
@@ -1124,7 +1124,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         if self.on_ascend950:
             kwargs.update({
                 "num_heads": self.num_local_heads,
-                "actual_seq_lengths": query_cumlens,
+                "actual_seq_lengths": attn_metadata.decode.query_cumlens,
                 "actual_seq_lengths_kv": attn_metadata.decode.seq_lens,
                 "scale": self.scaling,
             })
@@ -1139,10 +1139,42 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 )
             else:
                 attn_output[:, :num_actual_tokens] = torch_npu._npu_attention_pioneer(**kwargs)[0]
-        else:
+        elif self.use_aicpu_fa_tiling:
+            current_stream = torch.npu.current_stream()
+            stream_limit = torch.npu.get_stream_limit(current_stream)
+            query_cumlens = attn_metadata.decode.query_cumlens.to(torch.int64)
+            seq_lens = attn_metadata.decode.seq_lens.to(torch.int64)
+            meta_data_args = {
+                "num_heads_q": self.num_local_heads,
+                "num_heads_kv": 1,
+                "head_dim_qk": q_nope.shape[-1],
+                "head_dim_v": kv_cache[0].shape[-1],
+                "actual_seq_lengths": query_cumlens,
+                "actual_seq_lengths_kv": seq_lens,
+                "sparse_mode": 4,
+                "pre_tokens": self.sliding_window - 1,
+                "next_tokens": 0,
+                "input_layout": "TND",
+                "input_layout_kv": "BnBsH",
+                "rope_head_dim": q_pe.shape[-1],
+                "k_sink_num": self.param_sink_number,
+                "block_size": self.block_size,
+                "aic_core_num": stream_limit["cube_core_num"],
+                "aiv_core_num": stream_limit["vector_core_num"],
+            }
+            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
             kwargs.update({
                 "num_query_heads": self.num_local_heads,
                 "actual_seq_qlen": query_cumlens,
+                "actual_seq_kvlen": seq_lens,
+                "softmax_scale": self.scaling,
+                "meta_data": meta_data,
+            })
+            attn_output[:, :num_actual_tokens] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
+        else:
+            kwargs.update({
+                "num_query_heads": self.num_local_heads,
+                "actual_seq_qlen": attn_metadata.decode.query_cumlens,
                 "actual_seq_kvlen": attn_metadata.decode.seq_lens,
                 "softmax_scale": self.scaling,
             })
@@ -1598,9 +1630,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
     ) -> torch.Tensor:
         assert attn_metadata is not None and attn_metadata.prefill is not None
 
-        sink_k_nope = self.kv_a_layernorm(self.param_sink_compressed_kv).unsqueeze(1)
-        sink_k_pe = self.param_sink_k_pe.unsqueeze(1)
-
         query_cumlens = attn_metadata.prefill.query_cumlens
         seq_lens = attn_metadata.prefill.seq_lens
         num_actual_tokens = query_cumlens[-1]
@@ -1619,9 +1648,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
             "next_tokens": 0,
             "block_table": attn_metadata.prefill.block_table,
             "block_size": self.block_size,
-            "key_sink": sink_k_nope,
-            "value_sink": sink_k_nope,
-            "key_rope_sink": sink_k_pe,
+            "key_sink": self.sink_k_nope,
+            "value_sink": self.sink_k_nope,
+            "key_rope_sink": self.sink_k_pe,
         }
 
         if self.on_ascend950:
@@ -1632,6 +1661,34 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "scale": self.scaling,
             })
             attn_output = torch_npu._npu_attention_pioneer(**kwargs)[0]
+        elif self.use_aicpu_fa_tiling:
+            query_cumlens = query_cumlens.to(torch.int64)
+            seq_lens = seq_lens.to(torch.int64)
+            meta_data_args = {
+                "num_heads_q": self.num_local_heads,
+                "num_heads_kv": 1,
+                "head_dim_qk": q_nope.shape[-1],
+                "head_dim_v": kv_cache[0].shape[-1],
+                "actual_seq_lengths": query_cumlens,
+                "actual_seq_lengths_kv": seq_lens,
+                "sparse_mode": 4,
+                "pre_tokens": self.sliding_window - 1,
+                "next_tokens": 0,
+                "input_layout": "TND",
+                "input_layout_kv": "BnBsH",
+                "rope_head_dim": q_pe.shape[-1],
+                "k_sink_num": self.param_sink_number,
+                "block_size": self.block_size,
+            }
+            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+            kwargs.update({
+                "num_query_heads": self.num_local_heads,
+                "actual_seq_qlen": query_cumlens,
+                "actual_seq_kvlen": seq_lens,
+                "softmax_scale": self.scaling,
+                "meta_data": meta_data,
+            })
+            attn_output = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
         else:
             kwargs.update({
                 "num_query_heads": self.num_local_heads,
@@ -1720,6 +1777,31 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "value_sink": sink_v,
                 "key_rope_sink": sink_k_pe,
             }
+            if self.use_aicpu_fa_tiling:
+                query_cumlens = attn_metadata.prefill.query_cumlens.to(torch.int64)
+                meta_data_args = {
+                    "num_heads_q": self.num_local_heads,
+                    "num_heads_kv": self.num_local_heads,
+                    "head_dim_qk": q_nope.shape[-1],
+                    "head_dim_v": v.shape[-1],
+                    "actual_seq_lengths": query_cumlens,
+                    "actual_seq_lengths_kv": query_cumlens,
+                    "sparse_mode": 4,
+                    "pre_tokens": self.sliding_window - 1,
+                    "next_tokens": 0,
+                    "input_layout": "TND",
+                    "input_layout_kv": "TND",
+                    "rope_head_dim": q_pe.shape[-1],
+                    "k_sink_num": sink_k_nope.shape[0],
+                    "block_size": self.block_size,
+                }
+                meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+                kwargs.update({
+                    "actual_seq_qlen": query_cumlens,
+                    "actual_seq_kvlen": query_cumlens,
+                    "meta_data": meta_data,
+                })
+
             attn_output = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
 
         return attn_output.view(-1, self.num_local_heads * self.v_head_dim)

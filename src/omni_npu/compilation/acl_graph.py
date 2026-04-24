@@ -312,11 +312,6 @@ class ACLGraphWrapper:
         runtime_shape = forward_context.batch_descriptor.num_tokens
         task_entries = graph_params.task_entries.get(runtime_shape)
         workspaces = graph_params.workspaces.get(runtime_shape)
-        if not task_entries or not workspaces:
-            raise RuntimeError(
-                f"No captured graph tasks or workspaces for "
-                f"runtime_shape={runtime_shape}."
-            )
 
         with torch.npu.stream(update_stream):
             for layer_name, task_entry in task_entries.items():
