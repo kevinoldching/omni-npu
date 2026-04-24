@@ -258,19 +258,7 @@ class NPUWorker(WorkerBase):
         scheduler_output: "SchedulerOutput",  # type: ignore[name-defined]
     ) -> Optional[Union[ModelRunnerOutput, AsyncModelRunnerOutput]]:
         if envs.VLLM_TORCH_PROFILER_DIR and self._use_token_for_profile:
-            # Count request arrivals (each curl = one entry in scheduled_new_reqs)
-            new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None) or []
-            if len(new_reqs) > 0 and not self.profile_already_start:
-                self._requests_seen += len(new_reqs)
-                if self._requests_seen > self.profiler_skip_requests:
-                    logger.info(
-                        "Profiler armed on request #%d (skipped %d)",
-                        self._requests_seen, self.profiler_skip_requests,
-                    )
-
-            if (not self.profile_already_start
-                    and self._requests_seen > self.profiler_skip_requests
-                    and scheduler_output.total_num_scheduled_tokens == self.profiler_token_threshold):
+            if not self.profile_already_start and scheduler_output.total_num_scheduled_tokens == self.profiler_token_threshold:
                 self.profiler.start()
                 self.profile_already_start = True
                 self.profile_step = 0
@@ -289,17 +277,14 @@ class NPUWorker(WorkerBase):
         # VLLM_TORCH_PROFILER_DIR=/path/to/save/trace
         # PROFILER_TOKEN_THRESHOLD=1
         # PROFILER_STOP_STEP=5
-        # PROFILER_SKIP_REQUESTS=2  (skip first N curl requests before arming)
         self.profile_already_start = False
         self.profile_step = 0
         self.profile_finished = False
-        self._requests_seen = 0
         self._use_token_for_profile = os.getenv("PROFILER_TOKEN_THRESHOLD") is not None
 
         if envs.VLLM_TORCH_PROFILER_DIR:
             self.profiler_token_threshold = int(os.environ.get('PROFILER_TOKEN_THRESHOLD',"1"))
             self.profiler_stop_step = int(os.environ.get('PROFILER_STOP_STEP',"5"))
-            self.profiler_skip_requests = int(os.environ.get('PROFILER_SKIP_REQUESTS',"0"))
             torch_profiler_trace_dir = envs.VLLM_TORCH_PROFILER_DIR
             logger.info("Profiling enabled. Traces will be saved to: %s",
                         torch_profiler_trace_dir)
