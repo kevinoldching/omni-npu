@@ -82,6 +82,7 @@ class DummyPrefillMeta:
     seq_lens: list[int]
     query_cumlens: list[int]
     max_query_len: int
+    block_table: torch.Tensor | None = None
 
 
 @dataclass
@@ -682,6 +683,7 @@ def test_npu_mla_prefill_matches_reference(
         seq_lens=[seq_len] * batch_size,
         query_cumlens=query_cumlens,
         max_query_len=seq_len,
+        block_table=block_table,
     )
     attn_metadata = DummyAttnMeta(
         prefill=prefill_meta,

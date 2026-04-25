@@ -824,6 +824,8 @@ class PanguUltraMoEForCausalLM(OpenPanguMoEModel, IsHybrid):
          or adjust `layer_types` accordingly.
     """
 
+    # Allow vLLM to keep APC enabled for this MOME-based model.
+    supports_mamba_prefix_caching = True
 
     @classmethod
     def get_mamba_state_dtype_from_config(

@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
 import pytest
@@ -585,6 +586,87 @@ def _patch_and_gen_configs(
 
 
 class TestNPUDeepseekMLAAttention:
+
+    @dataclass
+    class _PrefillRouteMeta:
+        chunked_context: object | None = None
+
+    def test_forward_prefill_routes_absorb_for_absorb_or_chunked_context(self):
+        with _patch_and_gen_configs(prefill_absorb=True) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+
+            module = NPUDeepseekMLAAttention(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                num_heads=env.num_heads,
+                qk_nope_head_dim=env.qk_nope_head_dim,
+                qk_rope_head_dim=env.qk_rope_head_dim,
+                v_head_dim=env.v_head_dim,
+                q_lora_rank=env.q_lora_rank,
+                kv_lora_rank=env.kv_lora_rank,
+                cache_config=None,
+                quant_config=None,
+                prefix="test_layer",
+            )
+            hidden_states = torch.zeros(2, env.hidden_size, **env.cfg_bf16)
+            cos = torch.zeros(2, 1, 1, env.qk_rope_head_dim, **env.cfg_bf16)
+            sin = torch.zeros_like(cos)
+
+            absorb_ret = torch.ones_like(hidden_states)
+            standard_ret = torch.zeros_like(hidden_states)
+            with (
+                patch.object(module, "_forward_prefill_absorb_pa", return_value=absorb_ret) as absorb_mock,
+                patch.object(module, "_forward_prefill_standard", return_value=standard_ret) as standard_mock,
+            ):
+                out = module._forward_prefill(
+                    hidden_states,
+                    cos,
+                    sin,
+                    attn_metadata=self._PrefillRouteMeta(),
+                )
+
+            assert out is absorb_ret
+            absorb_mock.assert_called_once()
+            standard_mock.assert_not_called()
+
+        with _patch_and_gen_configs(prefill_absorb=False) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+
+            module = NPUDeepseekMLAAttention(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                num_heads=env.num_heads,
+                qk_nope_head_dim=env.qk_nope_head_dim,
+                qk_rope_head_dim=env.qk_rope_head_dim,
+                v_head_dim=env.v_head_dim,
+                q_lora_rank=env.q_lora_rank,
+                kv_lora_rank=env.kv_lora_rank,
+                cache_config=None,
+                quant_config=None,
+                prefix="test_layer",
+            )
+            hidden_states = torch.zeros(2, env.hidden_size, **env.cfg_bf16)
+            cos = torch.zeros(2, 1, 1, env.qk_rope_head_dim, **env.cfg_bf16)
+            sin = torch.zeros_like(cos)
+
+            absorb_ret = torch.ones_like(hidden_states)
+            standard_ret = torch.zeros_like(hidden_states)
+            with (
+                patch.object(module, "_forward_prefill_absorb_pa", return_value=absorb_ret) as absorb_mock,
+                patch.object(module, "_forward_prefill_standard", return_value=standard_ret) as standard_mock,
+            ):
+                out = module._forward_prefill(
+                    hidden_states,
+                    cos,
+                    sin,
+                    attn_metadata=self._PrefillRouteMeta(chunked_context=object()),
+                )
+
+            assert out is absorb_ret
+            absorb_mock.assert_called_once()
+            standard_mock.assert_not_called()
 
     def _test_with_cfg(
         self,
