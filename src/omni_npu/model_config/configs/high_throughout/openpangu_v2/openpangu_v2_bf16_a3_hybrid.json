@@ -27,7 +27,7 @@
         }
     },
     "operator_optimization_config": {
-        "use_noncontiguous_kv": false,
+        "use_noncontiguous_kv": true,
         "enable_prefill_mla_absorb_pa": true,
         "enable_kv_rmsnorm_rope_cache": true,
         "decode_moe_dispatch_combine": true,
