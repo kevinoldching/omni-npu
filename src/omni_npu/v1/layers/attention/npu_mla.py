@@ -117,7 +117,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         self.quant_symbol = quant_config is not None
         self.prefix = prefix
         self._init_wuk_t_uv = False
-        self.is_pd_disagg = vllm_config.kv_transfer_config is not None
+        self.is_pd_disagg = getattr(vllm_config, "kv_transfer_config", None) is not None
 
         self.kv_nz = model_extra_config.operator_opt_config.kv_nz
         self.ena_sp = model_extra_config.parall_config.ena_seq_parallel
