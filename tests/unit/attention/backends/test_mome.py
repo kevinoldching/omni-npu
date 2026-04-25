@@ -47,14 +47,11 @@ class TestNPUMomeAttentionMetadataBuilder(unittest.TestCase):
         # Two decode rows; first request has 0 new tokens (diff segment 0)
         common = SimpleNamespace(
             num_reqs=2,
-            query_start_loc=torch.tensor([0, 0, 1], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([1, 0], dtype=torch.int32),
             block_table_tensor=torch.tensor([[42], [43]], dtype=torch.int32),
             max_query_len=1,
         )
-        common.compute_num_computed_tokens = lambda: torch.tensor(
-            [0, 0, 0], dtype=torch.int32
-        )
-        common.seq_lens = torch.tensor([1, 0], dtype=torch.int32)
 
         with patch.object(
             mome_mod,
@@ -63,5 +60,5 @@ class TestNPUMomeAttentionMetadataBuilder(unittest.TestCase):
         ):
             out = b.build(0, common, fast_build=False)
 
-        self.assertEqual(int(out.cache_indices[0].item()), int(PAD_SLOT_ID))
-        self.assertEqual(int(out.cache_indices[1].item()), 43)
+        self.assertEqual(int(out.cache_indices[0].item()), 42)
+        self.assertEqual(int(out.cache_indices[1].item()), int(PAD_SLOT_ID))
