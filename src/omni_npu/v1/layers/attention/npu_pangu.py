@@ -887,7 +887,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
         return target_page_size
 
     def process_weights_after_loading(self) -> None:
-        # Split q_b_proj into nope and pe halves to eliminate the split op in forward.
+        # For decode multi-stream paths, pre-split q_b_proj into nope/pe
+        # halves so the forward path can skip torch.split. Other paths
+        # (prefill cp/FC2, sequential) still use q_b_proj.
         q_b_weight = self.q_b_proj.weight.view(
             self.num_local_heads, self.qk_head_dim, self.q_lora_rank,
         )
@@ -903,8 +905,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 .contiguous(),
             requires_grad=False,
         )
-        del self.q_b_proj
-
         kv_b_proj_weight = self.kv_b_proj.weight.view(
             self.num_local_heads,
             self.qk_nope_head_dim + self.v_head_dim,
@@ -1319,9 +1319,15 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 sp_manager,
             )
         q_lora = self.q_a_layernorm(q_lora)
-        q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
-        q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
+        q = self.q_b_proj(q_lora)
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(
+            q,
+            [self.qk_nope_head_dim, self.qk_rope_head_dim],
+            dim=-1,
+        )
 
+        q_nope = q_nope.view(-1, self.num_local_heads, self.qk_nope_head_dim)
         q_nope = (
             torch_npu.npu_transpose_batchmatmul(q_nope, self.W_UK_T, perm_x1=(1, 0, 2), perm_y=(1, 0, 2))
                 .reshape(-1, self.num_local_heads, self.kv_lora_rank)
@@ -1519,8 +1525,13 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 mome_metadata,
             )
         q_lora = self.q_a_layernorm(q_lora)
-        q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
-        q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
+        q = self.q_b_proj(q_lora)
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(
+            q,
+            [self.qk_nope_head_dim, self.qk_rope_head_dim],
+            dim=-1,
+        )
         # FC2 is non-DSA prefill-only: no W_UK_T absorption needed
 
         q_pe = torch_npu.npu_rotary_mul(
@@ -1903,8 +1914,11 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
             )
         q_lora = self.q_a_layernorm(q_lora)
-        q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
-        q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
+        q = self.q_b_proj(q_lora)
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(
+            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
+        )
 
         if (
             is_decode
