@@ -414,6 +414,7 @@ class TestACLGraphWrapperCall:
         """When need_static_compile=True, runnable is called once before capture."""
         wrapper, ctx, mock_graph = wrapper_and_context
         wrapper.need_static_compile = True
+        wrapper.need_super_kernel_optimize = True
         wrapper.first_run_finished = False
 
         with patch("omni_npu.compilation.acl_graph."

@@ -138,10 +138,16 @@ class ACLGraphWrapper:
         self.npugraph_ex_config = (self.vllm_config.additional_config or {}).get(
             "npugraph_ex_config", {}
         )
-        self.need_static_compile = (
-            self.npugraph_ex_config.get("enable", False)
-            and self.npugraph_ex_config.get("static_kernel_compile", False)
-        )
+        self.need_super_kernel_optimize = False
+        self.need_static_compile = False
+        if self.npugraph_ex_config.get("enable", False):
+            self.need_super_kernel_optimize = \
+                self.npugraph_ex_config.get("super_kernel_optimize", False)
+            self.need_static_compile = (
+                self.need_super_kernel_optimize
+                or self.npugraph_ex_config.get("static_kernel_compile", False)
+            )
+
         # assert runtime_mode is not NONE(no aclgraph), otherwise, we don't
         # need to initialize a ACLGraphWrapper.
         assert self.runtime_mode != CUDAGraphMode.NONE
@@ -265,6 +271,10 @@ class ACLGraphWrapper:
             compilation_counter.num_cudagraph_captured += 1
             end = time.time()
             logger.debug(f"<<< Capturing aclgraph time {end - begin =}s")
+
+            if self.need_super_kernel_optimize:
+                logger.debug("<<< Running aclgraph super kernel optimize")
+                entry.aclgraph.super_kernel_optimize()
 
             # important: we need to return the output, rather than
             # the weak ref of the output, so that pytorch can correctly
