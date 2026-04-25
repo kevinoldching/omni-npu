@@ -427,7 +427,10 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         R, L = self.qk_rope_head_dim, self.kv_lora_rank
         slots = getattr(slots, "slot_mapping", slots)
         assert latent_kv.dim() == 2 and latent_kv.size(1) == R + L
-        assert slots is None or slots.size(0) == latent_kv.size(0)
+        # for pd-mixed with sequence parallel
+        if slots is not None and slots.size(0) != latent_kv.size(0):
+            n = slots.size(0)
+            latent_kv, cos, sin = latent_kv[:n], cos[:n], sin[:n]
         valid_cache = None not in [kv_cache, slots]
         nope_cache, rope_cache = kv_cache or (None, None)
 
@@ -710,6 +713,8 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         if block_table is None: # not PA
             k_nope, k_pe = keys
             metadata = get_forward_context().attn_metadata
+            if isinstance(metadata, dict):
+                metadata = metadata.get(f"{self.prefix}.attn")
             max_query_len = 1 if metadata is None else metadata.max_query_len
             sparse_mode = 3 if max_query_len > 1 else 0
             attn_mask = self.attn.impl.SHARE_MASK_TRIL_SPARSE if sparse_mode == 3 else None

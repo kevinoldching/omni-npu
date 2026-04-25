@@ -858,6 +858,82 @@ class TestNPUDeepseekMLAAttention:
         )
 
 
+@pytest.mark.unit
+def test_kv_norm_rope_cache_truncates_when_slots_shorter_than_latent_kv():
+    """pd-mixed + SP: slots size < latent_kv size -> truncate latent_kv/cos/sin."""
+    from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+
+    R, L = 64, 512
+    T_full, T_short = 8, 5
+
+    fake = NPUDeepseekMLAAttention.__new__(NPUDeepseekMLAAttention)
+    fake.qk_rope_head_dim = R
+    fake.kv_lora_rank = L
+    fake.noncontiguous_kv = False
+    fake.rope_interleaved = False
+    fake.kv_a_layernorm = lambda x: x
+    fake._apply_rope = lambda k_pe, cos, sin: k_pe
+
+    latent_kv = torch.zeros(T_full, R + L)
+    cos = torch.zeros(T_full)
+    sin = torch.zeros(T_full)
+    slots = torch.arange(T_short, dtype=torch.int64)
+
+    k_nope, k_pe = NPUDeepseekMLAAttention._kv_norm_rope_cache(
+        fake, latent_kv, cos, sin, slots, kv_cache=None, fused_op=False,
+    )
+    assert k_nope.shape == (T_short, 1, L)
+    assert k_pe.shape == (T_short, 1, R)
+
+
+@pytest.mark.unit
+def test_apply_standard_attention_resolves_dict_attn_metadata():
+    """attn_metadata can be a dict keyed by f'{prefix}.attn'; resolve before reading max_query_len."""
+    from omni_npu.v1.layers.attention import npu_mla as mla_mod
+    from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+
+    fake = NPUDeepseekMLAAttention.__new__(NPUDeepseekMLAAttention)
+    fake.prefix = "test_layer"
+    fake.scaling = 1.0
+    fake.attn = SimpleNamespace(impl=SimpleNamespace(SHARE_MASK_TRIL_SPARSE=None))
+
+    inner_meta = SimpleNamespace(max_query_len=5)
+    ctx = SimpleNamespace(
+        attn_metadata={"test_layer.attn": inner_meta},
+        capturing=False,
+    )
+
+    captured = {}
+
+    def fake_score(q, k, v, **kw):
+        captured.update(kw)
+        return (q.new_zeros(*q.shape[:2], v.size(-1)),)
+
+    T, N, D, R = 4, 2, 16, 8
+    with (
+        patch.object(mla_mod, "get_forward_context", return_value=ctx),
+        patch(
+            "torch.ops.npu",
+            npu_fused_infer_attention_score=MagicMock(side_effect=fake_score),
+        ),
+    ):
+        out = NPUDeepseekMLAAttention._apply_standard_attention(
+            fake,
+            q_nope=torch.zeros(T, N, D),
+            q_pe=torch.zeros(T, N, R),
+            keys=(torch.zeros(T, N, D), torch.zeros(T, N, R)),
+            values=None,
+            q_cumlens=torch.tensor([T]),
+            kv_lens=torch.tensor([T]),
+            block_table=None,
+            num_tokens=T,
+            layer_name="test_layer",
+        )
+
+    assert captured["sparse_mode"] == 3, "max_query_len from dict-resolved meta should drive sparse_mode=3"
+    assert out.shape == (T, N, D)
+
+
 # Allow running directly
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

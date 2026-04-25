@@ -527,6 +527,38 @@ def test_fused_moe_init_sets_gate_and_strategy_selector(layer_module, monkeypatc
 
 
 @pytest.mark.unit
+def test_weight_loader_skips_non_local_expert(layer_module):
+    module, _, _ = layer_module
+    fused = module.NPUFusedMoE.__new__(module.NPUFusedMoE)
+    fused.tp_rank = 0
+    fused._map_global_expert_id_to_local_expert_id = lambda eid: -1
+    fused._load_per_channel_weight_scale = lambda **kw: pytest.fail(
+        "scale loader must not run for non-local expert"
+    )
+
+    param = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.float32))
+    setattr(param, "quant_method", "channel")
+    setattr(param, "is_weight_transposed", False)
+
+    assert fused.weight_loader(
+        param=param,
+        loaded_weight=torch.ones(4),
+        weight_name="w13_weight_int4_scale",
+        shard_id="0",
+        expert_id=999,
+        return_success=True,
+    ) is False
+    assert fused.weight_loader(
+        param=param,
+        loaded_weight=torch.ones(4),
+        weight_name="w13_weight_int4_scale",
+        shard_id="0",
+        expert_id=999,
+        return_success=False,
+    ) is None
+
+
+@pytest.mark.unit
 def test_weight_loader_handles_non_full_load_transposed_branch(layer_module, monkeypatch):
     module, _, _ = layer_module
     super_weight_loader = MagicMock(return_value=True)

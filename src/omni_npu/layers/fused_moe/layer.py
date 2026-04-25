@@ -288,6 +288,8 @@ class NPUFusedMoE(FusedMoE):
             shard_dim = 0 if "bias" in weight_name else 1
             quant_method = getattr(param, "quant_method", None)
             expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
+            if expert_id == -1:
+                return False if return_success else None
             expert_data = param.data if full_load else param.data[expert_id]
             if quant_method == FusedMoeWeightScaleSupported.CHANNEL.value:
                 self._load_per_channel_weight_scale(

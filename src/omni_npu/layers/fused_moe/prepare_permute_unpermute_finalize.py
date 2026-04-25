@@ -511,8 +511,9 @@ class CommunicationStrategySelector:
         self.tp_size = get_tensor_model_parallel_world_size()
         self.dp_size = get_dp_group().world_size
 
-        self.max_dispatch_combine_threshold = os.getenv('MAX_DISPATCH_COMBINE_THRESHOLD',
-                                                        DEFAULT_MAX_DISPATCH_COMBINE_THRESHOLD)
+        self.max_dispatch_combine_threshold = int(os.getenv(
+            'MAX_DISPATCH_COMBINE_THRESHOLD',
+            DEFAULT_MAX_DISPATCH_COMBINE_THRESHOLD))
         if self.is_a2_device:
             assert self.max_dispatch_combine_threshold <= 256, \
             f"{self.max_dispatch_combine_threshold=} should be no larger than 256 on A2 devices."
