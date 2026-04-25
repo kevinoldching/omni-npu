@@ -397,6 +397,7 @@ class TestACLGraphWrapper:
         )
         default_aclgraph_wrapper._forward_context.batch_descriptor = batch_descriptor
         default_aclgraph_wrapper.need_static_compile = True
+        default_aclgraph_wrapper.need_super_kernel_optimize = True
         default_aclgraph_wrapper.first_run_finished = False
         default_aclgraph_wrapper.concrete_aclgraph_entries = {}
         default_aclgraph_wrapper.runnable = MagicMock(return_value=torch.tensor([1.0]))

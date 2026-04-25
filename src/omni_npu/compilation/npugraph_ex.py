@@ -43,8 +43,14 @@ class NpuGraphExAdaptor(CompilerInterface):
         # execute FX graph in eager mode before graph mode to optimize FX graph.
         config.debug.run_eagerly = True
         # static kernel switch, suitable for static shapes or scenes with less shape changes.
-        if npugraph_ex_config.get("static_kernel_compile", False):
+        if npugraph_ex_config.get("static_kernel_compile", False) or npugraph_ex_config.get("super_kernel_optimize", False):
             config.experimental_config.aclgraph._aclnn_static_shape_kernel = True
+            if "static_kernel_build_dir" in npugraph_ex_config:
+                config.experimental_config.aclgraph._aclnn_static_shape_kernel_build_dir = \
+                    npugraph_ex_config.get("static_kernel_build_dir")
+            # Control whether to enable super kernel optimize
+            if npugraph_ex_config.get("super_kernel_optimize", False):
+                config.experimental_config.aclgraph._super_kernel_optimize = True
         # Acquisition count limit configuration
         if npugraph_ex_config.get("capture_limit", 64) != 64:
             config.debug.aclgraph.static_capture_size_limit = npugraph_ex_config.get("capture_limit")
