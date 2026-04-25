@@ -32,7 +32,6 @@ from vllm.v1.spec_decode.eagle import EagleProposer, PADDING_SLOT_ID
 from omni_npu.attention.backends.mome import NPUMomeAttentionMetadataBuilder
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 
-
 logger = init_logger(__name__)
 
 EagleProposer_original_init = EagleProposer.__init__
@@ -270,7 +269,7 @@ class EagleProposerPatch(VLLMPatch):
                 # inside compute_logits. Active's propose/propose_multi_mtp
                 # interleaves these two calls per spec step; batching all
                 # compute_logits after the loop deadlocks with num_spec > 1.
-                if getattr(self.runner, "dp_parallel_lmhead", False) and not is_profile:
+                if getattr(self.runner, "lmhead_tp", False) and not is_profile:
                     last_hs = (
                         ret_hidden_states if self.method == "mtp"
                         else ret_hidden_states[0]

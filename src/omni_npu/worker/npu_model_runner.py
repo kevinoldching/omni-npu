@@ -62,6 +62,7 @@ from omni_npu.plugin_decorators import (
 )
 from omni_npu.v1.layers.vocab_parallel_embedding import NPUParallelLMHead
 from omni_npu.model_config.config_loader.loader import model_extra_config
+from vllm.distributed import get_dp_group
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -86,7 +87,7 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         with switch_torch_device():
             super().__init__(vllm_config, device)
-        self.dp_parallel_lmhead = model_extra_config.parall_config.ena_dp_lmhead_parallel
+        self.lmhead_tp = model_extra_config.parall_config.ena_dp_lmhead_parallel and get_dp_group().world_size > 1
         # is_mm_prefix_lm is used in _build_attention_metadata
         self.is_mm_prefix_lm = self.model_config.is_mm_prefix_lm
 
@@ -737,7 +738,7 @@ class NPUModelRunner(GPUModelRunner):
         (CPU tensor, int() is free). Called inside set_forward_context;
         compute_logits afterwards reads the class attribute and skips its
         own per-call DP size-allgather + host sync."""
-        if not self.dp_parallel_lmhead:
+        if not self.lmhead_tp:
             return
         dp_meta = getattr(forward_context, "dp_metadata", None)
         if dp_meta is None:
@@ -759,7 +760,7 @@ class NPUModelRunner(GPUModelRunner):
         num_scheduled_tokens: np.ndarray,
         is_profile: bool,
     ) -> None:
-        if not self.dp_parallel_lmhead or is_profile:
+        if not self.lmhead_tp or is_profile:
             return
         logit_indices = torch.from_numpy(
             np.cumsum(num_scheduled_tokens) - 1
