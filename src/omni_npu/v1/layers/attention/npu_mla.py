@@ -118,19 +118,10 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         self.prefix = prefix
         self._init_wuk_t_uv = False
         self.is_pd_disagg = getattr(vllm_config, "kv_transfer_config", None) is not None
-        scheduler_cfg = getattr(vllm_config, "scheduler_config", None)
-        cache_cfg = getattr(vllm_config, "cache_config", None)
-        task_cfg = getattr(model_extra_config, "task_config", None)
-        self.enable_chunked_prefill = bool(getattr(
-            scheduler_cfg, "enable_chunked_prefill",
-            getattr(task_cfg, "enable_chunked_prefill", False)))
-        self.enable_prefix_caching = bool(getattr(
-            cache_cfg, "enable_prefix_caching",
-            getattr(task_cfg, "enable_prefix_caching", False)))
 
         self.kv_nz = model_extra_config.operator_opt_config.kv_nz
         self.ena_sp = model_extra_config.parall_config.ena_seq_parallel
-        self.mla_absorb = model_extra_config.operator_opt_config.enable_prefill_mla_absorb_pa or self.enable_chunked_prefill or self.enable_prefix_caching
+        self.mla_absorb = model_extra_config.operator_opt_config.enable_prefill_mla_absorb_pa
         self.use_mome = getattr(config, "use_mome", False)
         self.noncontiguous_kv = model_extra_config.operator_opt_config.use_noncontiguous_kv
         self.param_sink_number = getattr(config, "param_sink_number", 0)
