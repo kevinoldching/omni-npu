@@ -1759,16 +1759,11 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
             )
         q_lora = self.q_a_layernorm(q_lora)
+        q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
+        q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
+
         if is_decode:
-            q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
-            q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
             q_nope = self._w_uk_t_absorb(q_nope)
-        else:
-            q = self.q_b_proj(q_lora)
-            q = q.view(-1, self.num_local_heads, self.qk_head_dim)
-            q_nope, q_pe = torch.split(
-                q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
-            )
 
         q_pe = self._q_rope(q_pe, cos, sin)
         q_nope = q_nope.contiguous()
