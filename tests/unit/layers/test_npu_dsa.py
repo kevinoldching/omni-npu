@@ -689,9 +689,11 @@ def _mock_forward_context(seq_lens: list, mode: str="prefill", use_mome=False):
         from omni_npu.attention.backends.utils import paged_cache
         if model_extra_config.parall_config.ena_seq_parallel:
             metadata = ctx.attn_metadata.prefill
+            computed_lens = metadata.seq_lens - (metadata.query_start_loc[1:] - metadata.query_start_loc[:-1])
             metadata.sp_manager = SPManager.init_cp(
                 sp_group=get_tp_group(),
                 cumlens=metadata.query_start_loc,
+                computed_lens=computed_lens,
                 block_table_ref=metadata.block_table,
                 table_size=metadata.block_table.size(1),
             )
@@ -934,6 +936,8 @@ class TestNPUDeepseekSparseAttention:
         qk_nope_head_dim: int = 512,
         rope_type: str = "deepseek_yarn",
         param_sink_number: int = 0,
+        seq_lens: list | None = None,
+        o_proj_unit_tp: bool = False,
     ):
         def init_flash_comm(linear):
             if ena_seq_parallel:
@@ -943,7 +947,11 @@ class TestNPUDeepseekSparseAttention:
                     if "kv_b_proj" in linear.prefix:
                         linear.tp_size = 1
                 if "o_proj" in linear.prefix:
-                    linear.y_transform = "ReduceScatter"
+                    if o_proj_unit_tp:
+                        linear.tp_size = 1
+                        linear.y_transform = "NoOp"
+                    else:
+                        linear.y_transform = "ReduceScatter"
 
         with _patch_and_gen_configs(
             mode=mode,
@@ -957,6 +965,7 @@ class TestNPUDeepseekSparseAttention:
             rope_type=rope_type,
             init_flash_comm=init_flash_comm,
             param_sink_number=param_sink_number,
+            seq_lens=seq_lens if seq_lens is not None else [32, 47],
         ) as (cfg, vllm_cfg, env):
             from omni_npu.v1.layers.attention.npu_dsa import (
                 NPUDeepseekSparseAttention,
@@ -1078,6 +1087,23 @@ class TestNPUDeepseekSparseAttention:
             use_mome=True,
             use_noncontiguous_kv=True,
             param_sink_number=128,
+        )
+
+    def test_prefill_mome_cp_short_seq_no_mome_query_start_o_proj_tp1(self):
+        """
+        _forward_prefill_cp: use_mome but SPManager.init_cp skips _scheme_cp_mome when
+        any seq len < 4*sp_size (e.g. [8,8] on sp_size=4), so hasattr cp_mome_query_start_loc
+        is false. With o_proj.tp_size==1, the early return after _maybe_mome_out is taken.
+        """
+        self._test_with_cfg(
+            mode="prefill",
+            ena_seq_parallel=True,
+            ena_context_parallel=True,
+            use_mome=True,
+            use_noncontiguous_kv=True,
+            param_sink_number=128,
+            seq_lens=[8, 8],
+            o_proj_unit_tp=True,
         )
 
     def test_decode_mome(self):

@@ -864,9 +864,10 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             sp_sin = sp_manager.slice_tokens(sin, cached="sin")
 
         q = self.q_a_proj(x)[0]                  # TD
+        q = sp_manager.ag_tokens(q) if self.ena_sp and self.use_mome else q
         q = self._maybe_mome_q(q, get_mome_args) # TD
         q = self.q_a_layernorm(q)                # TD
-        q_lora = sp_manager.ag_tokens(q) if self.ena_sp else q
+        q_lora = sp_manager.ag_tokens(q) if self.ena_sp and not self.use_mome else q
 
         q_nope, q_pe = self._q_absorb(q_lora, cos, sin) # TND
 
@@ -948,9 +949,18 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                       sp_manager.cp_slice(sin, cached="sin"))
 
         q_lora = self.q_a_proj(sp_x)[0]      # TD, sp
-        q_lora = sp_manager.sp_to_cp(q_lora) # TD, cp
+
         if self.use_mome:
-            q_lora = self._apply_mome_prefill_cp(q_lora, 0, sp_manager)
+            if hasattr(sp_manager, "cp_mome_query_start_loc"):
+                q_lora = sp_manager.sp_to_cp(q_lora) # TD, cp
+                q_lora = self._apply_mome_prefill_cp(q_lora, 0, sp_manager)
+            else:
+                q_lora = sp_manager.ag_tokens(q_lora)
+                q_lora = self._maybe_mome_q(q_lora, get_mome_args)  # TD
+                q_lora = sp_manager.cp_slice(q_lora)                # TD, cp
+        else:
+            q_lora = sp_manager.sp_to_cp(q_lora) # TD, cp
+
         q_lora = self.q_a_layernorm(q_lora)  # TD, cp
         q_nope, q_pe = self._q_absorb(q_lora, *cp_cos_sin) # TND, full head, cp
 
@@ -994,7 +1004,16 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         cp_out = self._post_attn_absorb(cp_out)
 
         if self.use_mome:
-            cp_out = self._apply_mome_prefill_cp(cp_out, 2, sp_manager)
+            if hasattr(sp_manager, "cp_mome_query_start_loc"):
+                cp_out = self._apply_mome_prefill_cp(cp_out, 2, sp_manager)
+            else:
+                cp_out = sp_manager.cp_to_sp(cp_out)  # sp
+                cp_out = sp_manager.ag_tokens(cp_out) # TD
+                cp_out = self._maybe_mome_out(cp_out, get_mome_args) # TD
+                if self.o_proj.tp_size == 1:
+                    cp_out = sp_manager.slice_tokens(cp_out)
+                return self.o_proj(cp_out)[0]
+
         if self.o_proj.tp_size > 1:
             cp_out = sp_manager.sp_to_tp(cp_out)
         cp_out = self.o_proj(cp_out)[0]

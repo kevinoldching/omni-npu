@@ -461,7 +461,6 @@ class NPUPanguIndexer(torch.nn.Module):
 
     def forward_cp(
         self,
-        cp_x: torch.Tensor,
         sp_x: torch.Tensor,
         q_lora: torch.Tensor,
         sp_cos: torch.Tensor,
@@ -501,7 +500,8 @@ class NPUPanguIndexer(torch.nn.Module):
         k = torch.cat([k_pe, k_nope], dim=-1)
         k = sp_manager.ag_tokens(k)
 
-        weights = self.weights_proj(cp_x)
+        weights = self.weights_proj(sp_x)
+        weights = sp_manager.sp_to_cp(weights)
         self._update_indexer_cache(
             k,
             attn_metadata.slot_mapping,
@@ -1364,18 +1364,34 @@ class NPUPanguSparseAttention(torch.nn.Module):
         sp_sin = sp_manager.slice_tokens(sin, cached="sin")
         cp_cos = sp_manager.cp_slice(cos, cached="cos")
         cp_sin = sp_manager.cp_slice(sin, cached="sin")
-        sp_x, cp_x = hidden_states, sp_manager.sp_to_cp(hidden_states)
+        sp_x = hidden_states
 
         ### Q stream begins ###
-        q_lora = self.q_a_proj(cp_x)
+        q_lora = self.q_a_proj(sp_x)
+
         if self.use_mome:
-            q_lora = self._apply_MOME_prefill_cp(
-                q_lora,
-                self.qa_conv,
-                0,
-                mome_metadata,
-                sp_manager,
-            )
+            if hasattr(sp_manager, "cp_mome_query_start_loc"):
+                q_lora = sp_manager.sp_to_cp(q_lora)
+                q_lora = self._apply_MOME_prefill_cp(
+                    q_lora,
+                    self.qa_conv,
+                    0,
+                    mome_metadata,
+                    sp_manager,
+                )
+            else:
+                q_lora = sp_manager.ag_tokens(q_lora)
+                q_lora = self._apply_MOME(
+                    q_lora,
+                    self.qa_conv,
+                    0,
+                    attn_metadata,
+                    mome_metadata,
+                )
+                q_lora = sp_manager.cp_slice(q_lora)
+        else:
+            q_lora = sp_manager.sp_to_cp(q_lora)
+
         q_lora = self.q_a_layernorm(q_lora)
         q = self.q_b_proj(q_lora)
         q = q.view(-1, self.num_local_heads, self.qk_head_dim)
@@ -1405,7 +1421,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
         kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
         ### Indexer stream begins ###
         topk_indices = self.indexer.forward_cp(
-            cp_x,
             sp_x,
             q_lora,
             sp_cos,
@@ -1469,13 +1484,27 @@ class NPUPanguSparseAttention(torch.nn.Module):
         )
 
         if self.use_mome:
-            attn_output = self._apply_MOME_prefill_cp(
-                attn_output,
-                self.o_conv,
-                2,
-                mome_metadata,
-                sp_manager,
-            )
+            if hasattr(sp_manager, "cp_mome_query_start_loc"):
+                attn_output = self._apply_MOME_prefill_cp(
+                    attn_output,
+                    self.o_conv,
+                    2,
+                    mome_metadata,
+                    sp_manager,
+                )
+            else:
+                attn_output = sp_manager.cp_to_sp(attn_output)
+                attn_output = sp_manager.ag_tokens(attn_output)
+                attn_output = self._apply_MOME(
+                    attn_output,
+                    self.o_conv,
+                    2,
+                    attn_metadata,
+                    mome_metadata,
+                )
+                if self.o_proj.tp_size == 1:
+                    attn_output = sp_manager.slice_tokens(attn_output)
+                return self.o_proj(attn_output)
 
         hidden_states = self.o_proj(attn_output)
         return sp_manager.cp_to_sp(hidden_states)
@@ -2357,14 +2386,13 @@ def npu_pangu_forward(
         has_decode = attn_metadata.num_decodes > 0
         has_prefill = attn_metadata.num_prefills > 0
 
-        enable_cp = model_extra_config.parall_config.ena_context_parallel and self.is_dsa_layer \
-                    and not has_decode and num_actual_tokens > attn_metadata.num_prefills * self.tp_size * 2
+        enable_cp = model_extra_config.parall_config.ena_context_parallel and self.is_dsa_layer
         enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer
 
         # Only skip the global all_gather when the FC2 path will actually run
         # (pure prefill, no decode). Mixed batch and decode paths still need it.
         if self.tp_size > 1:
-            if not self.all2all_backend == "naive" and not enable_cp and not (enable_flashcomm2 and has_prefill and not has_decode):
+            if not self.all2all_backend == "naive" and ((not enable_cp and not (enable_flashcomm2 and has_prefill and not has_decode)) or (has_decode and has_prefill)):
                 hidden_states = get_tp_group().all_gather(hidden_states, dim=0)
 
         if has_decode and has_prefill:
@@ -2395,7 +2423,11 @@ def npu_pangu_forward(
             )
             
             self._restore_phase_metadata(attn_metadata)
-
+            if self.o_proj.tp_size == 1:
+                tp_rank = get_tp_group().rank_in_group
+                tp_size = get_tp_group().world_size
+                chunk_size = hidden_states.shape[0] // tp_size
+                hidden_states = hidden_states[chunk_size * tp_rank:chunk_size * (tp_rank + 1)]
         elif attn_metadata.prefill is not None:
             if enable_cp:
                 assert self.all2all_backend != "naive", "Context parallel is not supported with naive all2all backend"

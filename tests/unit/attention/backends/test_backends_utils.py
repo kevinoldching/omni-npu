@@ -560,6 +560,32 @@ def _sp_manager_for_mome(monkeypatch, sp_size: int, sp_rank: int) -> SPManager:
     mock_group.device_group = Mock()
     return SPManager(mock_group)
 
+def test_init_cp_with_computed_lens_prefill_all_zero(monkeypatch):
+    """init_cp 要求显式传入 computed_lens（全 prefill 时可为每请求 0 长度缓存前缀）。"""
+    monkeypatch.setattr(
+        _utils,
+        "current_platform",
+        SimpleNamespace(device_type="cpu"),
+    )
+    mock_g = Mock()
+    mock_g.world_size = 2
+    mock_g.rank_in_group = 0
+    mock_g.device_group = Mock()
+    blk = torch.zeros(1, 2, dtype=torch.int32)
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    computed = torch.zeros(cu.size(0) - 1, dtype=cu.dtype)  # [1]
+    m = _utils.SPManager.init_cp(
+        sp_group=mock_g,
+        cumlens=cu,
+        computed_lens=computed,
+        cumlens_np=None,
+        page_size=128,
+        table_size=128,
+        block_table_ref=blk,
+    )
+    cl1, _, _, _ = m.cp_attn_meta_2()
+    assert cl1 is not None
+
 
 class TestSPManagerMomeSchemeCpMome:
     """Tests for SPManager._scheme_cp_mome."""
@@ -567,8 +593,8 @@ class TestSPManagerMomeSchemeCpMome:
     def test_rank0_single_request(self, monkeypatch):
         """Rank 0: one request, verify split sizes and tail metadata."""
         mgr = _sp_manager_for_mome(monkeypatch, sp_size=2, sp_rank=0)
-        cumlens = np.array([0, 8], dtype=np.int32)
-        mgr._scheme_cp_mome(cumlens, mome_kernel_width=3)
+        seq_lens = np.array([8], dtype=np.int32)
+        mgr._scheme_cp_mome(seq_lens, mome_kernel_width=3)
 
         assert mgr.mome_prefix_size == 2
         assert mgr.cp_mome_phase_split_sizes == (2,)
@@ -585,19 +611,22 @@ class TestSPManagerMomeSchemeCpMome:
     def test_rank1_single_request(self, monkeypatch):
         """Non-zero rank uses factor=2 in core length."""
         mgr = _sp_manager_for_mome(monkeypatch, sp_size=2, sp_rank=1)
-        cumlens = np.array([0, 8], dtype=np.int32)
-        mgr._scheme_cp_mome(cumlens, mome_kernel_width=3)
+        seq_lens = np.array([8], dtype=np.int32)
+        mgr._scheme_cp_mome(seq_lens, mome_kernel_width=3)
 
         assert mgr.cp_mome_merged_core_split_sizes == (8,)
         assert mgr.cp_mome_merged_split_sizes == (12,)
 
     def test_two_requests_start_loc_cumsum(self, monkeypatch):
+        """Two requests: cdiv(seq_len, 4) phase splits; cumsum of merged per-req lengths."""
         mgr = _sp_manager_for_mome(monkeypatch, sp_size=2, sp_rank=0)
-        cumlens = np.array([0, 8, 16], dtype=np.int32)
-        mgr._scheme_cp_mome(cumlens, mome_kernel_width=3)
+        seq_lens = np.array([8, 16], dtype=np.int32)
+        mgr._scheme_cp_mome(seq_lens, mome_kernel_width=3)
 
-        assert mgr.cp_mome_phase_split_sizes == (2, 2)
-        assert mgr.cp_mome_query_start_loc.tolist() == [0, 10, 20]
+        # frag_num=4, cp_query_split_lens = cdiv([8,16],4) = [2,4]
+        assert mgr.cp_mome_phase_split_sizes == (2, 4)
+        # rank0 factor=1: core = [2*2+2, 2*4+2] = [6,10], tail = min(8,4)=4 each -> merged [10,14]
+        assert mgr.cp_mome_query_start_loc.tolist() == [0, 10, 24]
 
 
 class TestSPManagerMomeSuffixExchange:
@@ -605,7 +634,7 @@ class TestSPManagerMomeSuffixExchange:
 
     def test_rank0_phase1_suffix_from_gather(self, monkeypatch):
         mgr = _sp_manager_for_mome(monkeypatch, sp_size=2, sp_rank=0)
-        mgr._scheme_cp_mome(np.array([0, 8], dtype=np.int32), mome_kernel_width=3)
+        mgr._scheme_cp_mome(np.array([8], dtype=np.int32), mome_kernel_width=3)
 
         # x: one req, 4 rows — phase0 [1,2], phase1 [3,4]
         x = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
@@ -629,7 +658,7 @@ class TestSPManagerAppendMomeReqGlobalTails:
 
     def test_tail_appended_matches_phase1_tokens(self, monkeypatch):
         mgr = _sp_manager_for_mome(monkeypatch, sp_size=1, sp_rank=0)
-        mgr._scheme_cp_mome(np.array([0, 8], dtype=np.int32), mome_kernel_width=3)
+        mgr._scheme_cp_mome(np.array([8], dtype=np.int32), mome_kernel_width=3)
 
         monkeypatch.setattr(
             torch.distributed,
@@ -649,7 +678,7 @@ class TestSPManagerAppendMomeReqGlobalTails:
     def test_no_tail_append_when_tail_len_zero(self, monkeypatch):
         """Branch req_tail_len==0: output equals input (no extra tail rows)."""
         mgr = _sp_manager_for_mome(monkeypatch, sp_size=1, sp_rank=0)
-        mgr._scheme_cp_mome(np.array([0, 8], dtype=np.int32), mome_kernel_width=3)
+        mgr._scheme_cp_mome(np.array([8], dtype=np.int32), mome_kernel_width=3)
         mgr.cp_mome_req_tail_append_lens = (0,)
         monkeypatch.setattr(
             torch.distributed,
@@ -667,7 +696,7 @@ class TestSPManagerMomeSplitAndCat:
 
     def test_restores_zigzag_chunks(self, monkeypatch):
         mgr = _sp_manager_for_mome(monkeypatch, sp_size=1, sp_rank=0)
-        mgr._scheme_cp_mome(np.array([0, 8], dtype=np.int32), mome_kernel_width=3)
+        mgr._scheme_cp_mome(np.array([8], dtype=np.int32), mome_kernel_width=3)
 
         # merged per req: 14 rows — core regions [0:4], [4:6] pad, [6:10] phase1, [10:14] tail
         merged = torch.zeros(14, 1)

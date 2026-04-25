@@ -347,11 +347,13 @@ class SPManager:
     def init_cp(
         sp_group: GroupCoordinator,
         cumlens: torch.Tensor,         # [B + 1]
+        computed_lens: torch.Tensor,   # [B]
         cumlens_np: np.ndarray = None, # [B + 1]
         page_size: int = 128,
         table_size: int = 128,
         block_table_ref: torch.Tensor = None,
         mome_kernel_width: int = 3,
+        has_chunked_context: bool = False,
     ):
         if cumlens_np is None:
             cumlens_np = np.array(cumlens.tolist(), dtype=np.int32)
@@ -361,11 +363,13 @@ class SPManager:
 
         sp_manager = SPManager(sp_group)
         sp_manager._scheme_sp_ctrl(cumlens_np[-1])
-        sp_manager._scheme_cp_attn(cumlens, block_table_ref, page_size, table_size)
+        sp_manager._scheme_cp_attn(cumlens, computed_lens, block_table_ref, page_size, table_size)
         sp_manager._scheme_cp_slice(cumlens_np)
         sp_manager._scheme_cp_reorg(cumlens_np)
         if mome_kernel_width > 1:
-            sp_manager._scheme_cp_mome(cumlens_np, mome_kernel_width)
+            seq_lens = np.diff(cumlens_np)
+            if all(seq_len >= 4 * sp_manager.sp_size for seq_len in seq_lens) and not has_chunked_context:
+                sp_manager._scheme_cp_mome(seq_lens, mome_kernel_width)
         return sp_manager
 
     @lazy_init
@@ -537,15 +541,15 @@ class SPManager:
 
 
     @lazy_init
-    def _scheme_cp_attn(self, cumlens: torch.Tensor, blk_table_ref: torch.Tensor, pg: int, tab: int):
+    def _scheme_cp_attn(self, cumlens: torch.Tensor, computed_lens: torch.Tensor, blk_table_ref: torch.Tensor, pg: int, tab: int):
         frag_num = self.sp_size * 2
         cumlens = cumlens.to(torch.int32)    # [B + 1]
         seq_lens = cumlens.diff()            # [B]
         frag_lens = cdiv(seq_lens, frag_num) # [B]
         seq_blks = cdiv(seq_lens, pg)   # [B]
 
-        kv_lens_1 = frag_lens * (self.sp_rank + 1)                # [B]
-        kv_lens_2 = frag_lens * (frag_num - self.sp_rank)         # [B]
+        kv_lens_1 = computed_lens + frag_lens * (self.sp_rank + 1)                # [B]
+        kv_lens_2 = computed_lens + frag_lens * (frag_num - self.sp_rank)         # [B]
         frag_cumlens = frag_lens.cumsum(dim=0, dtype=torch.int32) # [B]
         self.cp_attn_metadata_half = (frag_cumlens, frag_cumlens, kv_lens_1, kv_lens_2)
 
@@ -584,7 +588,7 @@ class SPManager:
                 zip(y.split(align_lens), seq_lens)])
         return y.view(-1, pg, 1, x.size(-1))
 
-    def _scheme_cp_mome(self, cumlens: np.ndarray, mome_kernel_width: int):
+    def _scheme_cp_mome(self, seq_lens: np.ndarray, mome_kernel_width: int):
         """
         TP4, req_num = 2 for example, 8 chunks per request in total
         r0 means req0, c0 means chunk0
@@ -611,7 +615,6 @@ class SPManager:
         """
 
         self.mome_prefix_size = mome_kernel_width - 1
-        seq_lens = np.diff(cumlens)
         frag_num = self.sp_size * 2
         cp_query_split_lens = cdiv(seq_lens, frag_num)
         self.cp_mome_phase_split_sizes = tuple(int(req_len) for req_len in cp_query_split_lens.tolist())
@@ -772,15 +775,6 @@ class SPManager:
             phase1_chunk = merged_chunk[phase1_start:phase1_start + req_len]
             restored_chunks.extend([phase0_chunk, phase1_chunk])
         return torch.cat(restored_chunks, dim=0)
-
-    def __repr__(self):
-        return f"""SPManager(
-            sp_size={self.sp_size}, 
-            sp_rank={self.sp_rank}, 
-            init_zigzag={self.init_zigzag},
-            cp_mome_query_start_loc={self.cp_mome_query_start_loc},
-            cp_mome_req_split_sizes={self.cp_mome_req_split_sizes},
-        )"""
 
 
 class DummySPManager:

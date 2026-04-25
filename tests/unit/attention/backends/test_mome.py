@@ -53,6 +53,12 @@ class TestNPUMomeAttentionMetadataBuilder(unittest.TestCase):
             max_query_len=1,
         )
 
+        def _compute_num_computed_tokens():
+            q_lens = common.query_start_loc[1:] - common.query_start_loc[:-1]
+            return common.seq_lens - q_lens
+
+        common.compute_num_computed_tokens = _compute_num_computed_tokens
+
         with patch.object(
             mome_mod,
             "split_decodes_and_prefills",
