@@ -1,11 +1,8 @@
-# test_npu_mla.py
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-#
-# UT for NPUDeepseekMLAAttention (MLA module), adapted from DSA UT style.
-# All mocks are embedded, can be run directly with pytest.
 
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
 import pytest
@@ -117,17 +114,15 @@ def _mock_torch_npu():
     def interleave_rope(x, cos, sin):
         return x
 
-    def transpose_batchmatmul(x, weight=None, perm_x1=None, perm_x2=None, perm_y=None):
-        # Match torch_npu.npu_transpose_batchmatmul (see npu_mla._q_absorb / _post_attn_absorb)
+    def transpose_batchmatmul(x, weight=None, perm_y=None):
         if weight is not None:
-            assert x.dim() == 3
-            assert weight.dim() == 3
-            x_perm = x.permute(*perm_x1) if perm_x1 else x
-            weight_perm = weight.permute(*perm_x2) if perm_x2 else weight
-            out = torch.bmm(x_perm, weight_perm)
-            if perm_y is not None:
-                out = out.permute(*perm_y)
-            return out
+            # x: [N, T, D] or [T, N, D] depending on usage
+            # Simple matmul simulation
+            if x.dim() == 3:
+                out = torch.matmul(x, weight)
+                if perm_y is not None:
+                    out = out.permute(*perm_y)
+                return out
         return x
 
     def scatter_nd_update_(x, indices, updates):
@@ -203,7 +198,7 @@ def _mock_mome():
     class MockMomeAttention:
         def __init__(self, *args, **kwargs):
             pass
-        def __call__(self, x, **kwargs):
+        def __call__(self, x, *args, **kwargs):
             return x
 
     import omni_npu.v1.layers.attention.npu_mla as mla_mod
@@ -456,7 +451,6 @@ def _mock_forward_context(
 
     class _StageMetadata:
         def __init__(self, q_lens: list, kv_lens: list, pg: int = 128):
-            # Match NPUDSA/vLLM: query_cumlens = cumsum(per-request q lens); query_start_loc = [0, ...prefix sums]
             cu_q_lens = torch.cumsum(torch.tensor(q_lens, **cfg_i32), dim=0)
             self.query_cumlens = cu_q_lens
             self.query_start_loc = torch.tensor([0] + cu_q_lens.tolist(), **cfg_i32)
@@ -593,6 +587,87 @@ def _patch_and_gen_configs(
 
 class TestNPUDeepseekMLAAttention:
 
+    @dataclass
+    class _PrefillRouteMeta:
+        chunked_context: object | None = None
+
+    def test_forward_prefill_routes_absorb_for_absorb_or_chunked_context(self):
+        with _patch_and_gen_configs(prefill_absorb=True) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+
+            module = NPUDeepseekMLAAttention(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                num_heads=env.num_heads,
+                qk_nope_head_dim=env.qk_nope_head_dim,
+                qk_rope_head_dim=env.qk_rope_head_dim,
+                v_head_dim=env.v_head_dim,
+                q_lora_rank=env.q_lora_rank,
+                kv_lora_rank=env.kv_lora_rank,
+                cache_config=None,
+                quant_config=None,
+                prefix="test_layer",
+            )
+            hidden_states = torch.zeros(2, env.hidden_size, **env.cfg_bf16)
+            cos = torch.zeros(2, 1, 1, env.qk_rope_head_dim, **env.cfg_bf16)
+            sin = torch.zeros_like(cos)
+
+            absorb_ret = torch.ones_like(hidden_states)
+            standard_ret = torch.zeros_like(hidden_states)
+            with (
+                patch.object(module, "_forward_prefill_absorb_pa", return_value=absorb_ret) as absorb_mock,
+                patch.object(module, "_forward_prefill_standard", return_value=standard_ret) as standard_mock,
+            ):
+                out = module._forward_prefill(
+                    hidden_states,
+                    cos,
+                    sin,
+                    attn_metadata=self._PrefillRouteMeta(),
+                )
+
+            assert out is absorb_ret
+            absorb_mock.assert_called_once()
+            standard_mock.assert_not_called()
+
+        with _patch_and_gen_configs(prefill_absorb=False) as (cfg, vllm_cfg, env):
+            from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+
+            module = NPUDeepseekMLAAttention(
+                vllm_config=vllm_cfg,
+                config=cfg,
+                hidden_size=env.hidden_size,
+                num_heads=env.num_heads,
+                qk_nope_head_dim=env.qk_nope_head_dim,
+                qk_rope_head_dim=env.qk_rope_head_dim,
+                v_head_dim=env.v_head_dim,
+                q_lora_rank=env.q_lora_rank,
+                kv_lora_rank=env.kv_lora_rank,
+                cache_config=None,
+                quant_config=None,
+                prefix="test_layer",
+            )
+            hidden_states = torch.zeros(2, env.hidden_size, **env.cfg_bf16)
+            cos = torch.zeros(2, 1, 1, env.qk_rope_head_dim, **env.cfg_bf16)
+            sin = torch.zeros_like(cos)
+
+            absorb_ret = torch.ones_like(hidden_states)
+            standard_ret = torch.zeros_like(hidden_states)
+            with (
+                patch.object(module, "_forward_prefill_absorb_pa", return_value=absorb_ret) as absorb_mock,
+                patch.object(module, "_forward_prefill_standard", return_value=standard_ret) as standard_mock,
+            ):
+                out = module._forward_prefill(
+                    hidden_states,
+                    cos,
+                    sin,
+                    attn_metadata=self._PrefillRouteMeta(chunked_context=object()),
+                )
+
+            assert out is absorb_ret
+            absorb_mock.assert_called_once()
+            standard_mock.assert_not_called()
+
     def _test_with_cfg(
         self,
         prefill: bool = True,
@@ -609,6 +684,7 @@ class TestNPUDeepseekMLAAttention:
         num_hidden_layers: int = 60,
         is_mtp_layer: bool = False,
         num_nextn_predict_layers: int = 0,
+        o_proj_tp: int = None,
     ):
         def init_flash_comm(linear):
             def reduce_scatter(x):
@@ -622,6 +698,9 @@ class TestNPUDeepseekMLAAttention:
 
             if ena_seq_parallel:
                 if "o_proj" in linear.prefix and not pd_mixed:
+                    if o_proj_tp is not None:
+                        linear.tp_rank = linear.tp_rank % o_proj_tp
+                        linear.tp_size = o_proj_tp
                     linear.y_transform = reduce_scatter
 
         with _patch_and_gen_configs(
@@ -676,7 +755,6 @@ class TestNPUDeepseekMLAAttention:
             for meta in [attn_metadata.prefill, attn_metadata.decode]:
                 if meta is not None:
                     T += meta.query_cumlens.flatten()[-1].item()
-                    meta.query_start_loc = meta.query_cumlens[:-1]
             T0 = T  # for cos/sin
 
             if ena_seq_parallel:
@@ -730,119 +808,11 @@ class TestNPUDeepseekMLAAttention:
     def test_decode_sink(self):
         self._test_with_cfg(prefill=False, param_sink_number=128, sliding_window=512)
 
-    def test_npu_mla_forward_attn_metadata_none_sp_o_proj_tp1_reslice(self):
+    def test_prefill_o_proj_tp1(self):
+        self._test_with_cfg(o_proj_tp=1)
 
-        def init_flash_comm(linear):
-            if "o_proj" in getattr(linear, "prefix", ""):
-                linear.y_transform = lambda y: y
-
-        with _patch_and_gen_configs(
-            prefill=True,
-            ena_seq_parallel=True,
-            seq_lens=[8],
-            tp_size=4,
-            tp_rank=1,
-            init_flash_comm=init_flash_comm,
-            rope_interleaved=False,
-        ) as (cfg, vllm_cfg, env):
-            from omni_npu.v1.layers.attention.npu_mla import (
-                NPUDeepseekMLAAttention,
-                get_forward_context,
-                npu_mla_forward,
-            )
-
-            vllm_cfg.compilation_config.static_forward_context["test_layer.attn"] = None
-            m = NPUDeepseekMLAAttention(
-                vllm_config=vllm_cfg,
-                config=cfg,
-                hidden_size=env.hidden_size,
-                num_heads=env.num_heads,
-                qk_nope_head_dim=env.qk_nope_head_dim,
-                qk_rope_head_dim=env.qk_rope_head_dim,
-                v_head_dim=env.v_head_dim,
-                q_lora_rank=env.q_lora_rank,
-                kv_lora_rank=env.kv_lora_rank,
-                cache_config=None,
-                quant_config=None,
-                prefix="test_layer",
-            )
-            m.prefix = "test_layer"
-            ctx = get_forward_context()
-            ctx.no_compile_layers["test_layer"] = m
-            ctx.attn_metadata = None
-            m.o_proj.tp_size = 1
-
-            D, R = env.hidden_size, env.qk_rope_head_dim
-            total_tok = sum(env.seq_lens)
-            t_local = -(-total_tok // env.tp_size)
-
-            with (
-                patch(f"{MLA_MODULE}.get_tensor_model_parallel_world_size", return_value=4),
-                patch(f"{MLA_MODULE}.get_tensor_model_parallel_rank", return_value=1),
-            ):
-                out = npu_mla_forward(
-                    torch.zeros(t_local, D, **env.cfg_bf16),
-                    torch.zeros(total_tok, 1, 1, R, **env.cfg_bf16),
-                    torch.zeros(total_tok, 1, 1, R, **env.cfg_bf16),
-                    "test_layer",
-                )
-            assert out.shape == (t_local, D)
-
-    def test_npu_mla_forward_prefill_only_sp_o_proj_tp1_reslice(self):
-
-        def init_flash_comm(linear):
-            if "o_proj" in getattr(linear, "prefix", ""):
-                linear.y_transform = lambda y: y
-
-        with _patch_and_gen_configs(
-            prefill=True,
-            ena_seq_parallel=True,
-            seq_lens=[8],
-            tp_size=4,
-            tp_rank=2,
-            init_flash_comm=init_flash_comm,
-        ) as (cfg, vllm_cfg, env):
-            from omni_npu.v1.layers.attention.npu_mla import (
-                NPUDeepseekMLAAttention,
-                get_forward_context,
-                npu_mla_forward,
-            )
-
-            vllm_cfg.compilation_config.static_forward_context["test_layer.attn"] = None
-            m = NPUDeepseekMLAAttention(
-                vllm_config=vllm_cfg,
-                config=cfg,
-                hidden_size=env.hidden_size,
-                num_heads=env.num_heads,
-                qk_nope_head_dim=env.qk_nope_head_dim,
-                qk_rope_head_dim=env.qk_rope_head_dim,
-                v_head_dim=env.v_head_dim,
-                q_lora_rank=env.q_lora_rank,
-                kv_lora_rank=env.kv_lora_rank,
-                cache_config=None,
-                quant_config=None,
-                prefix="test_layer",
-            )
-            m.prefix = "test_layer"
-            ctx = get_forward_context()
-            ctx.no_compile_layers["test_layer"] = m
-            m.o_proj.tp_size = 1
-
-            D, R = env.hidden_size, env.qk_rope_head_dim
-            total_tok = sum(env.seq_lens)
-            t_local = -(-total_tok // env.tp_size)
-
-            with (
-                patch(f"{MLA_MODULE}.get_tensor_model_parallel_world_size", return_value=4),
-                patch(f"{MLA_MODULE}.get_tensor_model_parallel_rank", return_value=2),
-            ):
-                out = npu_mla_forward(
-                    torch.zeros(t_local, D, **env.cfg_bf16),
-                    torch.zeros(total_tok, 1, 1, R, **env.cfg_bf16),
-                    torch.zeros(total_tok, 1, 1, R, **env.cfg_bf16),
-                    "test_layer",
-                )
-            assert out.shape == (t_local, D)
+    def test_prefill_sp_o_proj_tp1(self):
+        self._test_with_cfg(o_proj_tp=1, ena_seq_parallel=True)
 
     # ---- mrope / get_rope_wrapper tests ----
 
@@ -886,6 +856,82 @@ class TestNPUDeepseekMLAAttention:
             is_mtp_layer=False,
             num_nextn_predict_layers=3,
         )
+
+
+@pytest.mark.unit
+def test_kv_norm_rope_cache_truncates_when_slots_shorter_than_latent_kv():
+    """pd-mixed + SP: slots size < latent_kv size -> truncate latent_kv/cos/sin."""
+    from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+
+    R, L = 64, 512
+    T_full, T_short = 8, 5
+
+    fake = NPUDeepseekMLAAttention.__new__(NPUDeepseekMLAAttention)
+    fake.qk_rope_head_dim = R
+    fake.kv_lora_rank = L
+    fake.noncontiguous_kv = False
+    fake.rope_interleaved = False
+    fake.kv_a_layernorm = lambda x: x
+    fake._apply_rope = lambda k_pe, cos, sin: k_pe
+
+    latent_kv = torch.zeros(T_full, R + L)
+    cos = torch.zeros(T_full)
+    sin = torch.zeros(T_full)
+    slots = torch.arange(T_short, dtype=torch.int64)
+
+    k_nope, k_pe = NPUDeepseekMLAAttention._kv_norm_rope_cache(
+        fake, latent_kv, cos, sin, slots, kv_cache=None, fused_op=False,
+    )
+    assert k_nope.shape == (T_short, 1, L)
+    assert k_pe.shape == (T_short, 1, R)
+
+
+@pytest.mark.unit
+def test_apply_standard_attention_resolves_dict_attn_metadata():
+    """attn_metadata can be a dict keyed by f'{prefix}.attn'; resolve before reading max_query_len."""
+    from omni_npu.v1.layers.attention import npu_mla as mla_mod
+    from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+
+    fake = NPUDeepseekMLAAttention.__new__(NPUDeepseekMLAAttention)
+    fake.prefix = "test_layer"
+    fake.scaling = 1.0
+    fake.attn = SimpleNamespace(impl=SimpleNamespace(SHARE_MASK_TRIL_SPARSE=None))
+
+    inner_meta = SimpleNamespace(max_query_len=5)
+    ctx = SimpleNamespace(
+        attn_metadata={"test_layer.attn": inner_meta},
+        capturing=False,
+    )
+
+    captured = {}
+
+    def fake_score(q, k, v, **kw):
+        captured.update(kw)
+        return (q.new_zeros(*q.shape[:2], v.size(-1)),)
+
+    T, N, D, R = 4, 2, 16, 8
+    with (
+        patch.object(mla_mod, "get_forward_context", return_value=ctx),
+        patch(
+            "torch.ops.npu",
+            npu_fused_infer_attention_score=MagicMock(side_effect=fake_score),
+        ),
+    ):
+        out = NPUDeepseekMLAAttention._apply_standard_attention(
+            fake,
+            q_nope=torch.zeros(T, N, D),
+            q_pe=torch.zeros(T, N, R),
+            keys=(torch.zeros(T, N, D), torch.zeros(T, N, R)),
+            values=None,
+            q_cumlens=torch.tensor([T]),
+            kv_lens=torch.tensor([T]),
+            block_table=None,
+            num_tokens=T,
+            layer_name="test_layer",
+        )
+
+    assert captured["sparse_mode"] == 3, "max_query_len from dict-resolved meta should drive sparse_mode=3"
+    assert out.shape == (T, N, D)
 
 
 # Allow running directly

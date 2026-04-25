@@ -202,6 +202,7 @@ class OpenPanguMoE(nn.Module):
         else:
             self.experts = SharedFusedMoE(
                 shared_experts=self.shared_experts,
+                gate=self.gate,
                 num_experts=config.n_routed_experts,
                 top_k=config.num_experts_per_tok,
                 hidden_size=config.hidden_size,
@@ -233,7 +234,7 @@ class OpenPanguMoE(nn.Module):
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         fused_moe_out = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states
+            hidden_states=hidden_states, router_logits=None
         )
 
         shared_output, final_hidden_states = fused_moe_out
@@ -340,7 +341,9 @@ class OpenPanguDecoderLayer(nn.Module):
                 config.hidden_size, eps=config.rms_norm_eps
             )
         block_post_layernorm_hidden_size = config.hidden_size
-        self.use_mhc = getattr(config, "use_mhc", False)
+
+        self.is_mtp_layer = layer_idx >= getattr(config, "num_hidden_layers", float('inf'))
+        self.use_mhc = getattr(config, "use_mhc", False) and not self.is_mtp_layer
         if self.use_mhc:
             self.attn_mhc_module = NPUmHCRL(
                 config=config,
@@ -821,6 +824,8 @@ class PanguUltraMoEForCausalLM(OpenPanguMoEModel, IsHybrid):
          or adjust `layer_types` accordingly.
     """
 
+    # Allow vLLM to keep APC enabled for this MOME-based model.
+    supports_mamba_prefix_caching = True
 
     @classmethod
     def get_mamba_state_dtype_from_config(

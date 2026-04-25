@@ -112,7 +112,7 @@
         }
     },
     {
-        "model": "gpt-oss",
+        "model": "gpt_oss",
         "hardware": "A3",
         "precision": "w8a8c16",
         "configs":{
@@ -122,7 +122,7 @@
         }
     },
     {
-        "model": "gpt-oss",
+        "model": "gpt_oss",
         "hardware": "A2",
         "precision": "w8a8c16",
         "configs":{
@@ -190,6 +190,10 @@
             "2P2D": {
                 "prefill_config_file": "openpangu_v2/openpangu_v2_bf16_a3_1p1d_p.json",
                 "decode_config_file": "openpangu_v2/openpangu_v2_bf16_a3_1p1d_d.json"
+            },
+            "pd_elastic_scaling": {
+                "prefill_config_file": "openpangu_v2/openpangu_v2_bf16_a3_xpyd_p.json",
+                "decode_config_file": "openpangu_v2/openpangu_v2_bf16_a3_xpyd_d.json"
             }
         }
     },

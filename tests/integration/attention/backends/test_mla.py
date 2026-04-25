@@ -134,10 +134,7 @@ class TestNPUAttentionBackendMLAImplIntegration(unittest.TestCase):
                 prefill_meta.block_table = block_table
                 prefill_meta.seq_lens = seq_lens
                 prefill_meta.query_start_loc = query_start_loc
-                # Provide a plain-Python cumulative list so MLA impl can
-                # consume it without touching device tensors.
-                prefill_meta.query_start_loc_list = [int(x) for x in query_start_loc.tolist()]
-                prefill_meta.query_cumlens = query_start_loc
+                prefill_meta.query_cumlens = query_start_loc[1:]
                 prefill_meta.slot_mapping = slot_mapping
                 prefill_meta.chunked_context = chunked_context
 

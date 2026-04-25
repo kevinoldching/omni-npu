@@ -126,8 +126,6 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             self.assertEqual(builder.mc2_mask.shape, (16,))
             self.assertEqual(builder.mc2_mask.dtype, torch.bool)
             self.assertEqual(builder.sink_len, 128)
-            self.assertEqual(builder.slot_mapping_2d.shape, (max_batched, 2))
-            self.assertEqual(builder.slot_mapping_2d.dtype, torch.int64)
 
     def _new_builder_minimal(self):
         """
@@ -154,7 +152,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             cudagraph_mode=cudagraph_mode,
         )
         b.decode_cudagraph_max_bs = 16
-        b.slot_mapping_2d = torch.zeros(32, 2, dtype=torch.int64, device="cpu")
+        b.slot_mapping = torch.zeros(32, dtype=torch.int64, device="cpu")
         return b
 
     def test_generate_activate_mask_sets_prefix_true(self):
@@ -204,7 +202,65 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         expect_2d = torch.stack(
             [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
         )
-        self.assertTrue(torch.equal(out.slot_mapping_2d, expect_2d))
+        self.assertTrue(torch.equal(out.get_slot_mapping_2d(), expect_2d))
+
+    def test_build_prefill_calls_init_cp_when_seq_parallel_enabled(self):
+        """When ena_seq_parallel is on, prefill must attach an SPManager from init_cp (dsa ~234-244)."""
+        b = self._new_builder_minimal()
+        b.vllm_config.model_config = MagicMock()
+        b.vllm_config.model_config.hf_config = MagicMock()
+        b.vllm_config.model_config.hf_config.router_sliding_window = 0
+
+        class _Prefill:
+            def __init__(self):
+                self.query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
+                self.chunked_context = None
+                self.query_cumlens = None
+                self.seq_lens = None
+                self.block_table = torch.zeros(1, 2, dtype=torch.int32)
+
+        class _Meta:
+            def __init__(self):
+                self.prefill = _Prefill()
+                self.decode = None
+                self.num_actual_tokens = 4
+                self.num_reqs = 1
+                self.num_prefills = 1
+                self.num_decodes = 0
+                self.slot_mapping = torch.zeros(4, dtype=torch.int64)
+                self.seq_lens = torch.tensor([4], dtype=torch.int64)
+
+        fake_meta = _Meta()
+        fake_sp = object()
+        me = SimpleNamespace(
+            parall_config=SimpleNamespace(ena_seq_parallel=True),
+        )
+        init_cp_m = MagicMock(return_value=fake_sp)
+        sp_cls = MagicMock()
+        sp_cls.init_cp = init_cp_m
+
+        with patch.object(
+            mla_mod.MLACommonMetadataBuilder, "build", return_value=fake_meta
+        ), \
+             patch.object(mla_mod, "model_extra_config", me), \
+             patch.object(mla_mod, "get_tp_group", return_value=MagicMock()), \
+             patch.object(mla_mod, "SPManager", sp_cls):
+            out = b.build(
+                common_prefix_len=0, common_attn_metadata=fake_meta, fast_build=False
+            )
+
+        self.assertIs(out.prefill.sp_manager, fake_sp)
+        init_cp_m.assert_called_once()
+        ckwargs = init_cp_m.call_args.kwargs
+        self.assertTrue(
+            torch.equal(ckwargs["cumlens"], out.prefill.query_start_loc)
+        )
+        cl = ckwargs["computed_lens"]
+        self.assertEqual(
+            cl.detach().cpu().view(-1).tolist(),
+            [0],
+        )
+        self.assertEqual(ckwargs["mome_kernel_width"], 0)
 
     def test_build_decode_sets_mc2_mask_without_aligning_slot_mapping(self):
         b = self._new_builder_minimal()
@@ -261,7 +317,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         expect_2d = torch.stack(
             [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
         )
-        self.assertTrue(torch.equal(fake_meta.slot_mapping_2d, expect_2d))
+        self.assertTrue(torch.equal(fake_meta.get_slot_mapping_2d(), expect_2d))
 
     def test_init_clamps_decode_cudagraph_max_bs_when_max_capture_size_set(self):
         """Covers min(decode_cudagraph_max_bs, max_cudagraph_capture_size) in dsa __init__."""
@@ -324,7 +380,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             cudagraph_mode=cudagraph_mode,
         )
         b.decode_cudagraph_max_bs = 8
-        b.slot_mapping_2d = torch.zeros(8, 2, dtype=torch.int64)
+        b.slot_mapping = torch.zeros(8, dtype=torch.int64)
 
         class _Decode:
             def __init__(self):
@@ -356,8 +412,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
             [fake_meta.slot_mapping // 16, fake_meta.slot_mapping % 16], dim=-1
         )
         self.assertIs(out, fake_meta)
-        self.assertTrue(torch.equal(out.slot_mapping_2d, expect))
-        self.assertTrue(torch.equal(b.slot_mapping_2d[:2], expect))
+        self.assertTrue(torch.equal(out.get_slot_mapping_2d(), expect))
 
 
 class TestNPUDSAImplInit(unittest.TestCase):

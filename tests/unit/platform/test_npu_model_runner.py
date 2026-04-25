@@ -679,7 +679,7 @@ class TestNPUModelRunner:
         runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
 
         # Mock the necessary components
-        mock_module = MagicMock()
+        mock_module = MagicMock(spec=["populate_sink_kv","kv_cache"])
         # sink_kv_cache is a list where each element is [k_cache, v_cache] for each engine
         # The implementation uses sink_kv_cache[0], which should be a list/tuple with at least 2 elements
         mock_k_cache = MagicMock()
@@ -688,6 +688,37 @@ class TestNPUModelRunner:
         mock_module.kv_cache = mock_sink_kv_cache
         mock_populate_sink_kv = MagicMock()
         mock_module.populate_sink_kv = mock_populate_sink_kv
+
+         # Setup mock KV cache config
+        mock_kv_cache_config = MagicMock()
+        mock_kv_cache_config.kv_cache_groups = []
+
+        # Setup runner attributes
+        setattr(runner, "kv_cache_config", mock_kv_cache_config)
+
+        # Call _kv_cache_sink_attn_after_wake_up
+        runner._kv_cache_sink_attn_after_wake_up(mock_module)
+
+        # Verify populate_sink_kv was called with correct parameters
+        # The implementation calls: populate_sink_kv_method(sink_kv_cache[0][0], sink_kv_cache[0][1])
+        mock_populate_sink_kv.assert_called_once_with(mock_k_cache,
+                                                      mock_v_cache)
+
+    def test_kv_cache_sink_attn_after_wake_up_maybe_populate(self, monkeypatch):
+        """Test _kv_cache_sink_attn_after_wake_up method."""
+        # Create runner
+        runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
+
+        # Mock the necessary components
+        mock_module = MagicMock()
+        # sink_kv_cache is a list where each element is [k_cache, v_cache] for each engine
+        # The implementation uses sink_kv_cache[0], which should be a list/tuple with at least 2 elements
+        mock_k_cache = MagicMock()
+        mock_v_cache = MagicMock()
+        mock_sink_kv_cache = [[mock_k_cache, mock_v_cache]]
+        mock_module.kv_cache = mock_sink_kv_cache
+        mock_populate_sink_kv = MagicMock()
+        mock_module.maybe_populate_sink_kv_after_wakeup = mock_populate_sink_kv
 
          # Setup mock KV cache config
         mock_kv_cache_config = MagicMock()
@@ -2343,6 +2374,62 @@ class TestNPUModelRunner:
         assert result.target_logits_indices.shape == (6,)
         # Check bonus_logits_indices shape (num_draft_tokens length = 5)
         assert result.bonus_logits_indices.shape == (5,)
+
+    def test_update_states_after_model_execute_is_noop(self):
+        """Test that _update_states_after_model_execute is a no-op (returns None).
+
+        When async scheduling is enabled, num_accepted_tokens is derived in
+        _get_valid_sampled_token_count instead, so this override must be a
+        pure no-op to avoid double-updating state.
+        """
+        runner = self.runner
+        output_token_ids = torch.zeros(4, dtype=torch.int32,
+                                       device=self.npu_device)
+        result = runner._update_states_after_model_execute(output_token_ids)
+        assert result is None
+
+    def test_get_valid_sampled_token_count_returns_empty_when_no_event(self):
+        """Test _get_valid_sampled_token_count returns [] when event or
+        prev_sampled_token_ids is None (early-exit path)."""
+        runner = self.runner
+        runner.input_batch = SimpleNamespace(
+            prev_sampled_token_ids=None,
+            num_accepted_tokens_cpu=torch.zeros(runner.max_num_reqs,
+                                                dtype=torch.int32),
+        )
+        runner.valid_sampled_token_count_event = None
+        runner.valid_sampled_token_count_cpu = None
+        assert runner._get_valid_sampled_token_count() == []
+
+    def test_get_valid_sampled_token_count_propagates_counts(self):
+        """Test _get_valid_sampled_token_count synchronizes the async copy and
+        propagates counts into input_batch.num_accepted_tokens_cpu."""
+        runner = self.runner
+        num_reqs = 3
+
+        # Simulate counts that would have been async-copied from device
+        counts_cpu = torch.tensor([1, 2, 3, 0, 0], dtype=torch.int32)
+        prev_sampled_token_ids = torch.zeros(num_reqs, 1, dtype=torch.int32,
+                                             device=self.npu_device)
+        num_accepted_tokens_cpu = torch.zeros(runner.max_num_reqs,
+                                              dtype=torch.int32)
+
+        mock_event = MagicMock()
+        runner.input_batch = SimpleNamespace(
+            prev_sampled_token_ids=prev_sampled_token_ids,
+            num_accepted_tokens_cpu=num_accepted_tokens_cpu,
+        )
+        runner.valid_sampled_token_count_event = mock_event
+        runner.valid_sampled_token_count_cpu = counts_cpu
+
+        result = runner._get_valid_sampled_token_count()
+
+        # Event must be synchronized before reading counts
+        mock_event.synchronize.assert_called_once()
+        # Return value should be the first num_reqs counts as a Python list
+        assert result == [1, 2, 3]
+        # num_accepted_tokens_cpu must be updated in-place
+        assert num_accepted_tokens_cpu[:num_reqs].tolist() == [1, 2, 3]
 
 class TestUnregisterAndReregisterKVCaches:
     """Tests for unregister_kv_caches and reregister_kv_caches methods."""

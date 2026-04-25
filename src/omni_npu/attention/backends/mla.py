@@ -48,6 +48,8 @@ from omni_npu.compilation.utils import (
 from omni_npu.attention.backends.utils import register_attention_backend, _maybe_padded_raw_tensor_to_strided_caches
 from omni_npu.model_config.config_loader.loader import model_extra_config
 
+logger = init_logger(__name__)
+
 try:
     import omni_training_custom_ops
 except:
@@ -56,10 +58,6 @@ try:
     import omni_custom_ops
 except:
     logger.warning_once("Failed to import omni_custom_ops")
-
-
-logger = init_logger(__name__)
-
 
 NPUMLA = "NPUMLA"
 
@@ -133,6 +131,7 @@ class NPUMLADecodeMetadata(MLACommonDecodeMetadata):
     query_cumlens: torch.Tensor
     mc2_mask: torch.Tensor = None
     slot_mapping: torch.Tensor = None
+    num_tokens: int = None
 
 
 @dataclass
@@ -141,7 +140,7 @@ class NPUMLAMetadata(MLACommonMetadata[NPUMLADecodeMetadata]):
 
 
 class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_uniform_spec_as_decode: ClassVar[bool] = True
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.VARLEN
 
@@ -165,8 +164,6 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
         if self.aot_schedule:
             raise ValueError("AOT schedule should be enabled.")
 
-        if self.compilation_config is not None:
-            self.reorder_batch_threshold = max(self.compilation_config.max_cudagraph_capture_size, self.reorder_batch_threshold)
         # FIXME (zhao): since current the max length of input of mc2_mask only support 256, so we clamp it to 256
         max_decode_tokens = min(256, self.vllm_config.scheduler_config.max_num_seqs * self.reorder_batch_threshold)
         self.mc2_mask = torch.zeros(max_decode_tokens, dtype=torch.bool, device=current_platform.device_type)
@@ -181,10 +178,20 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
         num_decode_tokens: int,
         dcp_tot_seq_lens_device: torch.Tensor | None,
     ) -> NPUMLADecodeMetadata:
+        if model_extra_config.operator_opt_config.use_aicpu_fa_tiling:
+            seq_lens = seq_lens_device
+            query_cumlens = query_start_loc_device[1:]
+            num_tokens = num_decode_tokens
+        else:
+            seq_lens = seq_lens_device.cpu().tolist()
+            query_cumlens = query_start_loc_cpu[1:].tolist()
+            num_tokens = query_start_loc_cpu[-1]
+
         return NPUMLADecodeMetadata(
             block_table=block_table_tensor,
-            seq_lens=seq_lens_device.cpu().tolist(),
-            query_cumlens=query_start_loc_cpu[1:].tolist(),
+            seq_lens=seq_lens,
+            query_cumlens=query_cumlens,
+            num_tokens=num_tokens,
             dcp_tot_seq_lens=dcp_tot_seq_lens_device
         )
 
@@ -194,35 +201,55 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> NPUMLAMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+
+        metadata = super().build(
+            common_prefix_len, common_attn_metadata, fast_build
+        )
+
         metadata.decode_threshold = self.reorder_batch_threshold
-        if metadata.decode is not None and self.vllm_config.kv_transfer_config is not None:
-            # for pd-mixed, TP is used, no need to use mc2_mask
-            metadata.decode.mc2_mask = self.generate_activate_mask(metadata.decode.query_cumlens[-1])
-        if metadata.decode is not None and hasattr(self, "sink_len") and self.sink_len > 0:
-            # for static sink attention, we need to add the sink length to the seq_lens
-            metadata.decode.sink_len = self.sink_len
-            metadata.decode.seq_lens = [self.sink_len if seq == 0 else seq for seq in metadata.decode.seq_lens]
+
+        # update decode_metadata 
+        if metadata.decode is not None:
+            if self.vllm_config.kv_transfer_config is not None:
+                # for pd-mixed, TP is used, no need to use mc2_mask
+                metadata.decode.mc2_mask = self.generate_activate_mask(
+                    metadata.decode.query_cumlens[-1],
+                )
+
+            if hasattr(self, "sink_len") and self.sink_len > 0:
+                # for static sink attention, we need to add the sink length to the seq_lens
+                assert not model_extra_config.operator_opt_config.use_aicpu_fa_tiling
+                metadata.decode.sink_len = self.sink_len
+                metadata.decode.seq_lens = [
+                    self.sink_len if seq == 0 else seq for seq in metadata.decode.seq_lens
+                ]
+
+        # update prefill metadata
         if metadata.prefill is not None:
-            metadata.prefill.query_start_loc_list = metadata.prefill.query_start_loc.tolist()
-            metadata.prefill.query_cumlens = metadata.prefill.query_start_loc[1:].cpu().tolist()
-            prefill_seq_lens = common_attn_metadata.seq_lens[
+            query_cumlens = metadata.prefill.query_start_loc[1:]
+            seq_lens = common_attn_metadata.seq_lens[
                 metadata.num_decodes : metadata.num_decodes + metadata.num_prefills
             ]
-            if isinstance(prefill_seq_lens, torch.Tensor):
-                prefill_seq_lens = prefill_seq_lens.cpu().tolist()
-            metadata.prefill.seq_lens = prefill_seq_lens
+            if not model_extra_config.operator_opt_config.use_aicpu_fa_tiling:
+                query_cumlens = query_cumlens.cpu().tolist()
+                seq_lens = seq_lens.cpu().tolist()
+
+            metadata.prefill.query_cumlens = query_cumlens
+            metadata.prefill.seq_lens = seq_lens
+
             if hasattr(self, "sink_len") and self.sink_len > 0:
+                assert not model_extra_config.operator_opt_config.use_aicpu_fa_tiling
                 metadata.prefill.sink_len = self.sink_len
                 metadata.prefill.seq_lens = [
-                    self.sink_len if seq == 0 else seq
-                    for seq in metadata.prefill.seq_lens
+                    self.sink_len if seq == 0 else seq for seq in metadata.prefill.seq_lens
                 ]
+
         if self.dcp_world_size > 1:
             self.prepare_dcp_slots(metadata)
             self.prepare_dcp_ag_reorg(metadata)
             # for D node in PD-seperate(D-TP >= P-TP) mode
             TP_Convertor.do_scheduled_kv_reorg()
+
         return metadata
 
     def generate_activate_mask(self, actual_seqs_num):
@@ -406,7 +433,7 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             kv_nope = kv_nope.view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
             k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             k_pe = k_pe.view(-1, 1, self.qk_rope_head_dim).repeat(1, self.num_heads, 1)
-            cu_q_lens = prefill_meta.query_start_loc_list[1:]
+            cu_q_lens = prefill_meta.query_cumlens
             cu_kv_lens = chunk_ctx.cu_seq_lens[i, 1:]
 
             suffix_out, suffix_lse = torch_npu.npu_fused_infer_attention_score(
@@ -490,7 +517,7 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
                 input_layout="TND",
                 atten_mask=None,
                 sparse_mode=0,  # for prefix, no mask on attention matrix
-                actual_seq_lengths=prefill_metadata.query_start_loc_list[1:],
+                actual_seq_lengths=prefill_metadata.query_cumlens,
                 actual_seq_lengths_kv=prefill_metadata.chunked_context.cu_seq_lens[i, 1:],
                 scale=self.scale,
                 next_tokens=0,
@@ -529,7 +556,7 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
 
         has_context = attn_metadata.prefill.chunked_context is not None
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        tnd_cumlens = attn_metadata.prefill.query_start_loc_list[1:]
+        tnd_cumlens = attn_metadata.prefill.query_cumlens
 
         if self.sink_len > 0:
             q_nope = q_nope.transpose(0, 1)

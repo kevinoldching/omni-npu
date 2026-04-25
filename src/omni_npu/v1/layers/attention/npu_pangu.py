@@ -87,10 +87,6 @@ class NPUPanguIndexer(torch.nn.Module):
             prefix=f"{self.layer_name}.wq_b",
             return_bias=False,
         )
-        if self.cache_config.cache_dtype in ["hif8_ds_mla", "fp8_ds_mla"]:
-            self.wq_b.weight.data = torch.ones_like(self.wq_b.weight.data)
-            self.wq_b.weight_scale.data = torch.ones_like(self.wq_b.weight_scale.data)
-
         self.wk = ReplicatedLinear(
             self.hidden_size,
             self.index_head_dim,
@@ -174,20 +170,29 @@ class NPUPanguIndexer(torch.nn.Module):
         else:
             metadata = attn_metadata.decode
 
-        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
-            q_scale = torch.ones(
-                (q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device,
-            )
-            q_hif8 = torch_npu.npu_dtype_cast(q, torch_npu.hifloat8)
+        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla", "fp8_ds_mla"]:
+            if self.cache_config.cache_dtype == "hif8_ds_mla":
+                q_scale = torch.ones(
+                    (q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device,
+                )
+                q_quant = torch_npu.npu_dtype_cast(q, torch_npu.hifloat8)
+                query_dtype = torch_npu.hifloat8
+                key_dtype = torch_npu.hifloat8
+            else:  # fp8_ds_mla
+                q_quant, q_scale = torch_npu.npu_dynamic_quant(
+                    q, dst_type=torch.float8_e4m3fn
+                )
+                query_dtype = None
+                key_dtype = None
 
             return torch_npu.npu_quant_lightning_indexer(
-                query=q_hif8,
+                query=q_quant,
                 key=kv_cache[1].unsqueeze(-2) if len(kv_cache[1].shape) == 3 else kv_cache[1],
                 weights=weights,
                 query_dequant_scale=q_scale,
                 key_dequant_scale=kv_cache[2],
-                actual_seq_lengths_query=metadata.query_cumlens,
-                actual_seq_lengths_key=metadata.seq_lens,
+                actual_seq_lengths_query=metadata.query_cumlens.clone().to(torch.int32),
+                actual_seq_lengths_key=metadata.seq_lens.clone().to(torch.int32),
                 block_table=metadata.block_table,
                 query_quant_mode=0,
                 key_quant_mode=0,
@@ -195,8 +200,8 @@ class NPUPanguIndexer(torch.nn.Module):
                 layout_key="PA_BSND",
                 sparse_count=self.index_topk,
                 sparse_mode=3,
-                query_dtype=torch_npu.hifloat8,
-                key_dtype=torch_npu.hifloat8
+                query_dtype=query_dtype,
+                key_dtype=key_dtype
             )
         elif self.cache_config.cache_dtype in ["int8_ds_mla", "li_int8_ds_mla"]:
             q_int8, q_scale = torch_npu.npu_dynamic_quant(q)
@@ -321,6 +326,23 @@ class NPUPanguIndexer(torch.nn.Module):
             )
             return True
 
+        elif self.on_ascend950 and self.cache_config.cache_dtype in ["fp8_ds_mla"]:
+            k_fp8, k_scale = torch_npu.npu_dynamic_quant(
+                k, dst_type=torch.float8_e4m3fn
+            )
+
+            torch_npu.npu_scatter_nd_update_(
+                kv_cache[1],
+                slot_indices_c8,
+                k_fp8,
+            )
+            torch_npu.npu_scatter_nd_update_(
+                kv_cache[2],
+                slot_indices_c8,
+                k_scale.unsqueeze(-1),
+            )
+            return True
+
         elif self.cache_config.cache_dtype in ["int8_ds_mla", "li_int8_ds_mla"]:
             k_int8, k_scale = torch_npu.npu_dynamic_quant(k)
             k_scale_fp16 = k_scale.to(torch.float16).view(-1, 1)
@@ -439,7 +461,6 @@ class NPUPanguIndexer(torch.nn.Module):
 
     def forward_cp(
         self,
-        cp_x: torch.Tensor,
         sp_x: torch.Tensor,
         q_lora: torch.Tensor,
         sp_cos: torch.Tensor,
@@ -479,7 +500,8 @@ class NPUPanguIndexer(torch.nn.Module):
         k = torch.cat([k_pe, k_nope], dim=-1)
         k = sp_manager.ag_tokens(k)
 
-        weights = self.weights_proj(cp_x)
+        weights = self.weights_proj(sp_x)
+        weights = sp_manager.sp_to_cp(weights)
         self._update_indexer_cache(
             k,
             attn_metadata.slot_mapping,
@@ -576,17 +598,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
         self.is_prefill_node = (self.is_pd_disagg and \
             vllm_config.kv_transfer_config.kv_role == "kv_producer")
         assert model_extra_config.operator_opt_config.use_noncontiguous_kv
+        self.use_aicpu_fa_tiling = model_extra_config.operator_opt_config.use_aicpu_fa_tiling
         self.enable_flashcomm2 = model_extra_config.parall_config.enable_flashcomm2
-        self.dummy_value_cache = torch.zeros(
-            (1, cache_config.block_size, 1, self.kv_lora_rank),
-            device='npu',
-            dtype=torch.bfloat16,
-        )
-        self.dummy_value_cache_hif8 = torch.zeros(
-            (1, cache_config.block_size, 1, 656),
-            device='npu',
-            dtype=torch.uint8,
-        )
 
         if self.is_cp_layer:
             max_num_reqs = vllm_config.scheduler_config.max_num_seqs
@@ -601,6 +614,17 @@ class NPUPanguSparseAttention(torch.nn.Module):
         self.quant_cache_dtype = ["hif8_ds_mla", "fp8_ds_mla", "int8_ds_mla"]
         self.block_size = self.cache_config.block_size
         self.block_size_c8 = 2 * self.block_size
+
+        self.dummy_value_cache = torch.zeros(
+            (1, self.block_size_c8, 1, self.kv_lora_rank),
+            device='npu',
+            dtype=torch.bfloat16,
+        )
+        self.dummy_value_cache_hif8_fp8 = torch.zeros(
+            (1, self.block_size_c8, 1, 656),
+            device='npu',
+            dtype=torch.uint8,
+        )
 
         self._init_MLA_weights()
         self._init_rotary_emb()
@@ -1119,8 +1143,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         attn_metadata: Optional[MLACommonMetadata] = None,
     ) -> torch.Tensor:
 
-        query_cumlens = attn_metadata.decode.query_cumlens
-        num_actual_tokens = query_cumlens[-1]
+        num_actual_tokens = attn_metadata.decode.num_tokens
         kwargs = {
             "query": q_nope[:num_actual_tokens],
             "key": kv_cache[0],
@@ -1147,7 +1170,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         if self.on_ascend950:
             kwargs.update({
                 "num_heads": self.num_local_heads,
-                "actual_seq_lengths": query_cumlens,
+                "actual_seq_lengths": attn_metadata.decode.query_cumlens,
                 "actual_seq_lengths_kv": attn_metadata.decode.seq_lens,
                 "scale": self.scaling,
             })
@@ -1162,10 +1185,42 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 )
             else:
                 attn_output[:, :num_actual_tokens] = torch_npu._npu_attention_pioneer(**kwargs)[0]
-        else:
+        elif self.use_aicpu_fa_tiling:
+            current_stream = torch.npu.current_stream()
+            stream_limit = torch.npu.get_stream_limit(current_stream)
+            query_cumlens = attn_metadata.decode.query_cumlens.to(torch.int64)
+            seq_lens = attn_metadata.decode.seq_lens.to(torch.int64)
+            meta_data_args = {
+                "num_heads_q": self.num_local_heads,
+                "num_heads_kv": 1,
+                "head_dim_qk": q_nope.shape[-1],
+                "head_dim_v": kv_cache[0].shape[-1],
+                "actual_seq_lengths": query_cumlens,
+                "actual_seq_lengths_kv": seq_lens,
+                "sparse_mode": 4,
+                "pre_tokens": self.sliding_window - 1,
+                "next_tokens": 0,
+                "input_layout": "TND",
+                "input_layout_kv": "BnBsH",
+                "rope_head_dim": q_pe.shape[-1],
+                "k_sink_num": self.param_sink_number,
+                "block_size": self.block_size,
+                "aic_core_num": stream_limit["cube_core_num"],
+                "aiv_core_num": stream_limit["vector_core_num"],
+            }
+            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
             kwargs.update({
                 "num_query_heads": self.num_local_heads,
                 "actual_seq_qlen": query_cumlens,
+                "actual_seq_kvlen": seq_lens,
+                "softmax_scale": self.scaling,
+                "meta_data": meta_data,
+            })
+            attn_output[:, :num_actual_tokens] = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
+        else:
+            kwargs.update({
+                "num_query_heads": self.num_local_heads,
+                "actual_seq_qlen": attn_metadata.decode.query_cumlens,
                 "actual_seq_kvlen": attn_metadata.decode.seq_lens,
                 "softmax_scale": self.scaling,
             })
@@ -1309,18 +1364,34 @@ class NPUPanguSparseAttention(torch.nn.Module):
         sp_sin = sp_manager.slice_tokens(sin, cached="sin")
         cp_cos = sp_manager.cp_slice(cos, cached="cos")
         cp_sin = sp_manager.cp_slice(sin, cached="sin")
-        sp_x, cp_x = hidden_states, sp_manager.sp_to_cp(hidden_states)
+        sp_x = hidden_states
 
         ### Q stream begins ###
-        q_lora = self.q_a_proj(cp_x)
+        q_lora = self.q_a_proj(sp_x)
+
         if self.use_mome:
-            q_lora = self._apply_MOME_prefill_cp(
-                q_lora,
-                self.qa_conv,
-                0,
-                mome_metadata,
-                sp_manager,
-            )
+            if hasattr(sp_manager, "cp_mome_query_start_loc"):
+                q_lora = sp_manager.sp_to_cp(q_lora)
+                q_lora = self._apply_MOME_prefill_cp(
+                    q_lora,
+                    self.qa_conv,
+                    0,
+                    mome_metadata,
+                    sp_manager,
+                )
+            else:
+                q_lora = sp_manager.ag_tokens(q_lora)
+                q_lora = self._apply_MOME(
+                    q_lora,
+                    self.qa_conv,
+                    0,
+                    attn_metadata,
+                    mome_metadata,
+                )
+                q_lora = sp_manager.cp_slice(q_lora)
+        else:
+            q_lora = sp_manager.sp_to_cp(q_lora)
+
         q_lora = self.q_a_layernorm(q_lora)
         q = self.q_b_proj(q_lora)
         q = q.view(-1, self.num_local_heads, self.qk_head_dim)
@@ -1350,7 +1421,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
         kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
         ### Indexer stream begins ###
         topk_indices = self.indexer.forward_cp(
-            cp_x,
             sp_x,
             q_lora,
             sp_cos,
@@ -1414,13 +1484,27 @@ class NPUPanguSparseAttention(torch.nn.Module):
         )
 
         if self.use_mome:
-            attn_output = self._apply_MOME_prefill_cp(
-                attn_output,
-                self.o_conv,
-                2,
-                mome_metadata,
-                sp_manager,
-            )
+            if hasattr(sp_manager, "cp_mome_query_start_loc"):
+                attn_output = self._apply_MOME_prefill_cp(
+                    attn_output,
+                    self.o_conv,
+                    2,
+                    mome_metadata,
+                    sp_manager,
+                )
+            else:
+                attn_output = sp_manager.cp_to_sp(attn_output)
+                attn_output = sp_manager.ag_tokens(attn_output)
+                attn_output = self._apply_MOME(
+                    attn_output,
+                    self.o_conv,
+                    2,
+                    attn_metadata,
+                    mome_metadata,
+                )
+                if self.o_proj.tp_size == 1:
+                    attn_output = sp_manager.slice_tokens(attn_output)
+                return self.o_proj(attn_output)
 
         hidden_states = self.o_proj(attn_output)
         return sp_manager.cp_to_sp(hidden_states)
@@ -1626,9 +1710,6 @@ class NPUPanguSparseAttention(torch.nn.Module):
     ) -> torch.Tensor:
         assert attn_metadata is not None and attn_metadata.prefill is not None
 
-        sink_k_nope = self.kv_a_layernorm(self.param_sink_compressed_kv).unsqueeze(1)
-        sink_k_pe = self.param_sink_k_pe.unsqueeze(1)
-
         query_cumlens = attn_metadata.prefill.query_cumlens
         seq_lens = attn_metadata.prefill.seq_lens
         num_actual_tokens = query_cumlens[-1]
@@ -1647,9 +1728,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
             "next_tokens": 0,
             "block_table": attn_metadata.prefill.block_table,
             "block_size": self.block_size,
-            "key_sink": sink_k_nope,
-            "value_sink": sink_k_nope,
-            "key_rope_sink": sink_k_pe,
+            "key_sink": self.sink_k_nope,
+            "value_sink": self.sink_k_nope,
+            "key_rope_sink": self.sink_k_pe,
         }
 
         if self.on_ascend950:
@@ -1660,6 +1741,34 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "scale": self.scaling,
             })
             attn_output = torch_npu._npu_attention_pioneer(**kwargs)[0]
+        elif self.use_aicpu_fa_tiling:
+            query_cumlens = query_cumlens.to(torch.int64)
+            seq_lens = seq_lens.to(torch.int64)
+            meta_data_args = {
+                "num_heads_q": self.num_local_heads,
+                "num_heads_kv": 1,
+                "head_dim_qk": q_nope.shape[-1],
+                "head_dim_v": kv_cache[0].shape[-1],
+                "actual_seq_lengths": query_cumlens,
+                "actual_seq_lengths_kv": seq_lens,
+                "sparse_mode": 4,
+                "pre_tokens": self.sliding_window - 1,
+                "next_tokens": 0,
+                "input_layout": "TND",
+                "input_layout_kv": "BnBsH",
+                "rope_head_dim": q_pe.shape[-1],
+                "k_sink_num": self.param_sink_number,
+                "block_size": self.block_size,
+            }
+            meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+            kwargs.update({
+                "num_query_heads": self.num_local_heads,
+                "actual_seq_qlen": query_cumlens,
+                "actual_seq_kvlen": seq_lens,
+                "softmax_scale": self.scaling,
+                "meta_data": meta_data,
+            })
+            attn_output = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
         else:
             kwargs.update({
                 "num_query_heads": self.num_local_heads,
@@ -1749,6 +1858,31 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 "value_sink": sink_v,
                 "key_rope_sink": sink_k_pe,
             }
+            if self.use_aicpu_fa_tiling:
+                query_cumlens = attn_metadata.prefill.query_cumlens.to(torch.int64)
+                meta_data_args = {
+                    "num_heads_q": self.num_local_heads,
+                    "num_heads_kv": self.num_local_heads,
+                    "head_dim_qk": q_nope.shape[-1],
+                    "head_dim_v": v.shape[-1],
+                    "actual_seq_lengths": query_cumlens,
+                    "actual_seq_lengths_kv": query_cumlens,
+                    "sparse_mode": 4,
+                    "pre_tokens": self.sliding_window - 1,
+                    "next_tokens": 0,
+                    "input_layout": "TND",
+                    "input_layout_kv": "TND",
+                    "rope_head_dim": q_pe.shape[-1],
+                    "k_sink_num": sink_k_nope.shape[0],
+                    "block_size": self.block_size,
+                }
+                meta_data = torch.ops.custom._npu_fused_infer_attention_sink_metadata(**meta_data_args)
+                kwargs.update({
+                    "actual_seq_qlen": query_cumlens,
+                    "actual_seq_kvlen": query_cumlens,
+                    "meta_data": meta_data,
+                })
+
             attn_output = torch.ops.custom.npu_fused_infer_attention_sink(**kwargs)[0]
 
         return attn_output.view(-1, self.num_local_heads * self.v_head_dim)
@@ -1769,18 +1903,30 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         q = torch.cat([q_nope, q_pe], dim=-1)
 
-        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
+        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla", "fp8_ds_mla"]:
+            if self.cache_config.cache_dtype == "hif8_ds_mla":
+                key_dtype = torch_npu.hifloat8
+                value_dtype = torch_npu.hifloat8
+                key = kv_cache[0].unsqueeze(2) if len(kv_cache[0].shape) == 3 else kv_cache[0]
+                value = self.dummy_value_cache_hif8_fp8
+            else:  # fp8_ds_mla
+                key_dtype = None
+                value_dtype = None
+                key = kv_cache[0].unsqueeze(2) if len(kv_cache[0].shape) == 3 else kv_cache[0]
+                value = self.dummy_value_cache_hif8_fp8
+                key = key.view(torch.float8_e4m3fn)
+                value = value.view(torch.float8_e4m3fn)
             attn_output = torch_npu._npu_kv_quant_sparse_flash_attention_pioneer(
                 query=q,
-                key=kv_cache[0].unsqueeze(2) if len(kv_cache[0].shape) == 3 else kv_cache[0],
-                value=self.dummy_value_cache_hif8,
+                key=key,
+                value=value,
                 sparse_indices=topk_indices,
                 scale_value=self.scaling,
                 key_quant_mode=2,
                 value_quant_mode=2,
                 block_table=metadata.block_table,
-                actual_seq_lengths_query=metadata.query_cumlens,
-                actual_seq_lengths_kv=metadata.seq_lens,
+                actual_seq_lengths_query=metadata.query_cumlens.clone(),
+                actual_seq_lengths_kv=metadata.seq_lens.clone(),
                 sparse_block_size=1,
                 layout_query="TND",
                 layout_kv="PA_BSND",
@@ -1789,8 +1935,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 quant_scale_repo_mode=1,
                 tile_size=128,
                 rope_head_dim=64,
-                key_dtype=torch_npu.hifloat8,
-                value_dtype=torch_npu.hifloat8,
+                key_dtype=key_dtype,
+                value_dtype=value_dtype,
                 key_sink=self.sink_kv,
                 value_sink=self.sink_k_nope
             )
@@ -1965,31 +2111,48 @@ class NPUPanguSparseAttention(torch.nn.Module):
         topk_indices: Optional[torch.Tensor] = None,
     ):
         # DSA layer c8 shape
-        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
+        if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla", "fp8_ds_mla"]:
             actual_seq_kvlen = attn_metadata.slot_mapping.shape[0]
             k_nope = k_nope[:actual_seq_kvlen, ...]
             k_pe = k_pe[:actual_seq_kvlen, ...]
             cos = cos[:actual_seq_kvlen, ...]
             sin = sin[:actual_seq_kvlen, ...]
 
-            k_nope = self.kv_a_layernorm(k_nope)
-            k_nope_scale = torch.ones(
-                (k_nope.shape[0], k_nope.shape[1] // 128), dtype=torch.float32, device=k_nope.device,
-            )
-            k_nope_hif8 = torch_npu.npu_dtype_cast(k_nope, torch_npu.hifloat8)
             k_pe = torch_npu.npu_rotary_mul(
                 k_pe.view(-1, 1, 1, self.qk_rope_head_dim),
                 cos.view(-1, 1, 1, self.qk_rope_head_dim),
                 sin.view(-1, 1, 1, self.qk_rope_head_dim),
             ).squeeze(1).squeeze(1)
 
-            kv = torch.cat(
-                [k_nope_hif8, k_pe.view(torch.uint8), k_nope_scale.view(torch.uint8)],
-                dim=-1,
-            )
+            k_nope = self.kv_a_layernorm(k_nope)
+            if self.cache_config.cache_dtype == "hif8_ds_mla":
+                k_nope_scale = torch.ones(
+                    (k_nope.shape[0], k_nope.shape[1] // 128), dtype=torch.float32, device=k_nope.device,
+                )
+                k_nope_quant = torch_npu.npu_dtype_cast(k_nope, torch_npu.hifloat8)
+            else:  # fp8_ds_mla
+                tile_size = 128
+                k_nope_shape = k_nope.shape
+                shape_with_tile = (*k_nope_shape[:-1], k_nope_shape[-1] // tile_size, tile_size)
+                k_nope_quant, k_nope_scale = torch_npu.npu_dynamic_quant(
+                    k_nope.view(shape_with_tile), dst_type=torch.float8_e4m3fn
+                )
+                k_nope_quant = k_nope_quant.view(k_nope_shape)
+                k_nope_scale = k_nope_scale.view(k_nope_shape[:-1] + (k_nope_shape[-1] // tile_size,))
+            if self.cache_config.cache_dtype == "hif8_ds_mla":
+                kv = torch.cat(
+                    [k_nope_quant, k_pe.view(torch.uint8), k_nope_scale.view(torch.uint8)],
+                    dim=-1,
+                )
+            else:  # fp8_ds_mla
+                kv = torch.cat(
+                    [k_nope_quant.view(torch.uint8), k_pe.view(torch.uint8), k_nope_scale.view(torch.uint8)],
+                    dim=-1,
+                )
+
             slot_indices = torch.stack([
-                attn_metadata.slot_mapping // self.block_size,
-                attn_metadata.slot_mapping % self.block_size,
+                attn_metadata.slot_mapping // self.block_size_c8,
+                attn_metadata.slot_mapping % self.block_size_c8,
                 ], dim=1,
             )
             torch_npu.npu_scatter_nd_update_(
@@ -2223,14 +2386,13 @@ def npu_pangu_forward(
         has_decode = attn_metadata.num_decodes > 0
         has_prefill = attn_metadata.num_prefills > 0
 
-        enable_cp = model_extra_config.parall_config.ena_context_parallel and self.is_dsa_layer \
-                    and not has_decode and num_actual_tokens > attn_metadata.num_prefills * self.tp_size * 2
+        enable_cp = model_extra_config.parall_config.ena_context_parallel and self.is_dsa_layer
         enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer
 
         # Only skip the global all_gather when the FC2 path will actually run
         # (pure prefill, no decode). Mixed batch and decode paths still need it.
         if self.tp_size > 1:
-            if not self.all2all_backend == "naive" and not enable_cp and not (enable_flashcomm2 and has_prefill and not has_decode):
+            if not self.all2all_backend == "naive" and ((not enable_cp and not (enable_flashcomm2 and has_prefill and not has_decode)) or (has_decode and has_prefill)):
                 hidden_states = get_tp_group().all_gather(hidden_states, dim=0)
 
         if has_decode and has_prefill:
@@ -2261,7 +2423,11 @@ def npu_pangu_forward(
             )
             
             self._restore_phase_metadata(attn_metadata)
-
+            if self.o_proj.tp_size == 1:
+                tp_rank = get_tp_group().rank_in_group
+                tp_size = get_tp_group().world_size
+                chunk_size = hidden_states.shape[0] // tp_size
+                hidden_states = hidden_states[chunk_size * tp_rank:chunk_size * (tp_rank + 1)]
         elif attn_metadata.prefill is not None:
             if enable_cp:
                 assert self.all2all_backend != "naive", "Context parallel is not supported with naive all2all backend"

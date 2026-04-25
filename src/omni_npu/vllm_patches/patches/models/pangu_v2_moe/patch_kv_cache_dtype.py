@@ -67,6 +67,22 @@ class CacheConfigPatch(VLLMPatch):
             self.cache_dtype = cache_dtype
 
 
+# `vllm serve` builds argparse choices from the dataclass field's type
+# annotation via vllm.engine.arg_utils._compute_kwargs(CacheConfig). That
+# introspection reads CacheConfig.__dataclass_fields__["cache_dtype"].type,
+# which still references the original Literal even after we replace the
+# module-level CacheDType symbol. Without this patch, the CLI rejects
+# hif8_ds_mla/int8_ds_mla before plugins get a chance to consume them.
+@register_patch("CacheConfigFieldTypePatch", CacheConfig)
+class CacheConfigFieldTypePatch(VLLMPatch):
+    _attr_names_to_apply = []
+
+    @classmethod
+    def apply(cls):
+        CacheConfig.__annotations__["cache_dtype"] = _EXTENDED_CACHE_DTYPE
+        CacheConfig.__dataclass_fields__["cache_dtype"].type = _EXTENDED_CACHE_DTYPE
+
+
 @register_patch("ExtendStrDtypeToTorchDtype", torch_utils_module)
 class ExtendStrDtypeToTorchDtypePatch(VLLMPatch):
     _attr_names_to_apply = ["STR_DTYPE_TO_TORCH_DTYPE"]

@@ -752,6 +752,33 @@ class NPUModelRunner(GPUModelRunner):
         with switch_torch_device():
             return super().sample_tokens(grammar_output)
 
+    # When async scheduling, valid_sampled_token_count_cpu already carries
+    # the same information via its own async copy stream. num_accepted_tokens
+    # is derived in _get_valid_sampled_token_count instead.
+    def _update_states_after_model_execute(
+        self, output_token_ids: torch.Tensor
+    ) -> None:
+
+        return
+
+    # Override to also propagate num_accepted_tokens_cpu from the async-copied
+    # valid_sampled_token_count. This runs during execute_model -> _update_requests,
+    # before _build_attention_metadata, so self.runner.num_accepted_tokens.gpu will
+    # see correct values.
+    def _get_valid_sampled_token_count(self) -> list[int]:
+        prev_sampled_token_ids = self.input_batch.prev_sampled_token_ids
+        sampled_count_event = self.valid_sampled_token_count_event
+        if sampled_count_event is None or prev_sampled_token_ids is None:
+            return []
+
+        counts_cpu = self.valid_sampled_token_count_cpu
+        assert counts_cpu is not None
+        sampled_count_event.synchronize()
+
+        num_reqs = prev_sampled_token_ids.shape[0]
+        self.input_batch.num_accepted_tokens_cpu[: num_reqs] = counts_cpu[: num_reqs]
+        return counts_cpu[: num_reqs].tolist()
+
     def get_model(self) -> nn.Module:
         # get raw model out of the aclgraph wrapper.
         if isinstance(self.model, ACLGraphWrapper):
@@ -1255,8 +1282,12 @@ class NPUModelRunner(GPUModelRunner):
         # Since `virtual_engine` is defaulted to 0 and will be deprecated, we directly set it to 0 here.
         self_kv_cache = sink_kv_cache[0]
         if self_kv_cache is not None and len(self_kv_cache) > 0:
-            populate_sink_kv_method = getattr(module, "populate_sink_kv")
-            populate_sink_kv_method(self_kv_cache[0], self_kv_cache[1])
+            if hasattr(module, "maybe_populate_sink_kv_after_wakeup"):
+                populate_sink_kv_method = getattr(module, "maybe_populate_sink_kv_after_wakeup")
+                populate_sink_kv_method(self_kv_cache[0], self_kv_cache[1])
+            else:
+                populate_sink_kv_method = getattr(module, "populate_sink_kv")
+                populate_sink_kv_method(self_kv_cache[0], self_kv_cache[1])
 
         for kv_cache_group_id in range(len(self.kv_cache_config.kv_cache_groups)):
             for attn_group in self.attn_groups[kv_cache_group_id]:

@@ -104,8 +104,17 @@ def _patch_piecewise_backend():
 
     original_call = _piecewise_module.PiecewiseBackend.__call__
 
+    def _infer_runtime_shape_from_args(args):
+        for arg in args:
+            if hasattr(arg, "shape") and len(arg.shape) > 0:
+                return int(arg.shape[0])
+        return None
+
     def _get_fallback_range_entry(self, args):
-        runtime_shape = args[self.sym_shape_indices[0]]
+        if not self.sym_shape_indices:
+            runtime_shape = _infer_runtime_shape_from_args(args)
+        else:
+            runtime_shape = args[self.sym_shape_indices[0]]
         if runtime_shape is not None:
             range_entry = self._find_range_for_shape(runtime_shape)
             if range_entry is not None:
