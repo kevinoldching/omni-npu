@@ -933,6 +933,137 @@ def test_apply_standard_attention_resolves_dict_attn_metadata():
     assert captured["sparse_mode"] == 3, "max_query_len from dict-resolved meta should drive sparse_mode=3"
     assert out.shape == (T, N, D)
 
+@pytest.mark.unit
+def test_apply_sink_attention_non_pa_basic():
+    """覆盖 block_table is None 且 noncontiguous_kv=False 的 sink 注意力路径"""
+    from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+    import torch
+
+    R = 64          # qk_rope_head_dim
+    L = 512         # kv_lora_rank
+    N = 8           # num_local_heads
+    V = 128         # v_head_dim
+    T = 4           # tokens (valid_tok)
+
+    fake = NPUDeepseekMLAAttention.__new__(NPUDeepseekMLAAttention)
+    fake.prefix = "test"
+    fake.scaling = 1.0
+    fake.num_local_heads = N
+    fake.kv_lora_rank = L
+    fake.qk_rope_head_dim = R
+    fake.v_head_dim = V
+    fake.param_sink_number = 128
+    fake.noncontiguous_kv = False
+    fake.attn = SimpleNamespace(impl=SimpleNamespace(SHARE_MASK_TRIL_SPARSE=None))
+    fake.sliding_window = 512  # 使 window_size 进入
+
+    q_nope = torch.zeros(T, N, L)
+    q_pe = torch.zeros(T, N, R)
+    k_nope = torch.zeros(T, N, L)
+    k_pe = torch.zeros(T, N, R)
+
+    q_cumlens = torch.tensor([T], dtype=torch.int32)
+    kv_lens = torch.tensor([T], dtype=torch.int32)
+
+    # 确保走非 PA 路径：block_table 传 None
+    block_table = None
+    num_tokens = T
+
+    captured = {}
+    def fake_sink(query, query_rope, key, value, key_rope, **kwargs):
+        captured.update(kwargs)
+        return (torch.zeros_like(query),)
+
+    with patch("torch.ops.custom.npu_fused_infer_attention_sink",
+               side_effect=fake_sink) as mock_sink:
+        out = NPUDeepseekMLAAttention._apply_sink_attention(
+            fake,
+            q_nope=q_nope,
+            q_pe=q_pe,
+            keys=(k_nope, k_pe),
+            values=None,            # absorb 模式
+            q_cumlens=q_cumlens,
+            kv_lens=kv_lens,
+            block_table=block_table,
+            num_tokens=num_tokens,
+            layer_name="test_layer",
+        )
+
+    # 验证算子被调用且传入了正确的参数
+    mock_sink.assert_called_once()
+    assert captured.get("actual_seq_kvlen") is kv_lens  # 非 PA 分支应使用 kv_lens
+    # 输出形状应为 TND（原始文档中要求 TND 返回）
+    assert out.shape == (T, N, L)  # absorb 时 value 维度为 L
+
+@pytest.mark.unit
+def test_apply_sink_attention_non_pa_noncontiguous():
+    """覆盖 block_table is None 且 noncontiguous_kv=True 的 sink 注意力"""
+    from omni_npu.v1.layers.attention.npu_mla import NPUDeepseekMLAAttention
+    import torch
+
+    R, L, N, V, T = 64, 512, 8, 128, 4
+    S = 128   # sink 长度
+
+    fake = NPUDeepseekMLAAttention.__new__(NPUDeepseekMLAAttention)
+    fake.prefix = "test"
+    fake.scaling = 1.0
+    fake.num_local_heads = N
+    fake.kv_lora_rank = L
+    fake.qk_rope_head_dim = R
+    fake.v_head_dim = V
+    fake.param_sink_number = S
+    fake.noncontiguous_kv = True
+    fake.attn = SimpleNamespace(impl=SimpleNamespace(
+        SHARE_MASK_TRIL_SPARSE=None,
+        sink_compressed_kv=torch.zeros(S, L),   # [sink, L]
+        sink_k_pe=torch.zeros(S, R),            # [sink, R]
+    ))
+    fake.sliding_window = 512
+
+    q_nope = torch.zeros(T, N, L)
+    q_pe = torch.zeros(T, N, R)
+
+    # 非 PA 分支在 noncontiguous 时需要显式传入 sink 张量
+    sink_k_nope = torch.zeros(S, N, L)   # 实际由调用者提供
+    sink_k_pe = torch.zeros(S, N, R)
+    sink_v = torch.zeros(S, N, V)
+
+    # keys 使用单独的 k_nope / k_pe 形状
+    k_nope = torch.zeros(T, N, L)
+    k_pe = torch.zeros(T, N, R)
+
+    q_cumlens = torch.tensor([T], dtype=torch.int32)
+    kv_lens = torch.tensor([T], dtype=torch.int32)
+
+    captured = {}
+    def fake_sink(query, query_rope, key, value, key_rope, **kwargs):
+        captured.update(kwargs)
+        # 输出形状：与 query 的 T,N 相同，与 value 的最后一维相同
+        out = query.new_zeros(query.size(0), query.size(1), value.size(-1))
+        return (out,)
+
+    with patch("torch.ops.custom.npu_fused_infer_attention_sink",
+               side_effect=fake_sink) as mock_sink:
+        out = NPUDeepseekMLAAttention._apply_sink_attention(
+            fake,
+            q_nope=q_nope,
+            q_pe=q_pe,
+            keys=(k_nope, k_pe),
+            values=sink_v,        # 非 absorb 模式需要 values
+            q_cumlens=q_cumlens,
+            kv_lens=kv_lens,
+            block_table=None,
+            num_tokens=T,
+            layer_name="test",
+            sink_k_nope=sink_k_nope,
+            sink_k_pe=sink_k_pe,
+            sink_v=sink_v,
+        )
+
+    mock_sink.assert_called_once()
+    # 验证传入了 noncontiguous sink 参数
+    assert "key_sink" in captured
+    assert captured["key_sink"] is sink_k_nope.contiguous()
 
 # Allow running directly
 if __name__ == "__main__":

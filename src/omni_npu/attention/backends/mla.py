@@ -397,7 +397,7 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
             
     def update_sink_kv(self, sink_k_pe: torch.Tensor, sink_compressed_kv: torch.Tensor) -> None:
         self.sink_k_pe = sink_k_pe.unsqueeze(1)
-        self.sink_compressed_kv = sink_compressed_kv
+        self.sink_compressed_kv = sink_compressed_kv.unsqueeze(1)
         self.sink_len = sink_compressed_kv.shape[0]
 
     def _v_up_proj(self, x: torch.Tensor):

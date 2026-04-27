@@ -617,7 +617,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             assert num_tokens is None or q_nope.size(0) == num_tokens
             k_nope, k_pe = keys
             values = k_nope if values is None else values # absorb or not
-            out = q_nope.new_empty(*q_nope.shape[:2], values.size(-1)) # TND
+            out = q_nope.new_zeros(*q_nope.shape[:2], values.size(-1)) # TND
             out[:valid_tok] = torch.ops.custom.npu_fused_infer_attention_sink(
                 query=q_nope[:valid_tok].contiguous(),
                 query_rope=q_pe[:valid_tok],
@@ -661,16 +661,16 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
             }
             if self.noncontiguous_kv:
                 kwargs.update({
-                    "key_sink": self.attn.sink_compressed_kv.unsqueeze(1),
-                    "value_sink": self.attn.sink_compressed_kv.unsqueeze(1),
-                    "key_rope_sink": self.attn.sink_k_pe.unsqueeze(1),
+                    "key_sink": self.attn.impl.sink_compressed_kv,
+                    "value_sink": self.attn.impl.sink_compressed_kv,
+                    "key_rope_sink": self.attn.impl.sink_k_pe,
                 })
             else:
                 kwargs.update({
                     "sink_number": self.param_sink_number,
                 })
             num_tokens = num_tokens or q_nope.size(0)
-            out = q_nope.new_empty(num_tokens, *q_nope.shape[1:]) # TND
+            out = q_nope.new_zeros(num_tokens, *q_nope.shape[1:]) # TND
             lse = q_nope.new_empty(num_tokens) # [T]
             if get_forward_context().capturing:
                 capture_graph_task(

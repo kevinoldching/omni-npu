@@ -723,7 +723,7 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         impl.update_sink_kv(sink_k_pe, sink_compressed_kv)
         self.assertEqual(impl.sink_len, sink_len)
         self.assertEqual(impl.sink_k_pe.shape, (sink_len, 1, qk_rope_head_dim))
-        self.assertTrue(torch.equal(impl.sink_compressed_kv, sink_compressed_kv))
+        self.assertTrue(torch.equal(impl.sink_compressed_kv, sink_compressed_kv.unsqueeze(1)))
 
     def test_forward_prefill_with_sink_and_sliding_window(self):
         device = torch.device("cpu")
