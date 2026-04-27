@@ -19,11 +19,9 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
-from vllm.distributed import get_tp_group
 
 from omni_npu.attention.backends.utils import register_attention_backend, _maybe_padded_raw_tensor_to_strided_caches
 from omni_npu.attention.backends.attention import NPUAttentionBackendImpl
-from omni_npu.model_config.config_loader.loader import model_extra_config
 
 
 logger = init_logger(__name__)
@@ -59,26 +57,6 @@ class NPUPanguMomeBackend(AttentionBackend):
     def get_impl_cls() -> type["NPUAttentionBackendImpl"]:
         return NPUAttentionBackendImpl
 
-@dataclass
-class FlashComm2Metadata:
-
-    padded_local_size: int        # the padded token number
-    token_range: list[list[int]]  # [t][0,1] is the token range on rank t
-    local_size: list[int]         # [t] is the number of actual tokens on rank t
-
-    req_idx_start: list[int]      # req_idx_start[t]:req_idx_end[t] is the requests owned by rank t
-    req_idx_end: list[int]
-    num_valid_cache: list[int]    # the number of requests whose caches are owned by rank t
-
-    max_local_reqs: int
-
-    qsl_local: torch.Tensor       # the query_start_loc on this rank
-    num_computed_tokens_local: torch.Tensor # num_computed_tokens on this rank
-
-    # the following fields are to be used with npu_ai_infra_scatter_block_update_, 
-    # which limits the hiddem dim <= 2048 to scatter
-    rearrange_ratio: int
-    cache_indices_rearranged: torch.Tensor # （bsz * state_len * rearrange_ratio, 2)
 
 @dataclass
 class NPUMomeAttentionMetadata:
@@ -125,8 +103,6 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self.speculative_config = vllm_config.speculative_config
         self.kv_cache_spec = kv_cache_spec
 
-        self.is_pd_disagg = vllm_config.kv_transfer_config is not None
-
         if self.speculative_config:
             assert self.speculative_config.num_speculative_tokens is not None
             self.num_spec: int = self.speculative_config.num_speculative_tokens
@@ -134,10 +110,6 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self.num_spec = 0
         self.use_spec_decode = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
-
-        self.fake_num_spec = max(self.num_spec, 1) if self.is_pd_disagg else self.num_spec
-        self.kernel_width = getattr(vllm_config.model_config.hf_config, "router_sliding_window", 3)
-        self.state_len = self.kernel_width - 1 + self.fake_num_spec # NOTE: need to be consistent with the model script
 
         self.use_full_cuda_graph = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
@@ -232,120 +204,6 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             block_idx_first_scheduled_token,
             block_idx_last_scheduled_token,
         )
-    
-    def _build_for_flashcomm2(
-        self, 
-        common_attn_metadata: CommonAttentionMetadata, 
-        cache_indices: torch.Tensor, 
-    ) -> FlashComm2Metadata:
-        
-        assert not self.vllm_config.cache_config.enable_prefix_caching, \
-            "Currently FlashComm2 is not compatible with prefix caching."
-        
-        tp_group = get_tp_group()
-        tp_size = tp_group.world_size
-        tp_rank = tp_group.rank_in_group
-        device = common_attn_metadata.query_start_loc.device
-
-        # determine the padded size - 
-        # this has to be consistent with how it is done in the model script
-        num_actual_tokens = common_attn_metadata.query_start_loc_cpu[-1].item()
-        pad_size = (tp_size - (num_actual_tokens % tp_size)) % tp_size
-        assert (num_actual_tokens + pad_size) % tp_size ==0
-        padded_local_size = (num_actual_tokens + pad_size) // tp_size
-
-        token_range = [
-            [min(t * padded_local_size, num_actual_tokens), 
-             min((t+1) * padded_local_size, num_actual_tokens)]
-             for t in range(tp_size)
-        ]
-        local_size = [r[1] - r[0] for r in token_range]
-
-        # determine req_idx_start[t], which is the last index j 
-        # such that qsl[j] <= token_range[t][0], and
-        # req_idx_end[t], which is the first index j
-        # such that qsl[j] >= token_range[t][1]
-        bsz = common_attn_metadata.num_reqs
-        req_idx_start = [0 for _ in range(tp_size)]
-        req_idx_end = [0 for _ in range(tp_size)]
-        cur_t = 1
-        j = 0
-        qsl = common_attn_metadata.query_start_loc_cpu.tolist()
-        while j <= common_attn_metadata.num_reqs and cur_t < tp_size:
-            if qsl[j] > token_range[cur_t][0]:
-                req_idx_end[cur_t-1] = j
-                req_idx_start[cur_t] = j-1
-                cur_t += 1
-            elif qsl[j] == token_range[cur_t][0]:
-                req_idx_end[cur_t-1] = j
-                req_idx_start[cur_t] = j
-                cur_t += 1
-            else: # qsl[j] < token_range[cur_t][0]
-                j += 1
-        # NOTE: there may be trailing ranks that hold no tokens at all
-        req_idx_start[cur_t:] = [bsz] * (tp_size - cur_t)
-        req_idx_end[cur_t-1:] = [bsz] * (tp_size - cur_t + 1)
-
-        temp = [j if ran[1] == qsl[j] else j-1 for j, ran in zip(req_idx_end, token_range)]
-        num_valid_cache = [max(k - j, 0) for j, k in zip(req_idx_start, temp)]
-        max_local_reqs = max([k - j for j, k in zip(req_idx_start, req_idx_end)])
-        assert max_local_reqs >= 1
-
-        # prepare qsl_local and num_computed_tokens_local, 
-        # if there are actual tokens on this rank
-        if local_size[tp_rank] > 0:
-            qsl_local = qsl[req_idx_start[tp_rank]:req_idx_end[tp_rank]+1]
-            qsl_local = [x - token_range[tp_rank][0] for x in qsl_local]
-            qsl_local[0] = 0
-            qsl_local[-1] = local_size[tp_rank]
-            qsl_local = torch.tensor(qsl_local, dtype=torch.int32, device=device)
-
-            num_computed_tokens_local = \
-                common_attn_metadata.num_computed_tokens_cpu[req_idx_start[tp_rank]:req_idx_end[tp_rank]].clone()
-            num_computed_tokens_local[0] += token_range[tp_rank][0] - qsl[req_idx_start[tp_rank]]
-            num_computed_tokens_local = num_computed_tokens_local.to(dtype=torch.int32, device=device)
-        else:
-            qsl_local = None
-            num_computed_tokens_local = None
-
-        metadata = FlashComm2Metadata(
-            padded_local_size=padded_local_size, 
-            token_range=token_range, 
-            local_size=local_size, 
-            req_idx_start=req_idx_start, 
-            req_idx_end=req_idx_end, 
-            num_valid_cache=num_valid_cache, 
-            max_local_reqs=max_local_reqs, 
-            qsl_local=qsl_local, 
-            num_computed_tokens_local=num_computed_tokens_local, 
-            rearrange_ratio=None,
-            cache_indices_rearranged=None,
-        )
-
-        self._update_cache_indices_for_flashcomm2(metadata, cache_indices)
-
-        return metadata
-    
-    def _update_cache_indices_for_flashcomm2(self, fc2_metadata: FlashComm2Metadata, cache_indices: torch.Tensor):
-        device = cache_indices.device
-        bsz = cache_indices.shape[0]
-        # calculate the rearranged cache indices
-        rearrange_ratio = 4 # 8192 (max mome hidden dim) / 2048 (max allowed by scatter) = 4
-        token_idx_per_req = torch.arange(
-            self.state_len * rearrange_ratio, 
-            dtype=torch.int32, 
-            device=device, 
-        )
-        cache_indices_rearranged = torch.empty(
-            (bsz, self.state_len * rearrange_ratio, 2),
-            dtype=torch.int32,
-            device=device, 
-        )
-        cache_indices_rearranged[:, :, 0] = cache_indices.unsqueeze(1) # (bsz, 1)
-        cache_indices_rearranged[:, :, 1] = token_idx_per_req.unsqueeze(0) # (1, state_len * rearrange_ratio)
-        cache_indices_rearranged = cache_indices_rearranged.view(-1, 2) # (bsz * state_len * rearrange_ratio, 2)
-        fc2_metadata.rearrange_ratio = rearrange_ratio
-        fc2_metadata.cache_indices_rearranged = cache_indices_rearranged
 
     def build(
         self,
@@ -492,11 +350,6 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             )
         if num_decodes == 0:
             attn_metadata.decode = None
-            if model_extra_config.parall_config.enable_flashcomm2:
-                attn_metadata.fc2_metadata = self._build_for_flashcomm2(
-                    common_attn_metadata, 
-                    cache_indices, 
-                )
         else:
             attn_metadata.decode = NPUMomeAttentionMetadata(
                 num_prefills=0, 
@@ -611,9 +464,6 @@ class NPUMomeAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         new_metadata.block_idx_last_computed_token = block_idx_last_computed_token
         new_metadata.block_idx_first_scheduled_token = block_idx_first_scheduled_token
         new_metadata.block_idx_last_scheduled_token = block_idx_last_scheduled_token
-
-        if hasattr(new_metadata, "fc2_metadata"):
-            self._update_cache_indices_for_flashcomm2(new_metadata.fc2_metadata, cache_indices)
 
         if new_metadata.prefill is not None:
             new_metadata.prefill = copy.copy(metadata.prefill)
