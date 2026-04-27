@@ -96,7 +96,9 @@ class LLMDataDistConfig:
         else:
             self.rank = get_world_group().rank_in_group
             self.local_rank = get_world_group().local_rank
-            self.cluster_id = ip_port_to_int(f"{self.local_host_ip}:{int(self.host_port)+self.local_rank}", self.tp_size, self.pp_size)
+            # Prefill uses local_rank, Decode uses rank for cluster_id
+            port_offset = self.local_rank if self.kv_role_tmp == "kv_producer" else self.rank
+            self.cluster_id = ip_port_to_int(f"{self.local_host_ip}:{int(self.host_port)+port_offset}", self.tp_size, self.pp_size)
 
         # will be used in d side to checkout which P rank is selected to build kv link
         self.kv_parallel_size = self.kv_transfer_config.kv_parallel_size
@@ -201,7 +203,9 @@ class LLMDataDistManager:
         self.dp_size = self.data_dist_config.dp_size
         self.dp_rank = self.data_dist_config.dp_rank
         self.prefill_dp_size = self.data_dist_config.kv_producer_dp_size
-        if not self.data_dist_config.is_prefill:
+        if self.data_dist_config.is_prefill:
+            self.decode_id = 0
+        else:
             self.decode_id = self.dp_rank // NUM_DIE_PER_MACH
 
         self.data_dist_option = None
@@ -473,7 +477,7 @@ class LLMDataDistManager:
             ip_ports.append(ip_port)
         # decode_tp_size = self.data_dist_config.kv_parallel_size
         decode_tp_size = self.tp_size # set decode_tp_size using parallel_config instead of kv_config
-        decode_id = 0
+        decode_id = self.decode_id
         decode_num = int(os.getenv('DECODE_POD_NUM', "1"))
 
         p_rank_start = get_p_start_rank(prefill_tp_size, 1, decode_tp_size, self.dp_size,
