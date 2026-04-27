@@ -477,7 +477,7 @@ class LLMDataDistManager:
             ip_ports.append(ip_port)
         # decode_tp_size = self.data_dist_config.kv_parallel_size
         decode_tp_size = self.tp_size # set decode_tp_size using parallel_config instead of kv_config
-        decode_id = self.decode_id
+        decode_id = 0
         decode_num = int(os.getenv('DECODE_POD_NUM', "1"))
 
         p_rank_start = get_p_start_rank(prefill_tp_size, 1, decode_tp_size, self.dp_size,
