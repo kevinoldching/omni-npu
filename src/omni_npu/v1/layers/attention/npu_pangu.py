@@ -893,6 +893,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
+        if not hasattr(self, "q_b_nope_weight"):
+            self.post_weight_load()
         return torch.ops.vllm.npu_pangu_forward(
             hidden_states=hidden_states,
             cos=cos,
