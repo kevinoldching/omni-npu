@@ -116,6 +116,7 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
                 router_logits = router_logits[start:end]
 
         enable_prefetch = model_extra_config.operator_opt_config.enable_prefetch
+        shared_expert_multi_stream = model_extra_config.operator_opt_config.shared_expert_multi_stream
         cur_stream = torch_npu.npu.current_stream()
         if enable_prefetch:
             self.sub_stream.wait_stream(cur_stream)
@@ -156,8 +157,16 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
 
         shared_output = None
         if layer.shared_experts is not None:
-            self.sub_stream.wait_stream(cur_stream)
-            with torch.npu.stream(self.sub_stream):
+            if shared_expert_multi_stream:
+                self.sub_stream.wait_stream(cur_stream)
+                with torch.npu.stream(self.sub_stream):
+                    if layer.shared_experts.gate_up_proj.tp_size > 1:
+                        # Shared experts with TP>1 require full hidden_states;
+                        # output is all-reduced later.
+                        shared_output = layer.shared_experts(hidden_states)
+                    else:
+                        shared_output = layer.shared_experts(x_slice)
+            else:
                 if layer.shared_experts.gate_up_proj.tp_size > 1:
                     # Shared experts with TP>1 require full hidden_states;
                     # output is all-reduced later.
@@ -179,7 +188,7 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
             prepare_permute_result,
         )
 
-        if layer.shared_experts is not None or enable_prefetch:
+        if shared_expert_multi_stream or enable_prefetch:
             cur_stream.wait_stream(self.sub_stream)
 
         use_custom_model_add = "omni_custom_models" in os.environ.get("VLLM_PLUGINS", "")
