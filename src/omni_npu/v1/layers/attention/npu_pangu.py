@@ -6,6 +6,7 @@ from itertools import accumulate
 
 import torch
 import torch_npu
+from torch.nn import functional as F
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 from vllm.model_executor.models.utils import extract_layer_index
@@ -22,7 +23,7 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
 )
 from vllm.v1.attention.backends.mla.common import MLACommonMetadata
-from omni_npu.attention.backends.mome import NPUMomeAttentionMetadata
+from omni_npu.attention.backends.mome import NPUMomeAttentionMetadata, FlashComm2Metadata
 from vllm.logger import init_logger
 
 from omni_npu.v1.utils import current_stream, on_ascend950
@@ -863,6 +864,17 @@ class NPUPanguSparseAttention(torch.nn.Module):
             disable_tp=model_extra_config.parall_config.ena_context_parallel,
         )
 
+        if self.enable_flashcomm2:
+            max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
+            state_len = self.mome_kernel_width - 1 + fake_num_spec_tokens
+            self.mome_cache_for_sp = [
+                torch.zeros((max_num_seqs, state_len, self.q_lora_rank), dtype=torch.bfloat16, device='npu'), 
+                torch.zeros((max_num_seqs, state_len, self.kv_lora_rank), dtype=torch.bfloat16, device='npu'), 
+                torch.zeros((max_num_seqs, state_len, self.o_conv.dim), dtype=torch.bfloat16, device='npu'), 
+            ]
+        else:
+            self.mome_cache_for_sp = None
+
     def _calculate_page_size_padded(
         self,
         cache_config: CacheConfig,
@@ -1094,17 +1106,89 @@ class NPUPanguSparseAttention(torch.nn.Module):
         kv_index: int = 0, 
         attn_metadata: Optional[MLACommonMetadata] = None,
         mome_metadata: Optional[NPUMomeAttentionMetadata] = None,
+        layer_norm: torch.nn.Module | None = None, 
+        enable_sequence_parallel: bool = False, 
+        gather_tokens: bool = False, 
     ):
         if attn_metadata is None or mome_metadata is None:
             # warm up run
             return x
-
-        x, x_padded = torch.split(
-            x, [attn_metadata.num_actual_tokens, x.shape[0] - attn_metadata.num_actual_tokens], dim=0
-        )
         
         width = self.mome_kernel_width
         kv_cache = self.mome_attn.kv_cache[get_forward_context().virtual_engine]
+        _, state_len, dim = kv_cache[kv_index].shape
+        full_dim = x.size(1) # for kv, full_dim = nope_dim (on which MoME applies) + rope_dim
+
+        if enable_sequence_parallel:
+
+            tp_group = get_tp_group()
+            tp_rank = tp_group.rank_in_group
+            fc2_metadata: FlashComm2Metadata = mome_metadata.fc2_metadata
+            max_local_reqs = fc2_metadata.max_local_reqs
+            padded_local_size = fc2_metadata.padded_local_size
+            assert padded_local_size == x.size(0)
+            local_size = fc2_metadata.local_size[tp_rank]
+            
+            assert x.size(0) >= state_len
+            cache_for_sp = self.mome_cache_for_sp[kv_index] # (max_num_seqs, state_len, dim)
+            cache_for_sp[0] = x[-state_len:, :dim] # (state_len, dim)
+
+            # use all-gather to mimic a cyclic communication
+            # i.e.  rank 0 -> rank 1, rank 1 -> rank 2, ... , rank (n-1) -> rank 0, 
+            # to get the last few tokens from the previous rank
+            gathered_states = tp_group.all_gather(cache_for_sp[0], dim=0) # (tp_size * state_len, dim)
+            gathered_states = gathered_states.view(self.tp_size, state_len, dim)
+            cache_for_sp[0].copy_(gathered_states[(tp_rank-1) % self.tp_size])
+
+            if local_size > 0:
+                num_local_reqs = fc2_metadata.req_idx_end[tp_rank] - fc2_metadata.req_idx_start[tp_rank]
+                y = torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
+                    x[:local_size, :dim], 
+                    layer.weight, 
+                    cache_for_sp[:num_local_reqs], 
+                    query_start_loc=fc2_metadata.qsl_local, 
+                    cache_indices=None, # self.cache_indices_arange[:num_local_reqs], 
+                    num_accepted_tokens=None, 
+                    num_computed_tokens=fc2_metadata.num_computed_tokens_local, 
+                    residual_connection=1, 
+                    conv_mode=1, 
+                    inplace=False, 
+                ) # (local_size, dim)
+                
+                if full_dim > dim:
+                    x = torch.cat([y, x[:local_size, dim:]], dim=1) # (local_size, full_dim) # TODO: pending inplace update kernel
+                else:
+                    x = y # (local_size, full_dim)
+
+                if layer_norm is not None:
+                    x = layer_norm(x) # (local_size, full_dim)
+
+                if padded_local_size > x.size(0):
+                    x = F.pad(x, (0, 0, 0, padded_local_size - y.size(0))) # (padded_local_size, full_dim)
+
+            # all-gather the combined results
+            if gather_tokens:
+                gathered_results = tp_group.all_gather(x, dim=0).view(self.tp_size * padded_local_size, full_dim)
+            else:
+                gathered_results = x
+
+            # gather and assemble the cache
+            gathered_cache = tp_group.all_gather(cache_for_sp[:max_local_reqs], dim=0).view(self.tp_size, max_local_reqs, state_len, dim)
+            cache_list = []
+            for t in range(self.tp_size):
+                cache_list.append(gathered_cache[t, :fc2_metadata.num_valid_cache[t]]) # (num_valid_cache, state_len, dim)
+
+            # scatter the cache
+            rearrange_ratio = fc2_metadata.rearrange_ratio
+            all_caches = torch.cat(cache_list, dim=0) # (num_reqs, state_len, dim)
+            assert all_caches.size(0) == mome_metadata.num_reqs and dim % rearrange_ratio == 0
+            torch.ops.custom.npu_ai_infra_scatter_block_update_(
+                kv_cache[kv_index].view(-1, state_len * rearrange_ratio, dim // rearrange_ratio),
+                fc2_metadata.cache_indices_rearranged, # (bsz * state_len * rearrange_ratio, 2)
+                all_caches.view(-1, dim // rearrange_ratio), # (bsz * state_len * rearrange_ratio, dim // rearrange_ratio)
+            )
+
+            return gathered_results
 
         if not self.on_ascend950:
             x = layer.forward(x, kv_cache[kv_index], mome_metadata, inplace=False)        
@@ -1132,7 +1216,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
             cache_indices = mome_metadata.cache_indices
             kv_cache[kv_index][cache_indices, 1:] = kv_cache[kv_index][cache_indices, :-1]
 
-        x = torch.cat([x, x_padded], dim=0)
+        if layer_norm is not None:
+            x = layer_norm(x)
+
         return x
 
     def _apply_SWA_attention_decode(
@@ -1599,13 +1685,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
         kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
 
         ### Q stream begins ###
-        # Project on local tokens, then gather the smaller q_lora tensor
+        # Project, apply MoME and layer norm on local tokens, then gather all tokens
         q_lora = self.q_a_proj(hidden_states)
-        if self.tp_size > 1:
-            if not self.all2all_backend == "naive":
-                q_lora = get_tp_group().all_gather(q_lora, dim=0)
-        # Trim TP padding to keep only actual prefill tokens
-        q_lora = q_lora[:num_prefill_tokens]
         if self.use_mome:
             q_lora = self._apply_MOME(
                 q_lora,
@@ -1613,8 +1694,13 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 0,
                 attn_metadata,
                 mome_metadata,
+                layer_norm=self.q_a_layernorm, 
+                enable_sequence_parallel=self.tp_size > 1 and self.all2all_backend != "naive", 
+                gather_tokens=True, 
             )
-        q_lora = self.q_a_layernorm(q_lora)
+        # Trim TP padding to keep only actual prefill tokens
+        q_lora = q_lora[:num_prefill_tokens]
+
         q = self.q_b_proj(q_lora)
         q = q.view(-1, self.num_local_heads, self.qk_head_dim)
         q_nope, q_pe = torch.split(
@@ -1635,26 +1721,25 @@ class NPUPanguSparseAttention(torch.nn.Module):
         ### Q stream ends ###
 
         ### KV stream begins ###
-        # Project on local tokens, then gather the smaller kv tensor
+        # Project, apply MoME and layer norm on local tokens, then gather the smaller kv tensor
         kv = self.kv_a_proj_with_mqa(hidden_states)
-        if self.tp_size > 1:
-            if not self.all2all_backend == "naive":
-                kv = get_tp_group().all_gather(kv, dim=0)
-        # Trim TP padding to keep only actual prefill tokens
-        kv = kv[:num_prefill_tokens]
-        k_nope, k_pe = torch.split(
-            kv,
-            [self.kv_lora_rank, self.qk_rope_head_dim],
-            dim=-1,
-        )
         if self.use_mome:
-            k_nope = self._apply_MOME(
-                k_nope,
+            kv = self._apply_MOME(
+                kv, 
                 self.compresskv_conv,
                 1,
                 attn_metadata,
                 mome_metadata,
+                layer_norm=None, 
+                enable_sequence_parallel=self.tp_size > 1 and self.all2all_backend != "naive", 
+                gather_tokens=True, 
             )
+        # Trim TP padding to keep only actual prefill tokens
+        k_nope, k_pe = torch.split(
+            kv[:num_prefill_tokens],
+            [self.kv_lora_rank, self.qk_rope_head_dim],
+            dim=-1,
+        )
 
         k_up_nope, k_pe, v_up = self._npu_kvrmsnorm_rope_cache(
             k_nope,
@@ -1677,6 +1762,14 @@ class NPUPanguSparseAttention(torch.nn.Module):
             attn_metadata,
         )
 
+        # Recover the padding, and then change to data-parallelism via all-to-all
+        attn_output = F.pad(attn_output, (0, 0, num_decode_tokens, total_padded_tokens - num_actual_tokens))
+        # all_to_all: [tp_size, N_local, local_dim] -> [N_local, num_heads*v_dim]
+        attn_output = attn_output.view(self.tp_size, -1, attn_output.shape[-1])
+        output = torch.empty_like(attn_output)
+        torch.distributed.all_to_all_single(output.flatten(), attn_output.flatten(), group=get_tp_group().device_group)
+        attn_output = output.transpose(0, 1).reshape(local_tokens, self.num_heads * self.v_head_dim)
+        
         # --- FC2 MLA Epilog ---
         if self.use_mome:
             attn_output = self._apply_MOME(
@@ -1685,21 +1778,12 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 2,
                 attn_metadata,
                 mome_metadata,
+                layer_norm=None, 
+                enable_sequence_parallel=True, 
+                gather_tokens=False,
             )
 
-        # Write raw attn [num_prefill, local_heads*v_dim] into full N_total buffer
-        # so all_to_all distributes tokens matching _maybe_padding_and_slice.
-        # hidden_states is TP-local, so use total_padded_tokens for the full buffer.
-        attn_buf = torch.zeros(
-            total_padded_tokens, attn_output.shape[-1],
-            device=hidden_states.device, dtype=hidden_states.dtype)
-        attn_buf[num_decode_tokens:num_actual_tokens] = attn_output
-        # all_to_all: [tp_size, N_local, local_dim] -> [N_local, num_heads*v_dim]
-        attn_buf = attn_buf.view(self.tp_size, -1, attn_output.shape[-1])
-        output = torch.empty_like(attn_buf)
-        torch.distributed.all_to_all_single(output.flatten(), attn_buf.flatten(), group=get_tp_group().device_group)
-        attn_output = output.transpose(0, 1).reshape(-1, self.num_heads * self.v_head_dim)
-        return self.o_proj(attn_output)
+        return self.o_proj(attn_output)[0]
 
     def _apply_SWA_attention_prefill_absorb(
         self,
@@ -2347,17 +2431,13 @@ class NPUPanguSparseAttention(torch.nn.Module):
             # Zero-pad input to full heads dim so we can use self.o_proj directly
             # (supports INT8 quantized weights). Only local heads are non-zero,
             # so the result is a partial contribution — reduce_scatter sums all ranks. 
+            assert attn_output.size(1) == self.num_heads * self.v_head_dim
             tp_rank = get_tp_group().rank_in_group
             local_dim = self.num_local_heads * self.v_head_dim
-            full_input = torch.zeros(
-                attn_output.shape[0], self.num_heads * self.v_head_dim,
-                device=attn_output.device, dtype=attn_output.dtype)
-            full_input[:, tp_rank * local_dim : (tp_rank + 1) * local_dim] = attn_output
-            return self.o_proj(full_input)
+            attn_output[:, :tp_rank * local_dim].fill_(0)
+            attn_output[:, (tp_rank + 1) * local_dim:].fill_(0)
 
-        hidden_states = self.o_proj(attn_output)
-
-        return hidden_states
+        return self.o_proj(attn_output)[0]
 
 
 def npu_pangu_forward(
@@ -2386,8 +2466,12 @@ def npu_pangu_forward(
         has_decode = attn_metadata.num_decodes > 0
         has_prefill = attn_metadata.num_prefills > 0
 
-        enable_cp = model_extra_config.parall_config.ena_context_parallel and self.is_dsa_layer
-        enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer
+        enable_cp = self.is_cp_layer \
+                    and not has_decode and num_actual_tokens > attn_metadata.num_prefills * self.tp_size * 2
+        # Need to make sure there are at least 8 tokens (or else no tokens) on each rank
+        # so that there are enough tokens to communicate
+        enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer \
+            and not has_decode and num_actual_tokens > self.tp_size * 8
 
         # Only skip the global all_gather when the FC2 path will actually run
         # (pure prefill, no decode). Mixed batch and decode paths still need it.
