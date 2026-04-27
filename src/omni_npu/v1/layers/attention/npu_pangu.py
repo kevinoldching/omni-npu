@@ -74,7 +74,6 @@ class NPUPanguIndexer(torch.nn.Module):
         self.cache_config = cache_config
         self.layer_name = prefix
         self.block_size = cache_config.block_size
-        self.block_size_c8 = 2 * self.block_size
         self.on_ascend950 = on_ascend950()
         self._init_indexer_weights()
         self.quant_cache_dtype = ["hif8_ds_mla", "fp8_ds_mla", "int8_ds_mla", "li_int8_ds_mla"]
@@ -204,10 +203,10 @@ class NPUPanguIndexer(torch.nn.Module):
             q_int8, q_scale = torch_npu.npu_dynamic_quant(q)
             return torch_npu.torch.ops.custom.npu_ai_infra_quant_lightning_indexer(
                 query=q_int8,
-                key=kv_cache[1][..., :128].unsqueeze(2),
+                key=kv_cache[1].unsqueeze(2),
                 weights=weights.to(torch.float16),
                 query_dequant_scale=q_scale.to(torch.float16),
-                key_dequant_scale=kv_cache[1][..., 128:].view(torch.float16),
+                key_dequant_scale=kv_cache[2],
                 actual_seq_lengths_query=metadata.query_cumlens,
                 actual_seq_lengths_key=metadata.seq_lens,
                 block_table=metadata.block_table,
@@ -256,10 +255,10 @@ class NPUPanguIndexer(torch.nn.Module):
             q_int8, q_scale = torch_npu.npu_dynamic_quant(q)
             return torch_npu.torch.ops.custom.npu_ai_infra_quant_lightning_indexer(
                 query=q_int8,
-                key=kv_cache[1][..., :128].unsqueeze(2),
+                key=kv_cache[1].unsqueeze(2),
                 weights=weights.to(torch.float16),
                 query_dequant_scale=q_scale.to(torch.float16),
-                key_dequant_scale=kv_cache[1][..., 128:].view(torch.float16),
+                key_dequant_scale=kv_cache[2],
                 actual_seq_lengths_query=actual_seq_lengths_query,
                 actual_seq_lengths_key=actual_seq_lengths_kv,
                 block_table=block_table,
@@ -314,21 +313,17 @@ class NPUPanguIndexer(torch.nn.Module):
         elif self.cache_config.cache_dtype in ["int8_ds_mla", "li_int8_ds_mla"]:
             k_int8, k_scale = torch_npu.npu_dynamic_quant(k)
             k_scale_fp16 = k_scale.to(torch.float16).view(-1, 1)
-            k_scale_bytes = k_scale_fp16.view(torch.int8)
-            k_packed = torch.cat([k_int8, k_scale_bytes], dim=-1)
 
-            if self.cache_config.cache_dtype == "li_int8_ds_mla":
-                torch.ops.custom.npu_ai_infra_scatter_block_update_(
-                    kv_cache[1],
-                    slot_mapping_2d,
-                    k_packed.view(-1, k_packed.shape[-1]),
-                )
-            else:
-                torch.ops.custom.npu_ai_infra_scatter_block_update_(
-                    kv_cache[1],
-                    slot_mapping_2d,
-                    k_packed.view(-1, k_packed.shape[-1]),
-                )
+            torch.ops.custom.npu_ai_infra_scatter_block_update_(
+                kv_cache[1],
+                slot_mapping_2d,
+                k_int8.view(-1, k_int8.shape[-1]),
+            )
+            torch.ops.custom.npu_ai_infra_scatter_block_update_(
+                kv_cache[2],
+                slot_mapping_2d,
+                k_scale_fp16.view(-1, k_scale_fp16.shape[-1]),
+            )
             return True
 
         else:
