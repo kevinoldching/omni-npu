@@ -897,6 +897,26 @@ class NPUPanguSparseAttention(torch.nn.Module):
         return target_page_size
 
     def process_weights_after_loading(self) -> None:
+        # For multi-stream decode paths, pre-split q_b_proj into nope/pe
+        # halves so the forward path can skip torch.split. Other paths
+        # (prefill cp/FC2, sequential) still use q_b_proj.
+        # FlashComm linear stores weight transposed; transpose back first.
+        q_b_weight = self.q_b_proj.weight.t().contiguous().view(
+            self.num_local_heads, self.qk_head_dim, self.q_lora_rank,
+        )
+        self.q_b_nope_weight = torch.nn.Parameter(
+            q_b_weight[:, :self.qk_nope_head_dim, :]
+                .reshape(self.num_local_heads * self.qk_nope_head_dim, self.q_lora_rank)
+                .contiguous(),
+            requires_grad=False,
+        )
+        self.q_b_pe_weight = torch.nn.Parameter(
+            q_b_weight[:, self.qk_nope_head_dim:, :]
+                .reshape(self.num_local_heads * self.qk_rope_head_dim, self.q_lora_rank)
+                .contiguous(),
+            requires_grad=False,
+        )
+
         kv_b_proj_weight = self.kv_b_proj.weight.t().contiguous()
         kv_b_proj_weight = kv_b_proj_weight.view(
             self.num_local_heads,
@@ -2098,11 +2118,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 q_lora, self.qa_conv, 0, attn_metadata, mome_metadata,
             )
         q_lora = self.q_a_layernorm(q_lora)
-        q = self.q_b_proj(q_lora)
-        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
-        q_nope, q_pe = torch.split(
-            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
-        )
+        q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
+        q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
 
         q_split_event = torch.npu.Event()
         q_split_event.record()
@@ -2143,7 +2160,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
     ):
         """DSA decode multi-stream: indexer k/w on main, kv_down + indexer_q + LI on side, kvrmsnorm on main.
 
-        main: [record hidden] → q_a_proj → q_mome → q_norm → [record q_lora] → indexer_k → k_norm → indexer_w → [record kw_done] → q_b_proj → split → W_UK_T → Q_RoPE → [wait side] → kvrmsnorm
+        main: [record hidden] → q_a_proj → q_mome → q_norm → [record q_lora] → indexer_k → k_norm → indexer_w → [record kw_done] → q_b_nope_proj + q_b_pe_proj → W_UK_T → Q_RoPE → [wait side] → kvrmsnorm
         side: [wait hidden] → kv_down_mome → [wait q_lora] → indexer_q → [wait kw_done] → rope(q,k) → cache → LI → [done]
         """
         main_stream = torch.npu.current_stream()
@@ -2239,12 +2256,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
             side_done = torch.npu.Event()
             side_done.record()
 
-        # === Main: Q up + split + W_UK_T + RoPE (parallel with side) ===
-        q = self.q_b_proj(q_lora)
-        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
-        q_nope, q_pe = torch.split(
-            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1,
-        )
+        # === Main: Q up + W_UK_T + RoPE (parallel with side) ===
+        q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
+        q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
         q_nope = self._w_uk_t_absorb(q_nope)
         q_pe = self._q_rope(q_pe, cos, sin)
         q_nope = q_nope.contiguous()
