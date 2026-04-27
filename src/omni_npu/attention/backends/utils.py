@@ -21,15 +21,14 @@ NPU_ATTENTION_BACKEND = {}
 _PLUGIN_BACKEND_CACHE = None  # type: dict[str, type] | None
 
 
-def cache_fit_shape(cache: torch.Tensor, mode: str="ndim=4"):
-    KVCACHE_NZ_DIM = 16
-    assert cache.dim() in [3, 4], f"cache shape err: {cache.shape}"
-    pg, dim = cache.size(-2), cache.size(-1)
-    if mode == "NZ": # [*, 1, D // 16, pg, 16]
-        return cache.view(-1, 1, dim // KVCACHE_NZ_DIM, pg, KVCACHE_NZ_DIM)
-    elif mode == "ndim=4": # [*, pg, 1, D]
+def cache_fit_shape(cache: torch.Tensor, mode: str="3D"):
+    KVCACHE_NZ_DIM = 16 # for 16-bit type
+    cache = cache.squeeze(2)
+    assert cache.dim() == 3
+    _, pg, dim = cache.shape
+    if mode == "4D": # [*, pg, 1, D]
         return cache.view(-1, pg, 1, dim)
-    elif mode == "ndim=3": # [*, pg, D]
+    elif mode == "3D": # [*, pg, D]
         return cache.view(-1, pg, dim)
     else:
         raise ValueError(f"cache_fit_shape err: Unreconized {mode}")

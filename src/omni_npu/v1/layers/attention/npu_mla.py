@@ -431,8 +431,8 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 self.kv_a_layernorm.weight,
                 cos, sin, # BNSD
                 slots,
-                cache_fit_shape(rope_cache, "ndim=4"),
-                cache_fit_shape(nope_cache, "ndim=4"),
+                cache_fit_shape(rope_cache, "4D"),
+                cache_fit_shape(nope_cache, "4D"),
                 k_rope_scale=None,
                 k_rope_offset=None,
                 epsilon=self.kv_a_layernorm.variance_epsilon,
@@ -447,8 +447,8 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
                 self.kv_a_layernorm.weight,
                 cos, sin, # BNSD
                 slots,
-                cache_fit_shape(rope_cache, "ndim=4"),
-                cache_fit_shape(nope_cache, "ndim=4"),
+                cache_fit_shape(rope_cache, "4D"),
+                cache_fit_shape(nope_cache, "4D"),
                 k_rope_scale=None,
                 k_rope_offset=None,
                 epsilon=self.kv_a_layernorm.variance_epsilon,
@@ -638,9 +638,8 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         else: # PA
             nope_cache, rope_cache = keys
             block_size = nope_cache.size(-2)
-            cache_format = "NZ" if self.kv_nz else "ndim=3"
-            nope_cache = cache_fit_shape(nope_cache, cache_format)
-            rope_cache = cache_fit_shape(rope_cache, cache_format)
+            nope_cache = cache_fit_shape(nope_cache, "3D")
+            rope_cache = cache_fit_shape(rope_cache, "3D")
             kwargs = {
                 "query": q_nope[:valid_tok],
                 "query_rope": q_pe[:valid_tok],
@@ -734,9 +733,8 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         else: # PA
             nope_cache, rope_cache = keys
             block_size = nope_cache.size(1)
-            cache_format = "NZ" if self.kv_nz else "ndim=4"
-            nope_cache = cache_fit_shape(nope_cache, cache_format)
-            rope_cache = cache_fit_shape(rope_cache, cache_format)
+            nope_cache = cache_fit_shape(nope_cache, "3D")
+            rope_cache = cache_fit_shape(rope_cache, "3D")
             NPUMLAImpl.ensure_decode_attn_mask()
             kwargs = {
                 "query": q_nope[:valid_tok],

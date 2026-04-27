@@ -112,7 +112,7 @@ class ModelParallelConfig:
 class ModelOperatorOptConfig:
     enable_kv_rmsnorm_rope_cache: bool = False
     enable_prefill_mla_absorb_pa: bool = False
-    kv_nz: bool = True
+    kv_nz: bool = False
     gmm_nz: bool = True
     moe_multi_stream_tune: bool = False
     unquant_bmm_nz: bool = True

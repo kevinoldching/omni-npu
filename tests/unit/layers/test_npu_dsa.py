@@ -226,60 +226,6 @@ def _mock_vllm_distributed(cards: int = 4, rank: int = 0):
         yield
 
 
-class _FakeSPManager:
-    def __init__(self, metadata, sp_size: int = 1):
-        self.metadata = metadata
-        self.sp_size = max(sp_size, 1)
-        self.tok = int(metadata.query_start_loc[-1].item())
-        self.sp_len = -(-self.tok // self.sp_size)
-        self.cp_mome_query_start_loc = metadata.query_start_loc
-
-    def slice_tokens(self, x: torch.Tensor, cached=None):
-        return x[:self.sp_len].clone()
-
-    def ag_tokens(self, x: torch.Tensor):
-        return torch.cat([x] * self.sp_size, dim=0)[:self.tok]
-
-    def align_tokens(self, x: torch.Tensor):
-        return x
-
-    def sp_to_cp(self, x: torch.Tensor, cached=None):
-        return x
-
-    def cp_to_sp(self, x: torch.Tensor, cached=None):
-        return x
-
-    def cp_slice(self, x: torch.Tensor, cached=None):
-        return self.slice_tokens(x, cached=cached)
-
-    def cp_attn_meta(self) -> tuple:
-        return (
-            self.metadata.query_cumlens.to(torch.int32),
-            self.metadata.seq_lens.to(torch.int32),
-            None,
-            self.metadata.block_table,
-        )
-
-    def page_align(self, x: torch.Tensor):
-        if x.dim() == 4:
-            return x
-        pg = self.metadata.block_table.size(1)
-        tok = x.size(0)
-        aligned_tok = -(-tok // pg) * pg
-        y = x.new_zeros(aligned_tok, *x.shape[1:])
-        y[:tok] = x
-        return y.view(-1, pg, *x.shape[1:])
-
-    def mome_suffix_exchange(self, x: torch.Tensor):
-        return x
-
-    def broadcast_mome_req_tails_from_rank0(self, x: torch.Tensor):
-        return x
-
-    def mome_split_and_cat(self, x: torch.Tensor):
-        return x
-
-
 @contextmanager
 def _mock_omni_cache(
     kv_lora_rank: int = 512,

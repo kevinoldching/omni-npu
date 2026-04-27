@@ -163,7 +163,7 @@ class Indexer(torch.nn.Module):
         assert slots.dim() == 2 and ki.dim() in [2, 3]
         assert slots.size(0) == ki.size(0)
         torch.ops.custom.npu_ai_infra_scatter_block_update_(
-            cache_fit_shape(ki_cache, "ndim=3"),
+            cache_fit_shape(ki_cache, "3D"),
             slots, ki.view(-1, ki.size(-1)),
         )
 
@@ -603,7 +603,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 cos, sin, # BNSD
                 slots,
                 k_cache=None,
-                ckv_cache=cache_fit_shape(kv_cache[0], "ndim=4"),
+                ckv_cache=cache_fit_shape(kv_cache[0], "4D"),
                 k_rope_scale=None,
                 k_rope_offset=None,
                 epsilon=self.kv_a_layernorm.variance_epsilon,
@@ -613,13 +613,14 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 is_output_kv=True,
             )
         elif valid_cache and fused_op and self.rope_interleaved:
+
             _, _, k_pe, k_nope = torch_npu.npu_kv_rmsnorm_rope_cache(
                 latent_kv.view(-1, 1, 1, L + R), # BNSD
                 self.kv_a_layernorm.weight,
                 cos, sin, # BNSD
                 slots,
-                cache_fit_shape(kv_cache[1], "ndim=4"),
-                cache_fit_shape(kv_cache[0], "ndim=4"),
+                cache_fit_shape(kv_cache[1], "4D"),
+                cache_fit_shape(kv_cache[0], "4D"),
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 cache_mode="PA_NZ" if self.kv_nz else "PA",
                 is_output_kv=True,
@@ -974,7 +975,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         wi = sp_manager.sp_to_cp(wi)                    # T, cp
         ki = sp_manager.ag_tokens(ki)                   # TND
 
-        if hasattr(attn_metadata, "cache_fn") and not self.noncontiguous_kv:
+        if hasattr(attn_metadata, "cache_fn") and not self.noncontiguous_kv and not self.kv_nz:
             attn_metadata.cache_fn(ki.view(-1, ki.size(-1)), ki_cache)
         else:
             self.indexer._update_cache(ki, attn_metadata, ki_cache)
@@ -1077,7 +1078,7 @@ def npu_dsa_forward(
     layer_name: str,
 ) -> torch.Tensor:
     forward_context = get_forward_context()
-    self = forward_context.no_compile_layers[layer_name]
+    self: NPUDeepseekSparseAttention = forward_context.no_compile_layers[layer_name]
     attn_metadata = forward_context.attn_metadata
     if isinstance(attn_metadata, dict):
         attn_metadata = attn_metadata[f"{self.prefix}.attn"]
@@ -1087,14 +1088,13 @@ def npu_dsa_forward(
     prefill = getattr(attn_metadata, "prefill", None) # None for dummy_run
     decode = getattr(attn_metadata, "decode", None)   # None for dummy_run
 
-    if self.param_sink_number > 0 and not model_extra_config.operator_opt_config.use_noncontiguous_kv:
+    if self.param_sink_number > 0 and not self.noncontiguous_kv:
         assert self.attn.sink_k_pe is not None and self.attn.sink_compressed_kv is not None, (
             "sink_k_pe and sink_compressed_kv have not been prepared"
         )
         if not self.attn.sink_populated:
-            self_kv_cache = self.attn.kv_cache[forward_context.virtual_engine]
-            if self_kv_cache is not None and len(self_kv_cache) > 0:
-                self.attn.populate_sink_kv(self_kv_cache[0], self_kv_cache[1])
+            if kv_cache is not None and len(kv_cache) > 0:
+                self.attn.populate_sink_kv(kv_cache[0], kv_cache[1])
 
     if has_prefill and has_decode:
         with sp_disabled(self, hs) as (x, y, out):
