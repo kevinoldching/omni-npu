@@ -2115,10 +2115,21 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         # KV
         kv = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
-        new_kv_cache = torch.ops.vllm.npu_pangu_kv_cache_update(
-            kv, kv_cache[0], kv_cache[1], cos, sin, self.prefix,
-        )
-        ret = (new_kv_cache, topk_indices)
+        # Wrapper only handles absorb/DSA paths (return 2-tuple). For SWA
+        # prefill non-absorb (returns 3 tensors), use direct dispatcher.
+        if (
+            is_decode
+            or self.is_dsa_layer
+            or model_extra_config.operator_opt_config.enable_prefill_mla_absorb_pa
+        ):
+            new_kv_cache = torch.ops.vllm.npu_pangu_kv_cache_update(
+                kv, kv_cache[0], kv_cache[1], cos, sin, self.prefix,
+            )
+            ret = (new_kv_cache, topk_indices)
+        else:
+            ret = self._npu_kvrmsnorm_rope_cache(
+                kv, kv_cache, cos, sin, attn_metadata, topk_indices,
+            )
 
         return (q_nope, q_pe, *ret)
 
