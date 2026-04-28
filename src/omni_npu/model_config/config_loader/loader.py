@@ -106,6 +106,7 @@ class ModelParallelConfig:
     enable_flashcomm2: bool = False
     sharded_o_proj: bool = False # o_proj采用sharded linear，仅用于prefill。（当前仅支持DSA开启CP的情况）
     ena_dp_lmhead_parallel: bool = False  # lm_head 按 DP 维度切 vocab，显存降到 1/dp_size
+    enable_aicpu_dp_sync: bool = False # dp coordination 是否使用aicpu, 需要HCCL_OP_EXPANSION_MODE=AI_CPU
 
  
 @dataclass
