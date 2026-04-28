@@ -74,6 +74,58 @@ class TestNPUDSABackend(unittest.TestCase):
             )
 
 
+class TestNPUDSABackendReshapeNoncontiguous(unittest.TestCase):
+    """Tests for _reshape_kv_cache_noncontiguous covering the new dtype branches."""
+
+    def _call_with_dtype(self, cache_dtype_str):
+        mock_spec = MagicMock()
+        mock_spec.cache_dtype_str = cache_dtype_str
+        mock_spec.block_size = 1
+        mock_spec.page_size_bytes = 4096
+
+        sentinel = object()
+        with patch.object(
+            mla_mod,
+            "_maybe_padded_raw_tensor_to_strided_caches",
+            return_value=sentinel,
+        ) as mock_fn:
+            result = mla_mod.NPUDSABackend._reshape_kv_cache_noncontiguous(
+                raw_tensor=MagicMock(),
+                num_blocks=2,
+                kv_cache_spec=mock_spec,
+            )
+        self.assertIs(result, sentinel)
+        _, kwargs = mock_fn.call_args
+        return kwargs["shapes"], kwargs["dtypes"]
+
+    def test_int8_ds_mla_shapes_and_dtypes(self):
+        shapes, dtypes = self._call_with_dtype("int8_ds_mla")
+        self.assertEqual(shapes, ((656,), (128,), (1,)))
+        self.assertEqual(dtypes, (torch.int8, torch.int8, torch.float16))
+
+    def test_hif8_ds_mla_shapes_and_dtypes(self):
+        shapes, dtypes = self._call_with_dtype("hif8_ds_mla")
+        self.assertEqual(shapes, ((656,), (128,), (1,)))
+        self.assertEqual(dtypes, (torch.uint8, torch.uint8, torch.float32))
+
+    def test_li_int8_ds_mla_shapes_and_dtypes(self):
+        shapes, dtypes = self._call_with_dtype("li_int8_ds_mla")
+        self.assertEqual(shapes, ((576,), (128,), (1,)))
+        self.assertEqual(dtypes, (torch.bfloat16, torch.int8, torch.float16))
+
+    def test_fp8_ds_mla_shapes_and_dtypes(self):
+        """Existing fp8_ds_mla branch: regression guard."""
+        shapes, dtypes = self._call_with_dtype("fp8_ds_mla")
+        self.assertEqual(shapes, ((656,), (128,), (1,)))
+        self.assertEqual(dtypes, (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float32))
+
+    def test_default_branch_shapes_and_dtypes(self):
+        """Default (bfloat16) branch: regression guard."""
+        shapes, dtypes = self._call_with_dtype("bf16")
+        self.assertEqual(shapes, ((576,), (128,)))
+        self.assertEqual(dtypes, (torch.bfloat16, torch.bfloat16))
+
+
 class TestNPUDSAMetadataBuilder(unittest.TestCase):
     def test_init_success_with_valid_config(self):
         """Test NPUDSAMetadataBuilder.__init__ succeeds with valid config."""
