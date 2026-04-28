@@ -1783,7 +1783,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 gather_tokens=False,
             )
 
-        return self.o_proj(attn_output)[0]
+        return self.o_proj(attn_output)
 
     def _apply_SWA_attention_prefill_absorb(
         self,
@@ -2437,7 +2437,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             attn_output[:, :tp_rank * local_dim].fill_(0)
             attn_output[:, (tp_rank + 1) * local_dim:].fill_(0)
 
-        return self.o_proj(attn_output)[0]
+        return self.o_proj(attn_output)
 
 
 def npu_pangu_forward(
