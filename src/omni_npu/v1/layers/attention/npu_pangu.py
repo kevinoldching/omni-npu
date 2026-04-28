@@ -941,12 +941,85 @@ class NPUPanguSparseAttention(torch.nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.ops.vllm.npu_pangu_forward(
-            hidden_states=hidden_states,
-            cos=cos,
-            sin=sin,
-            layer_name=self.prefix,
-        )
+        # Inlined from npu_pangu_forward (custom op) so the inner ops are
+        # visible to the graph compiler / can be controlled per-kernel.
+        # The custom op is still registered below; sub-paths that cause
+        # graph compilation issues are wrapped into individual custom ops
+        # (npu_pangu_swa_decode, npu_pangu_kv_cache_update, etc.).
+        attn_metadata = get_forward_context().attn_metadata
+        if isinstance(attn_metadata, dict):
+            mome_metadata = attn_metadata.get(f"{self.prefix}.mome")
+            attn_metadata = attn_metadata.get(f"{self.prefix}.attn")
+        else:
+            mome_metadata = None
+
+        if attn_metadata is None:
+            return self._forward_dummy(hidden_states)
+
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        num_decode_tokens = attn_metadata.num_decode_tokens
+        has_decode = attn_metadata.num_decodes > 0
+        has_prefill = attn_metadata.num_prefills > 0
+
+        enable_cp = self.is_cp_layer \
+                    and not has_decode and num_actual_tokens > attn_metadata.num_prefills * self.tp_size * 2
+        enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer \
+            and not has_decode and num_actual_tokens > self.tp_size * 8
+
+        if self.tp_size > 1:
+            if not self.all2all_backend == "naive" and not enable_cp and not (enable_flashcomm2 and has_prefill and not has_decode):
+                hidden_states = get_tp_group().all_gather(hidden_states, dim=0)
+
+        if has_decode and has_prefill:
+            prefill_hidden_states, prefill_cos, prefill_sin = self._prepare_phase_inputs(
+                hidden_states, cos, sin, attn_metadata, phase="prefill",
+            )
+            hidden_states[num_decode_tokens:num_actual_tokens] = self._forward_prefill(
+                prefill_hidden_states, prefill_cos, prefill_sin,
+                attn_metadata, mome_metadata.prefill,
+            )
+
+            decode_hidden_states, decode_cos, decode_sin = self._prepare_phase_inputs(
+                hidden_states, cos, sin, attn_metadata, phase="decode",
+            )
+            hidden_states[:num_decode_tokens] = self._forward_decode(
+                decode_hidden_states, decode_cos, decode_sin,
+                attn_metadata, mome_metadata.decode,
+            )
+
+            self._restore_phase_metadata(attn_metadata)
+
+        elif attn_metadata.prefill is not None:
+            if enable_cp:
+                assert self.all2all_backend != "naive", "Context parallel is not supported with naive all2all backend"
+                return self._forward_prefill_cp(
+                    hidden_states, cos, sin, attn_metadata, mome_metadata,
+                )
+            elif enable_flashcomm2:
+                return self._forward_prefill_FC2(
+                    hidden_states, cos, sin, attn_metadata, mome_metadata,
+                )
+            else:
+                hidden_states[num_decode_tokens:num_actual_tokens] = self._forward_prefill(
+                    hidden_states[num_decode_tokens:num_actual_tokens],
+                    cos[num_decode_tokens:num_actual_tokens],
+                    sin[num_decode_tokens:num_actual_tokens],
+                    attn_metadata, mome_metadata,
+                )
+        else:
+            hidden_states[:num_decode_tokens] = self._forward_decode(
+                hidden_states[:num_decode_tokens],
+                cos[:num_decode_tokens],
+                sin[:num_decode_tokens],
+                attn_metadata, mome_metadata,
+            )
+
+        if self.tp_size > 1:
+            if self.all2all_backend == "naive":
+                hidden_states = get_tp_group().all_reduce(hidden_states)
+            elif not enable_cp:
+                hidden_states = get_tp_group().reduce_scatter(hidden_states, dim=0)
+        return hidden_states
 
     def _prepare_phase_inputs(
         self,
