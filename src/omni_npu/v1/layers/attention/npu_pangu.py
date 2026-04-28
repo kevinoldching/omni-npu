@@ -2054,17 +2054,15 @@ class NPUPanguSparseAttention(torch.nn.Module):
         return q_nope
 
     def _kv_down_mome(self, hidden_states, attn_metadata, mome_metadata):
-        """KV stream: kv_a_proj → split → MOME (in-place)."""
+        """KV stream: kv_a_proj → MOME (in-place on k_nope slice)."""
         kv = self.kv_a_proj_with_mqa(hidden_states)
-        k_nope, k_pe = torch.split(
-            kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1,
-        )
         if self.use_mome:
             self._apply_MOME(
-                k_nope, self.compresskv_conv, 1, attn_metadata, mome_metadata,
+                kv[:, :self.kv_lora_rank],
+                self.compresskv_conv, 1, attn_metadata, mome_metadata,
                 inplace=True,
             )
-        return k_nope, k_pe
+        return kv
 
     def _mla_prolog_sequential(
         self, hidden_states, cos, sin, kv_cache,
@@ -2101,9 +2099,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
             topk_indices = None
 
         # KV
-        k_nope, k_pe = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
+        kv = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
         ret = self._npu_kvrmsnorm_rope_cache(
-            k_nope, k_pe, kv_cache, cos, sin, attn_metadata, topk_indices,
+            kv, kv_cache, cos, sin, attn_metadata, topk_indices,
         )
 
         return (q_nope, q_pe, *ret)
@@ -2136,9 +2134,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
             kv_pre_event.wait(self.side_stream)
             hidden_states.record_stream(self.side_stream)
 
-            k_nope, k_pe = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
+            kv = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
             ret = self._npu_kvrmsnorm_rope_cache(
-                k_nope, k_pe, kv_cache, cos, sin, attn_metadata, None,
+                kv, kv_cache, cos, sin, attn_metadata, None,
             )
 
             # Q nope projection + W_UK_T absorb (wait for q_lora from main)
@@ -2200,7 +2198,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         with torch.npu.stream(self.side_stream):
             hidden_pre_event.wait(self.side_stream)
 
-            k_nope, k_pe = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
+            kv = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
 
             # indexer_q parallel with indexer_k/w on main
             q_lora_event.wait(self.side_stream)
@@ -2253,9 +2251,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
             topk_indices = self.indexer._apply_lightning_indexer(
                 indexer_q, indexer_weights, attn_metadata, kv_cache,
             )
-            # record_stream for k_nope/k_pe since main will use them for kvrmsnorm
-            k_nope.record_stream(main_stream)
-            k_pe.record_stream(main_stream)
+            # record_stream for kv since main will use it for kvrmsnorm
+            kv.record_stream(main_stream)
 
             side_done = torch.npu.Event()
             side_done.record()
@@ -2272,7 +2269,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         topk_indices.record_stream(main_stream)
 
         ret = self._npu_kvrmsnorm_rope_cache(
-            k_nope, k_pe, kv_cache, cos, sin, attn_metadata, topk_indices,
+            kv, kv_cache, cos, sin, attn_metadata, topk_indices,
         )
 
         return (q_nope, q_pe, *ret)
