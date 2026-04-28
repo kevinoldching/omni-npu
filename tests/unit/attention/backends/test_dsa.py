@@ -205,6 +205,7 @@ class TestNPUDSAMetadataBuilder(unittest.TestCase):
         )
         b.decode_cudagraph_max_bs = 16
         b.slot_mapping = torch.zeros(32, dtype=torch.int64, device="cpu")
+        b.ena_kvsp = False
         return b
 
     def test_generate_activate_mask_sets_prefix_true(self):

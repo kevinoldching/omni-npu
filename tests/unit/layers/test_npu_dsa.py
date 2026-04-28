@@ -190,7 +190,7 @@ def _mock_torch_npu():
 
 
 @contextmanager
-def _mock_vllm_distributed(cards: int = 4, rank: int = 0):
+def _mock_vllm_distributed(cards: int = 4, rank: int = 0, dcp: bool = False):
     class MockGroupCoordinator:
         def __init__(self, world_size: int, rank_in_group: int):
             self.world_size = world_size
@@ -206,22 +206,27 @@ def _mock_vllm_distributed(cards: int = 4, rank: int = 0):
         def reduce_scatter(self, x, dim=-1):
             return torch.chunk(x, self.world_size, dim=dim)[self.rank_in_group]
 
-    def a2a_v(output, input, output_split_sizes, input_split_sizes, **kw):
+    def all_to_all_single(output, input, output_split_sizes, input_split_sizes, **kw):
         assert output.size(0) == sum(output_split_sizes)
         assert input.size(0) == sum(input_split_sizes)
-    def ar(x, *_, **kw):
+    def all_reduce(x, *_, **kw):
         return x
+    def all_gather_into_tensor(output_tensor, input_tensor, **kw):
+        assert output_tensor.dim() == input_tensor.dim()
 
+    coord_0 = MockGroupCoordinator(world_size=1, rank_in_group=0)
     coord = MockGroupCoordinator(world_size=cards, rank_in_group=rank)
     with (
         patch.multiple(
             "vllm.distributed.parallel_state",
             _WORLD=coord,
-            _DP=MockGroupCoordinator(world_size=1, rank_in_group=0),
+            _DP=coord_0,
             _TP=coord,
+            _DCP=coord if dcp else coord_0,
         ),
-        patch("torch.distributed.all_to_all_single", side_effect=a2a_v),
-        patch("torch.distributed.all_reduce", side_effect=ar),
+        patch("torch.distributed.all_to_all_single", side_effect=all_to_all_single),
+        patch("torch.distributed.all_reduce", side_effect=all_reduce),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=all_gather_into_tensor),
     ):
         yield
 
@@ -609,8 +614,10 @@ def _mock_forward_context(seq_lens: list, mode: str="prefill", use_mome=False):
             self.query_cumlens = cu_q_lens
             self.query_start_loc = torch.tensor([0] + cu_q_lens.tolist(), **cfg_i32)
             self.seq_lens = torch.tensor(kv_lens, **cfg_i32)
-            self.block_table = torch.zeros(sum(q_lens), pg, **cfg_i32)
+            blocks = max(32, sum(kv_lens) // pg + 1)
+            self.block_table = torch.zeros(len(q_lens), blocks, **cfg_i32)
             self.prefix_meta = None
+            self.slot_mapping_2d = None
 
     if mode == "pd_mixed":
         ctx.attn_metadata.prefill = _StageMetadata(seq_lens, seq_lens)
@@ -630,7 +637,12 @@ def _mock_forward_context(seq_lens: list, mode: str="prefill", use_mome=False):
         ctx.attn_metadata.num_decode_tokens = 0
 
         from omni_npu.v1.layers.attention.npu_dsa import (
-            get_tp_group, model_extra_config, SPManager)
+            get_tp_group,
+            get_dcp_group,
+            model_extra_config,
+            SPManager,
+            KVSPMaganer,
+        )
 
         from omni_npu.attention.backends.utils import paged_cache
         if model_extra_config.parall_config.ena_seq_parallel:
@@ -647,6 +659,13 @@ def _mock_forward_context(seq_lens: list, mode: str="prefill", use_mome=False):
                 ctx.attn_metadata.slot_mapping,
                 metadata.query_start_loc, # [B + 1]
             )
+            if get_dcp_group().world_size > 1:
+                metadata.kvsp_manager = KVSPMaganer(
+                    q_cumlens=metadata.query_start_loc, # [B + 1]
+                    kv_lens=metadata.seq_lens,
+                    blk_table=metadata.block_table,
+                )
+
     elif mode == "decode":
         ctx.attn_metadata.decode = _StageMetadata([1] * len(seq_lens), seq_lens)
         ctx.attn_metadata.prefill = None
@@ -710,6 +729,7 @@ def _patch_and_gen_configs(
     mscale_all_dim: bool = False,
     apply_yarn_scaling: bool = True,
     param_sink_number: int = 0,
+    ena_kvsp: bool = False,
 ):
     env = SimpleNamespace(
         seq_lens=seq_lens,
@@ -757,7 +777,7 @@ def _patch_and_gen_configs(
         _mock_torch_npu(),
         _mock_misc(),
         # 配置项
-        _mock_vllm_distributed(cards=tp_size, rank=tp_rank),
+        _mock_vllm_distributed(cards=tp_size, rank=tp_rank, dcp=ena_kvsp),
         _mock_model_extra_config(
             seq_parallel=ena_seq_parallel,
             dsa_seq_parallel=ena_context_parallel,
@@ -882,6 +902,7 @@ class TestNPUDeepseekSparseAttention:
         qk_nope_head_dim: int = 512,
         rope_type: str = "deepseek_yarn",
         param_sink_number: int = 0,
+        ena_kvsp: bool = False,
         seq_lens: list | None = None,
         o_proj_unit_tp: bool = False,
     ):
@@ -911,6 +932,7 @@ class TestNPUDeepseekSparseAttention:
             rope_type=rope_type,
             init_flash_comm=init_flash_comm,
             param_sink_number=param_sink_number,
+            ena_kvsp=ena_kvsp,
             seq_lens=seq_lens if seq_lens is not None else [32, 47],
         ) as (cfg, vllm_cfg, env):
             from omni_npu.v1.layers.attention.npu_dsa import (
@@ -991,6 +1013,14 @@ class TestNPUDeepseekSparseAttention:
             mode="prefill",
             ena_seq_parallel=True,
             ena_context_parallel=True,
+        )
+
+    def test_prefill_kvsp(self):
+        self._test_with_cfg(
+            mode="prefill",
+            ena_seq_parallel=True,
+            ena_context_parallel=True,
+            ena_kvsp=True,
         )
 
     def test_decode_sp(self):

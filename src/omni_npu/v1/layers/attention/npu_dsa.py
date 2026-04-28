@@ -11,6 +11,7 @@ from transformers import DeepseekV2Config, DeepseekV3Config
 from vllm.platforms import current_platform
 from vllm.distributed import (
     get_tp_group,
+    get_dcp_group,
     split_tensor_along_last_dim,
 )
 from vllm.config import VllmConfig, CacheConfig, get_current_vllm_config
@@ -46,6 +47,8 @@ from omni_npu.attention.backends.utils import (
     cache_fit_shape,
     SPManager,
     DummySPManager,
+    KVSPMaganer,
+    DummyKVSPMaganer,
     lazy_zero_like,
     get_batch_desc,
     sp_disabled,
@@ -153,18 +156,18 @@ class Indexer(torch.nn.Module):
     def _update_cache(
         self,
         ki: torch.Tensor, # TD or T1D
-        slots: torch.Tensor | NPUDSAMetadata | None,
+        slots_2d: torch.Tensor | NPUDSAMetadata | None,
         ki_cache: torch.Tensor | None, # [*, pg, D] or [*, pg, 1, D]
     ):
-        slots = getattr(slots, "slot_mapping_2d", slots)
-        if None in [slots, ki_cache]:
-            assert slots is None and ki_cache is None
-            return # dummy_run
-        assert slots.dim() == 2 and ki.dim() in [2, 3]
-        assert slots.size(0) == ki.size(0)
+        slots_2d = getattr(slots_2d, "slot_mapping_2d", slots_2d)
+        if None in [slots_2d, ki_cache] or ki.size(0) == 0:
+            assert (slots_2d is None and ki_cache is None) or ki.size(0) == 0
+            return # dummy_run or no local_kv
+        assert slots_2d.dim() == 2 and ki.dim() in [2, 3] and ki_cache.dim() in [3, 4]
+        assert slots_2d.size(0) == ki.size(0)
         torch.ops.custom.npu_ai_infra_scatter_block_update_(
             cache_fit_shape(ki_cache, "3D"),
-            slots, ki.view(-1, ki.size(-1)),
+            slots_2d, ki.view(-1, ki.size(-1)),
         )
 
     def _apply_lightning_indexer(
@@ -279,6 +282,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         self.use_omni_cache = model_extra_config.operator_opt_config.use_omni_cache
         self.ena_sp = model_extra_config.parall_config.ena_seq_parallel
         self.ena_cp = model_extra_config.parall_config.ena_context_parallel
+        self.ena_kvsp = bool(get_dcp_group().world_size > 1)
         self.sharded_o_proj = model_extra_config.parall_config.sharded_o_proj
         self.num_speculative_tokens = 0 if not vllm_config.speculative_config else vllm_config.speculative_config.num_speculative_tokens
 
@@ -594,6 +598,8 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         # TODO: CP/SP does not support DP > 1
         assert slots is None or slots.size(0) == latent_kv.size(0)
         valid_cache = None not in [kv_cache, slots]
+        if latent_kv.size(0) == 0: # no local_kv
+            return cos.new_zeros(0, 1, L), cos.new_zeros(0, 1, R)
 
         if valid_cache and fused_op and self.noncontiguous_kv:
             assert kv_cache[0].size(-1) == L + R
@@ -843,7 +849,8 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         kv_cache: tuple[torch.Tensor] = None,
         pd_mixed_flag: bool = False,
     ) -> torch.Tensor:
-        assert not self.sharded_o_proj # TODO: support in the future
+        assert not self.sharded_o_proj # TODO: sharded_o_proj only support cp
+        assert not attn_metadata or not self.ena_kvsp # TODO: kvsp only support cp
         def get_mome_args():
             if self.noncontiguous_kv:
                 return {"is_prefill": True}
@@ -919,7 +926,7 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         assert self.q_b_proj.tp_size == 1  # full head required
         assert self.kv_b_proj.tp_size == 1 # full head required
         assert self.ena_sp # dependency
-        assert not self.use_omni_cache and kv_cache is not None
+        assert not self.use_omni_cache
         """
         SP here refers to standard SP splitting, i.e., splitting tokens with ceil division
         based on sp_size.
@@ -940,6 +947,14 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
                 return {"only_prefill": False}
 
         sp_manager = getattr(attn_metadata, "sp_manager", DummySPManager())
+        q_cumlens, kv_lens, _, blk_table = sp_manager.cp_attn_meta()
+
+        if self.ena_kvsp:
+            assert not self.use_mome and not self.noncontiguous_kv
+            kvsp_manager = getattr(attn_metadata, "kvsp_manager", DummyKVSPMaganer())
+            local_cos = kvsp_manager.select_local(cos, cached="cos")
+            local_sin = kvsp_manager.select_local(sin, cached="sin")
+            local_slots, local_slots_2d = kvsp_manager.local_slots()
 
         cur_stream = torch.npu.current_stream()
         sub_stream = named_stream("sub_stream")
@@ -965,27 +980,43 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
         q_lora = self.q_a_layernorm(q_lora)  # TD, cp
         q_nope, q_pe = self._q_absorb(q_lora, *cp_cos_sin) # TND, full head, cp
 
-        kv = self.kv_a_proj_with_mqa(sp_x)[0]       # TD, sp
-        kv = sp_manager.ag_tokens(kv)               # TD
-        kv = self._maybe_mome_kv(kv, get_mome_args) # TD
-        self._kv_norm_rope_cache(kv, cos, sin, attn_metadata, kv_cache)
+        kv = self.kv_a_proj_with_mqa(sp_x)[0] # TD, sp
+        if self.ena_kvsp:
+            kv = kvsp_manager.sp_to_local(kv) # TD, sp -> local
+            self._kv_norm_rope_cache(kv, local_cos, local_sin, local_slots, kv_cache)
+            nope_cache, rope_cache, _ = kv_cache or (None, None, None)
+            ag_nope_cache, *_ = kvsp_manager.ag_pages(nope_cache, seperate=True)
+            ag_rope_cache, *_ = kvsp_manager.ag_pages(rope_cache, seperate=True)
+            sub_stream.wait_stream(cur_stream)
+            with torch.npu.stream(sub_stream): # all_gather in another stream
+                nope_cache = ag_nope_cache()
+                rope_cache = ag_rope_cache()
+        else:
+            kv = sp_manager.ag_tokens(kv)               # TD
+            kv = self._maybe_mome_kv(kv, get_mome_args) # TD
+            self._kv_norm_rope_cache(kv, cos, sin, attn_metadata, kv_cache)
 
         wi, qi, ki = self.indexer._li_prolog_ext(
             sp_x, q_lora, sp_x, cp_cos_sin, sp_cos_sin) # TND
         wi = sp_manager.sp_to_cp(wi)                    # T, cp
-        ki = sp_manager.ag_tokens(ki)                   # TND
 
-        if hasattr(attn_metadata, "cache_fn") and not self.noncontiguous_kv and not self.kv_nz:
-            attn_metadata.cache_fn(ki.view(-1, ki.size(-1)), ki_cache)
+        if self.ena_kvsp:
+            ki = kvsp_manager.sp_to_local(ki)
+            self.indexer._update_cache(ki, local_slots_2d, ki_cache)
+            ki_cache, _, blk_table = kvsp_manager.ag_pages(ki_cache)
+            kv_cache = (nope_cache, rope_cache, ki_cache)
+            cur_stream.wait_stream(sub_stream) # wait for ag_pages
         else:
-            self.indexer._update_cache(ki, attn_metadata, ki_cache)
+            ki = sp_manager.ag_tokens(ki)
+            if hasattr(attn_metadata, "cache_fn") and not self.noncontiguous_kv:
+                attn_metadata.cache_fn(ki.view(-1, ki.size(-1)), ki_cache)
+            else:
+                self.indexer._update_cache(ki, attn_metadata, ki_cache)
 
         if self.sharded_o_proj:
             sub_stream.wait_stream(cur_stream)
             with torch.npu.stream(sub_stream):
                 self.o_proj.prefetch(sub_stream)
-
-        q_cumlens, kv_lens, _, blk_table = sp_manager.cp_attn_meta()
 
         topk_idx = self.indexer._apply_lightning_indexer(
             wi, qi,             # TND, cp
@@ -1031,6 +1062,10 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
     ) -> torch.Tensor:
         assert not self.ena_sp         # TODO: support decode sp in the future
         assert not self.sharded_o_proj # sharded_o_proj is for prefill only
+        ki_cache = kv_cache[1] if self.noncontiguous_kv else kv_cache[2]
+        q_cumlens = attn_metadata.query_cumlens.to(torch.int32)
+        kv_lens = attn_metadata.seq_lens.to(torch.int32)
+        blk_table = attn_metadata.block_table
 
         def get_mome_args():
             if self.noncontiguous_kv:
@@ -1054,17 +1089,35 @@ class NPUDeepseekSparseAttention(torch.nn.Module):
             kv = self._maybe_mome_kv(kv, get_mome_args) # TD
             self._kv_norm_rope_cache(kv, cos, sin, attn_metadata, kv_cache)
 
-        topk_idx = self.indexer(x, q_lora, cos, sin, attn_metadata, ki_cache)[0]
+        wi, qi, ki = self.indexer._li_prolog(x, q_lora, cos, sin)
+        self.indexer._update_cache(ki, attn_metadata, ki_cache)
+
+        # TODO: temporarily added decode-kvsp before kv-trans adapts kvsp, and not support graph
+        if self.ena_kvsp:
+            assert not self.use_mome and not self.noncontiguous_kv
+            kvsp_manager: KVSPMaganer = attn_metadata.kvsp_manager
+            nope_cache, rope_cache, ki_cache = kv_cache
+            nope_cache, *_ = kvsp_manager.ag_pages(nope_cache)
+            rope_cache, *_ = kvsp_manager.ag_pages(rope_cache)
+            ki_cache, blk_table, _ = kvsp_manager.ag_pages(ki_cache)
+            # replace local-cache with full-cache
+            kv_cache = (nope_cache, rope_cache, ki_cache)
+
+        topk_idx = self.indexer._apply_lightning_indexer(
+            wi, qi,             # TND
+            ki_cache,           # [*, pg, 1, D]
+            q_cumlens, kv_lens, # [B]
+            blk_table,          # [B, *]
+        ) # -> int32 [T, 1, K]
         topk_idx = self._apply_sink_offset(topk_idx)
 
         out = self._apply_attn_absorb(
-            q_nope, q_pe, # [T, N, D]
-            q_cumlens=attn_metadata.query_cumlens.to(torch.int32),
-            kv_lens=attn_metadata.seq_lens.to(torch.int32),
-            block_table=attn_metadata.block_table,
-            topk_idx=topk_idx, # int32 [T, 1, K]
-            kv_cache=kv_cache,
-        ) # [T, N, L]
+            q_nope, q_pe,       # TND
+            q_cumlens, kv_lens, # [B]
+            topk_idx,           # [T, 1, K]
+            blk_table,          # [B, *]
+            kv_cache,
+        ) # -> TND
 
         out = self._post_attn_absorb(out)              # TND
         out = self._maybe_mome_out(out, get_mome_args) # T,ND
@@ -1083,7 +1136,7 @@ def npu_dsa_forward(
     if isinstance(attn_metadata, dict):
         attn_metadata = attn_metadata[f"{self.prefix}.attn"]
 
-    kv_cache = self.attn.kv_cache[forward_context.virtual_engine]
+    kv_cache = self.attn.kv_cache[forward_context.virtual_engine] if attn_metadata else None
     p_slice, d_slice, has_prefill, has_decode = get_batch_desc(attn_metadata)
     prefill = getattr(attn_metadata, "prefill", None) # None for dummy_run
     decode = getattr(attn_metadata, "decode", None)   # None for dummy_run
@@ -1092,9 +1145,8 @@ def npu_dsa_forward(
         assert self.attn.sink_k_pe is not None and self.attn.sink_compressed_kv is not None, (
             "sink_k_pe and sink_compressed_kv have not been prepared"
         )
-        if not self.attn.sink_populated:
-            if kv_cache is not None and len(kv_cache) > 0:
-                self.attn.populate_sink_kv(kv_cache[0], kv_cache[1])
+        if not self.attn.sink_populated and kv_cache is not None:
+            self.attn.populate_sink_kv(kv_cache[0], kv_cache[1])
 
     if has_prefill and has_decode:
         with sp_disabled(self, hs) as (x, y, out):

@@ -92,7 +92,7 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         assert inputs_embeds is not None
 
         if model_extra_config.parall_config.ena_seq_parallel:
-            sp_manager = SPManager.init_sp(get_tp_group(), previous_hidden_states.size(0))
+            sp_manager = SPManager.init_sp(previous_hidden_states.size(0), get_tp_group())
             previous_hidden_states = sp_manager.slice_tokens(previous_hidden_states)
 
         inputs_embeds = self.enorm(inputs_embeds)
@@ -155,7 +155,7 @@ class DeepSeekMultiTokenPredictor(nn.Module):
             # inputs_embeds bypasses NPUVocabParallelEmbedding which does RS internally.
             # In SP mode, we need to split tokens across ranks manually.
             if model_extra_config.parall_config.ena_seq_parallel:
-                sp_manager = SPManager.init_sp(sp_group=get_tp_group(), tok=inputs_embeds.size(0))
+                sp_manager = SPManager.init_sp(inputs_embeds.size(0), get_tp_group())
                 inputs_embeds = sp_manager.slice_tokens(inputs_embeds)
 
         current_step_idx = spec_step_idx % self.num_mtp_layers

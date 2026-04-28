@@ -847,10 +847,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         get_mome_args,
         attn_metadata: "NPUMLAPrefillMetadata",
     ) -> torch.Tensor:
-        sp_manager = SPManager.init_sp(
-            sp_group=get_tp_group(),
-            tok=cos.size(0),
-        ) if self.ena_sp else None
+        sp_manager = SPManager.init_sp(tok=cos.size(0)) if self.ena_sp else None
 
         if attn_metadata:
             kv_cache = self.attn.kv_cache[get_forward_context().virtual_engine]
@@ -905,10 +902,7 @@ class NPUDeepseekMLAAttention(torch.nn.Module):
         V = self.v_head_dim
         QK = self.qk_nope_head_dim
 
-        sp_manager = SPManager.init_sp(
-            sp_group=get_tp_group(),
-            tok=cos.size(0),
-        ) if self.ena_sp else None
+        sp_manager = SPManager.init_sp(tok=cos.size(0)) if self.ena_sp else None
 
         if attn_metadata:
             q_cumlens = kv_cumlens = attn_metadata.query_cumlens

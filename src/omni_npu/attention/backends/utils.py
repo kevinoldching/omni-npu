@@ -337,23 +337,25 @@ class SPManager:
         assert self.sp_size > 0
 
     @staticmethod
-    def init_sp(sp_group: GroupCoordinator, tok: int):
+    def init_sp(tok: int, sp_group: GroupCoordinator = None):
+        sp_group = sp_group or get_tp_group()
         sp_manager = SPManager(sp_group)
         sp_manager._scheme_sp_ctrl(tok)
         return sp_manager
 
     @staticmethod
     def init_cp(
-        sp_group: GroupCoordinator,
         cumlens: torch.Tensor,         # [B + 1]
         computed_lens: torch.Tensor,   # [B]
         cumlens_np: np.ndarray = None, # [B + 1]
+        sp_group: GroupCoordinator = None,
         page_size: int = 128,
         table_size: int = 128,
         block_table_ref: torch.Tensor = None,
         mome_kernel_width: int = 3,
         has_chunked_context: bool = False,
     ):
+        sp_group = sp_group or get_tp_group()
         if cumlens_np is None:
             cumlens_np = np.array(cumlens.tolist(), dtype=np.int32)
         assert cumlens.dim() == 1 and cumlens_np.ndim == 1
@@ -370,6 +372,8 @@ class SPManager:
             if all(seq_len >= 4 * sp_manager.sp_size for seq_len in seq_lens) and not has_chunked_context:
                 sp_manager._scheme_cp_mome(seq_lens, mome_kernel_width)
         return sp_manager
+
+    # ===================== sp_ctrl =====================
 
     @lazy_init
     def _scheme_sp_ctrl(self, tok: int):
@@ -405,6 +409,8 @@ class SPManager:
     def ag_tokens(self, x: torch.Tensor) -> torch.Tensor:
         assert x.size(0) == self.sp_len
         return self.sp_group.all_gather(x, dim=0)[:self.tok]
+
+    # ===================== cp_reorg =====================
 
     @lazy_init
     def _scheme_cp_reorg(self, cumlens: np.ndarray): # [B + 1]
@@ -508,6 +514,8 @@ class SPManager:
         )
         return tp_x.view(-1, D) # [nT, D]
 
+    # ===================== cp_slice =====================
+
     @lazy_init
     def _scheme_cp_slice(self, cumlens: np.ndarray):
         frag_num = self.sp_size * 2
@@ -538,6 +546,7 @@ class SPManager:
             y[dst : dst + n] = x[src : src + n]
         return y
 
+    # ===================== cp_attn =====================
 
     @lazy_init
     def _scheme_cp_attn(self, cumlens: torch.Tensor, computed_lens: torch.Tensor, blk_table_ref: torch.Tensor, pg: int, tab: int):
@@ -586,6 +595,8 @@ class SPManager:
             out=[it[:n] for it, n in
                 zip(y.split(align_lens), seq_lens)])
         return y.view(-1, pg, 1, x.size(-1))
+
+    # ===================== cp_mome =====================
 
     def _scheme_cp_mome(self, seq_lens: np.ndarray, mome_kernel_width: int):
         """
@@ -818,6 +829,203 @@ class DummySPManager:
 
     def mome_split_and_cat(self, x: torch.Tensor):
         return x
+
+
+class KVSPMaganer:
+
+    def __init__(
+        self,
+        q_cumlens: np.ndarray,   # [B+1]
+        kv_lens: np.ndarray,     # [B]
+        blk_table: torch.Tensor, # [B, *]
+        sp_group: GroupCoordinator = None,
+        page_size: int = 128,    # also the interleave size
+    ):
+        sp_group = sp_group or get_tp_group()
+        def as_np(x):
+            if type(x) is torch.Tensor:
+                x = np.array(x.tolist(), dtype=np.int32)
+            return x
+        q_cumlens = as_np(q_cumlens)
+        kv_lens = as_np(kv_lens)
+        assert q_cumlens.ndim == 1 and kv_lens.ndim == 1
+        assert q_cumlens.size == kv_lens.size + 1, f"{q_cumlens.size} != {kv_lens.size} + 1"
+        assert blk_table.size(0) == kv_lens.size, f"{blk_table.shape} {kv_lens}"
+        assert page_size > 0
+
+        q_lens = np.diff(q_cumlens) # [B]
+        computed = kv_lens - q_lens # [B]
+
+        sp_rank = sp_group.rank_in_group
+        sp_size = sp_group.world_size
+        sp_comm = sp_group.device_group
+        sp_len = cdiv(int(q_cumlens[-1]), sp_size)
+        cycle = page_size * sp_size # virtual page size
+        tok = q_cumlens[-1]
+
+        self.cfg = {"dtype": torch.int32, "device": blk_table.device}
+        self.blank = [blk_table.new_zeros(0)]
+        ranks = np.arange(sp_size)
+
+        assert q_cumlens[0] == 0
+        assert all(computed >= 0)
+        assert blk_table.size(1) * cycle >= kv_lens.max()
+
+        self.blk_table = blk_table
+        self.sp_data = (sp_rank, sp_size, sp_comm, ranks)
+        self.seq_data = (q_lens, q_cumlens, kv_lens, computed)
+        self.size_data = (page_size, cycle, sp_len, tok)
+
+        self._scheme_reorg()
+        self._scheme_ag()
+
+
+    @lazy_init
+    def _scheme_reorg(self):
+        sp_rank, sp_size, sp_comm, ranks = self.sp_data
+        q_lens, q_cumlens, kv_lens, computed = self.seq_data
+        pg, cycle, sp_len, tok = self.size_data
+
+        def num_local(rank: np.ndarray, cnt: np.ndarray, loc=None):
+            if loc is None: # count from start
+                full = cnt // cycle * pg
+                rest = cnt % cycle - rank * pg
+                return full + np.clip(rest, 0, pg)
+            return num_local(rank, loc + cnt) - num_local(rank, loc)
+
+        def for_rank(rank: int):
+            base_ = q_cumlens - sp_len * rank     # [B+1]
+            base = np.clip(base_, 0, sp_len)      # [B+1]
+            cnts = np.diff(base)                  # [B]
+            locs = (base - base_)[:-1] + computed # [B]
+            rnks = ranks.reshape(-1, 1)           # [p, 1]
+            sends = num_local(rnks, cnts, locs)   # [p, B], broadcast
+            return sends, base, locs
+
+        rank_dat = [for_rank(i) for i in ranks]
+        a2a_map = [sends.sum(axis=1) for sends, _, _ in rank_dat]
+        send_split = [int(a2a_map[sp_rank][i]) for i in ranks]
+        recv_split = [int(a2a_map[i][sp_rank]) for i in ranks]
+
+        def local_section(rank: int, cnt: int, base: int, loc: int):
+            offset = int(rank + 1) * pg
+            loc = int(loc + cycle - offset) % cycle
+            loc0 = int(cycle - pg)
+            idx, pre = max(0, loc - loc0), max(0, loc0 - loc)
+            def slice_fn(template: torch.Tensor):
+                return template[idx : idx + cnt] + (base + pre - idx)
+            return slice_fn, cdiv(int(idx + cnt), pg) # required n_cycle
+
+        sends, bases, locs = rank_dat[sp_rank]
+        sects = [local_section(rank, cnt, base, loc)
+            for rank, cnts in enumerate(sends)           # for each rank
+            for cnt, base, loc in zip(cnts, bases, locs) # for each req
+            if cnt > 0]
+
+        locals = num_local(sp_rank, q_lens, computed) # [B]
+        slice_sects = [local_section(sp_rank, *args)  # for each req
+            for args in zip(locals, q_cumlens[:-1], computed)]
+
+        n_cycle = max([n for _, n in (sects + slice_sects)] or [0])
+        pages = torch.arange(pg, **self.cfg)
+        temp_base = torch.arange(n_cycle, **self.cfg) * cycle
+        # template [0,1, 8,9, 16,17, ...] for sp=4,pg=2
+        temp = (pages + temp_base.view(-1, 1)).flatten()
+
+        select = torch.cat([sect(temp) for sect, _ in sects] or self.blank)
+        self.reorg_metadata = (select, send_split, recv_split)
+
+        serial = torch.arange(locals.max(), **self.cfg)
+        paged_idx = lambda tab, idx: tab[idx // pg] * pg + idx % pg
+        slot_sects = [paged_idx(tab, serial[:cnt] + loc) # for each req
+            for tab, cnt, loc in zip(self.blk_table, locals, computed)]
+        local_slots = torch.cat(slot_sects or self.blank).to(torch.int64)
+        local_slots_2d = torch.stack([local_slots // pg, local_slots % pg], dim=-1)
+
+        local_idx = torch.cat([sect(temp) for sect, _ in slice_sects] or self.blank)
+        self.select_metadata = (local_idx, local_slots, local_slots_2d)
+
+    @depends_on(_scheme_reorg)
+    def sp_to_local(self, sp_x: torch.Tensor, seperate=False):
+        _, _, sp_comm, _ = self.sp_data
+        _, _, sp_len, _ = self.size_data
+        select, send_split, recv_split = self.reorg_metadata
+        assert sp_x.size(0) == sp_len
+        send = sp_x[select]
+        def comm():
+            recv = sp_x.new_empty(sum(recv_split), *sp_x.shape[1:])
+            torch.distributed.all_to_all_single(
+                recv, send, recv_split, send_split, group=sp_comm)
+            return recv
+        return comm if seperate else comm()
+
+    @depends_on(_scheme_reorg)
+    @support_cache
+    def select_local(self, x: torch.Tensor):
+        *_, tok = self.size_data
+        assert x.size(0) == tok
+        local_idx, _, _ = self.select_metadata
+        return x[local_idx]
+
+    @depends_on(_scheme_reorg)
+    def local_slots(self):
+        _, slots, slots_2d = self.select_metadata
+        return slots, slots_2d
+
+
+    @lazy_init
+    def _scheme_ag(self):
+        sp_rank, sp_size, sp_comm, ranks = self.sp_data
+        q_lens, q_cumlens, kv_lens, computed = self.seq_data
+        pg, cycle, sp_len, tok = self.size_data
+
+        local_blks = cdiv(kv_lens, cycle) # [B]
+        req_pages = [tab[:cnt] for tab, cnt in # for each req
+            zip(self.blk_table, local_blks)]
+        local_pages = torch.cat(req_pages or self.blank)
+
+        local_blks_ = torch.tensor(local_blks, **self.cfg)        # [B]
+        global_blks = local_blks_.repeat(sp_size)                 # [B*p]
+        bases = global_blks.cumsum(dim=0) - global_blks           # [B*p]
+        bases = bases.view(sp_size, -1).transpose(0, 1)           # [B, p]
+        table0 = torch.arange(self.blk_table.size(1), **self.cfg) # [*]
+        blk_table = table0.view(1, -1, 1) + bases.unsqueeze(1)    # [B, *, p]
+        blk_table = blk_table.reshape(bases.size(0), -1)          # [B, *p]
+        blk_table = blk_table.to(torch.int32)                     # standard
+        blk_table_cp = blk_table.repeat_interleave(2, dim=0)      # for cp
+
+        self.ag_metadata = (local_pages, blk_table, blk_table_cp)
+
+    @depends_on(_scheme_ag)
+    def ag_pages(self, cache: torch.Tensor, seperate=False):
+        pg, *_ = self.size_data
+        _, sp_size, sp_comm, _ = self.sp_data
+        local_pages, blk_table, blk_table_cp = self.ag_metadata
+        assert cache.dim() in [3, 4] and cache.size(1) == pg
+        send = cache[local_pages]
+        def comm():
+            recv = send.new_empty(send.size(0) * sp_size, *cache.shape[1:])
+            torch.distributed.all_gather_into_tensor(recv, send, group=sp_comm)
+            return recv
+        return (comm if seperate else comm()), blk_table, blk_table_cp
+
+
+class DummyKVSPMaganer:
+
+    def sp_to_local(self, sp_x: torch.Tensor, seperate=False):
+        y = sp_x.new_zeros(0, *sp_x.shape[1:])
+        comm = lambda: y
+        return comm if seperate else comm()
+
+    def select_local(self, x: torch.Tensor, **kw):
+        return x.new_zeros(0, *x.shape[1:])
+
+    def local_slots(self):
+        return None, None
+
+    def ag_pages(self, cache: torch.Tensor, seperate=False):
+        comm = lambda: None
+        return (comm if seperate else comm()), None, None
 
 
 def get_batch_desc(attn_metadata=None):

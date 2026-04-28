@@ -494,9 +494,9 @@ class TestDeepSeekMultiTokenPredictorInitForwardLogits(unittest.TestCase):
 
         init_sp_toks: list[int] = []
 
-        def _spy_init_sp(sp_group, tok):
+        def _spy_init_sp(tok, sp_group=None):
             init_sp_toks.append(int(tok))
-            return _REAL_SP_MANAGER_INIT_SP(sp_group, tok)
+            return _REAL_SP_MANAGER_INIT_SP(tok, sp_group)
 
         with patch.object(deepseek_mtp_mod, "DeepseekV2DecoderLayer", side_effect=_decoder_ctor), \
              patch.object(deepseek_mtp_mod, "maybe_prefix", side_effect=lambda p, s: f"{p}.{s}"), \

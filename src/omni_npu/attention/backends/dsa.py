@@ -38,7 +38,8 @@ from omni_npu.attention.backends.utils import (
     register_attention_backend,
     _maybe_padded_raw_tensor_to_strided_caches,
     SPManager,
-    paged_cache
+    KVSPMaganer,
+    paged_cache,
 )
 from omni_npu.model_config.config_loader.loader import model_extra_config
 
@@ -172,8 +173,6 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
             raise ValueError("Flashinfer should not be enabled.")
         if self._use_cudnn_prefill:
             raise ValueError("CUDNN should not be enabled.")
-        if self.dcp_world_size > 1:
-            raise ValueError("DCP should not be enabled.")
         if self.aot_schedule:
             raise ValueError("AOT schedule should be enabled.")
         self.uniform_decode_query_len = (
@@ -191,6 +190,11 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                 self.decode_cudagraph_max_bs,
                 self.compilation_config.max_cudagraph_capture_size,
             )
+
+        self.ena_kvsp = bool(self.dcp_world_size > 1)
+        if self.ena_kvsp:
+            assert self.dcp_world_size == get_tp_group().world_size
+            assert self.cp_kv_cache_interleave_size == self.vllm_config.cache_config.block_size
 
     def _build_decode(
         self,
@@ -221,9 +225,18 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
         )
         if metadata.decode is not None and self.vllm_config.kv_transfer_config is not None:
             # for pd-mixed, TP is used, no need to use mc2_mask
-            metadata.decode.mc2_mask = self._generate_activate_mask(
-                metadata.num_actual_tokens
-            )
+            metadata.decode.mc2_mask = self._generate_activate_mask(metadata.num_actual_tokens)
+            metadata.decode.seq_lens = common_attn_metadata.seq_lens[:metadata.num_decodes]
+
+            # DSA-KVSP is designed for prefill only on pd-disagg
+            # TODO: decode-kvsp is temporarily added before kv-trans finished kvsp
+            if self.ena_kvsp:
+                decode = metadata.decode
+                decode.kvsp_manager = KVSPMaganer(
+                    q_cumlens=torch.cat([decode.query_cumlens.new_zeros(1), decode.query_cumlens]), # [B + 1]
+                    kv_lens=metadata.decode.seq_lens,
+                    blk_table=decode.block_table,
+                )
 
         if metadata.prefill is not None:
             metadata.prefill.query_cumlens = metadata.prefill.query_start_loc[1:]
@@ -236,7 +249,6 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                 mome_kernel_width = getattr(self.vllm_config.model_config.hf_config, "router_sliding_window", 0)
                 computed_lens = prefill.seq_lens - (prefill.query_start_loc[1:] - prefill.query_start_loc[:-1])
                 prefill.sp_manager = SPManager.init_cp(
-                    sp_group=get_tp_group(),
                     cumlens=prefill.query_start_loc, # [B + 1]
                     computed_lens=computed_lens,
                     block_table_ref=prefill.block_table,
@@ -248,6 +260,13 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                     prefill.cache_fn = paged_cache(
                         metadata.slot_mapping,
                         prefill.query_start_loc, # [B + 1]
+                    )
+
+                if self.ena_kvsp:
+                    prefill.kvsp_manager = KVSPMaganer(
+                        q_cumlens=prefill.query_start_loc, # [B + 1]
+                        kv_lens=metadata.prefill.seq_lens,
+                        blk_table=prefill.block_table,
                     )
 
         # slot_mapping_2d for op "npu_ai_infra_scatter_block_update_"
@@ -267,7 +286,8 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
 
 
 class NPUDSAImpl(MLACommonBaseImpl[NPUDSAMetadata]):
-    can_return_lse_for_decode: bool = False
+    # not real can-return-lse, just enable vllm-DCP for KVSP
+    can_return_lse_for_decode: bool = True
 
     def __init__(
         self,
