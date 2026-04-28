@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 import torch
+import torch_npu
 from torch.distributed import Backend, ProcessGroup
 
 from vllm.distributed import (
@@ -22,6 +23,8 @@ from vllm.utils.system_utils import suppress_stdout
 from vllm.logger import init_logger
 
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
+from omni_npu.model_config.config_loader.loader import model_extra_config
+
 
 logger = init_logger(__name__)
 
@@ -211,14 +214,29 @@ class GroupCoordinatorPatch(VLLMPatch):
         self_cpu_group = None
         logger.info(f"{self.use_local_synchronization=}")
 
+        options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+        options.hccl_config = {
+            # 0: default to HCCL_OP_EXPANSION_MODE
+            # 1: Host
+            # 2: AI_CPU
+            # 3: AIV
+            "hccl_op_expansion_mode": 3,
+        }
         for ranks in group_ranks:
             device_group = torch.distributed.new_group(
-                ranks, backend=torch_distributed_backend, use_local_synchronization=self.use_local_synchronization
+                ranks,
+                backend=torch_distributed_backend,
+                use_local_synchronization=self.use_local_synchronization,
+                pg_options=options,
             )
             # a group with `gloo` backend, to allow direct coordination between
             # processes through the CPU.
             with suppress_stdout():
-                cpu_group = torch.distributed.new_group(ranks, backend="gloo", use_local_synchronization=self.use_local_synchronization)
+                cpu_group = torch.distributed.new_group(
+                    ranks,
+                    backend="gloo",
+                    use_local_synchronization=self.use_local_synchronization,
+                )
             if self.rank in ranks:
                 self.ranks = ranks
                 self.world_size = len(ranks)

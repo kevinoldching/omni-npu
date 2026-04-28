@@ -1,6 +1,7 @@
 {
     "model_parallel_config": {
         "ena_context_parallel": false,
+        "enable_aicpu_dp_sync": false,
         "layer_parallel_config": {
         }
     },

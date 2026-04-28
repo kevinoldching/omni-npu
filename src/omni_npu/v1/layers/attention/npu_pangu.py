@@ -74,7 +74,6 @@ class NPUPanguIndexer(torch.nn.Module):
         self.cache_config = cache_config
         self.layer_name = prefix
         self.block_size = cache_config.block_size
-        self.block_size_c8 = 2 * self.block_size
         self.on_ascend950 = on_ascend950()
         self._init_indexer_weights()
         self.quant_cache_dtype = ["hif8_ds_mla", "fp8_ds_mla", "int8_ds_mla", "li_int8_ds_mla"]
@@ -204,10 +203,10 @@ class NPUPanguIndexer(torch.nn.Module):
             q_int8, q_scale = torch_npu.npu_dynamic_quant(q)
             return torch_npu.torch.ops.custom.npu_ai_infra_quant_lightning_indexer(
                 query=q_int8,
-                key=kv_cache[1][..., :128].unsqueeze(2),
+                key=kv_cache[1].unsqueeze(2),
                 weights=weights.to(torch.float16),
                 query_dequant_scale=q_scale.to(torch.float16),
-                key_dequant_scale=kv_cache[1][..., 128:].view(torch.float16),
+                key_dequant_scale=kv_cache[2],
                 actual_seq_lengths_query=metadata.query_cumlens,
                 actual_seq_lengths_key=metadata.seq_lens,
                 block_table=metadata.block_table,
@@ -256,10 +255,10 @@ class NPUPanguIndexer(torch.nn.Module):
             q_int8, q_scale = torch_npu.npu_dynamic_quant(q)
             return torch_npu.torch.ops.custom.npu_ai_infra_quant_lightning_indexer(
                 query=q_int8,
-                key=kv_cache[1][..., :128].unsqueeze(2),
+                key=kv_cache[1].unsqueeze(2),
                 weights=weights.to(torch.float16),
                 query_dequant_scale=q_scale.to(torch.float16),
-                key_dequant_scale=kv_cache[1][..., 128:].view(torch.float16),
+                key_dequant_scale=kv_cache[2],
                 actual_seq_lengths_query=actual_seq_lengths_query,
                 actual_seq_lengths_key=actual_seq_lengths_kv,
                 block_table=block_table,
@@ -314,21 +313,17 @@ class NPUPanguIndexer(torch.nn.Module):
         elif self.cache_config.cache_dtype in ["int8_ds_mla", "li_int8_ds_mla"]:
             k_int8, k_scale = torch_npu.npu_dynamic_quant(k)
             k_scale_fp16 = k_scale.to(torch.float16).view(-1, 1)
-            k_scale_bytes = k_scale_fp16.view(torch.int8)
-            k_packed = torch.cat([k_int8, k_scale_bytes], dim=-1)
 
-            if self.cache_config.cache_dtype == "li_int8_ds_mla":
-                torch.ops.custom.npu_ai_infra_scatter_block_update_(
-                    kv_cache[1],
-                    slot_mapping_2d,
-                    k_packed.view(-1, k_packed.shape[-1]),
-                )
-            else:
-                torch.ops.custom.npu_ai_infra_scatter_block_update_(
-                    kv_cache[1],
-                    slot_mapping_2d,
-                    k_packed.view(-1, k_packed.shape[-1]),
-                )
+            torch.ops.custom.npu_ai_infra_scatter_block_update_(
+                kv_cache[1],
+                slot_mapping_2d,
+                k_int8.view(-1, k_int8.shape[-1]),
+            )
+            torch.ops.custom.npu_ai_infra_scatter_block_update_(
+                kv_cache[2],
+                slot_mapping_2d,
+                k_scale_fp16.view(-1, k_scale_fp16.shape[-1]),
+            )
             return True
 
         else:
@@ -1067,6 +1062,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
         kv_index: int = 0, 
         attn_metadata: Optional[MLACommonMetadata] = None,
         mome_metadata: Optional[NPUMomeAttentionMetadata] = None,
+        inplace: bool = False, 
         layer_norm: torch.nn.Module | None = None, 
         enable_sequence_parallel: bool = False, 
         gather_tokens: bool = False, 
@@ -1108,13 +1104,14 @@ class NPUPanguSparseAttention(torch.nn.Module):
                     layer.weight, 
                     cache_for_sp[:num_local_reqs], 
                     query_start_loc=fc2_metadata.qsl_local, 
-                    cache_indices=None, # self.cache_indices_arange[:num_local_reqs], 
+                    cache_indices=None,
                     num_accepted_tokens=None, 
                     num_computed_tokens=fc2_metadata.num_computed_tokens_local, 
                     residual_connection=1, 
                     conv_mode=1, 
-                    inplace=False, 
+                    inplace=True, 
                 ) # (local_size, dim)
+                # we discard y since x is updated in-place
                 
                 if full_dim > dim:
                     x = torch.cat([y, x[:local_size, dim:]], dim=1) # (local_size, full_dim) # TODO: pending inplace update kernel
@@ -1152,7 +1149,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
             return gathered_results
 
         if not self.on_ascend950:
-            x = layer.forward(x, kv_cache[kv_index], mome_metadata, inplace=False)        
+            x = layer.forward(x, kv_cache[kv_index], mome_metadata, inplace=inplace)
         elif mome_metadata.num_prefills > 0:
             x = layer.forward_prefill(
                 x, 
@@ -2055,23 +2052,18 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         ### KV stream begins ###
         kv = self.kv_a_proj_with_mqa(hidden_states)
-        k_nope, k_pe = torch.split(
-            kv,
-            [self.kv_lora_rank, self.qk_rope_head_dim],
-            dim=-1,
-        )
         if self.use_mome:
-            k_nope = self._apply_MOME(
-                k_nope,
+            self._apply_MOME(
+                kv[:, :self.kv_lora_rank],
                 self.compresskv_conv,
                 1, 
                 attn_metadata,
                 mome_metadata,
+                inplace=True, 
             )
 
         ret = self._npu_kvrmsnorm_rope_cache(
-            k_nope,
-            k_pe,
+            kv, 
             kv_cache,
             cos,
             sin,
@@ -2091,8 +2083,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
     def _npu_kvrmsnorm_rope_cache_quant(
         self,
-        k_nope: torch.Tensor,
-        k_pe: torch.Tensor,
+        kv: torch.Tensor, 
         kv_cache: tuple[torch.Tensor, torch.Tensor],
         cos: torch.Tensor,
         sin: torch.Tensor,
@@ -2102,10 +2093,13 @@ class NPUPanguSparseAttention(torch.nn.Module):
         # DSA layer c8 shape
         if self.on_ascend950 and self.cache_config.cache_dtype in ["hif8_ds_mla"]:
             actual_seq_kvlen = attn_metadata.slot_mapping.shape[0]
-            k_nope = k_nope[:actual_seq_kvlen, ...]
-            k_pe = k_pe[:actual_seq_kvlen, ...]
             cos = cos[:actual_seq_kvlen, ...]
             sin = sin[:actual_seq_kvlen, ...]
+            k_nope, k_pe = torch.split(
+                kv[:actual_seq_kvlen, ...],
+                [self.kv_lora_rank, self.qk_rope_head_dim],
+                dim=-1,
+            )
 
             k_nope = self.kv_a_layernorm(k_nope)
             k_nope_scale = torch.ones(
@@ -2136,12 +2130,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
             return kv_cache, topk_indices
         elif self.cache_config.cache_dtype in ["int8_ds_mla"]:
             actual_seq_kvlen = attn_metadata.slot_mapping.shape[0]
-            k_nope = k_nope[:actual_seq_kvlen, ...]
-            k_pe = k_pe[:actual_seq_kvlen, ...]
             cos = cos[:actual_seq_kvlen, ...]
             sin = sin[:actual_seq_kvlen, ...]
 
-            kv = torch.cat([k_nope, k_pe], dim=-1)
+            kv = kv[:actual_seq_kvlen, ...]
 
             kwargs = {
                 "kv": kv.view(-1, 1, 1, self.kv_lora_rank + self.qk_rope_head_dim),
@@ -2203,8 +2195,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
     def _npu_kvrmsnorm_rope_cache_unquant(
         self,
-        k_nope: torch.Tensor,
-        k_pe: torch.Tensor,
+        kv: torch.Tensor, 
         kv_cache: tuple[torch.Tensor, torch.Tensor],
         cos: torch.Tensor,
         sin: torch.Tensor,
@@ -2213,12 +2204,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
     ):
         # the rest cases are unquantized
         actual_seq_kvlen = attn_metadata.slot_mapping.shape[0]
-        k_nope = k_nope[:actual_seq_kvlen, ...]
-        k_pe = k_pe[:actual_seq_kvlen, ...]
         cos = cos[:actual_seq_kvlen, ...]
         sin = sin[:actual_seq_kvlen, ...]
 
-        kv = torch.cat([k_nope, k_pe], dim=-1)
+        kv = kv[:actual_seq_kvlen, ...]
 
         kwargs = {
             "kv": kv.view(-1, 1, 1, self.kv_lora_rank + self.qk_rope_head_dim),

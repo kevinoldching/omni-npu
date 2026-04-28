@@ -405,7 +405,7 @@ class NPUModelRunner(GPUModelRunner):
                         kv_dtype = kv_cache_dtype_str_to_dtype("auto", self.vllm_config.model_config)
                         kv_dtype_str = "auto"
                     else:  # keep original specified dtype
-                        kv_dtype = kv_cache_dtype_str_to_dtype(self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config),
+                        kv_dtype = kv_cache_dtype_str_to_dtype(self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config)
                         kv_dtype_str = self.vllm_config.cache_config.cache_dtype
                     kv_cache_spec[layer_name] = MLAAttentionSpec(
                         block_size=self.vllm_config.cache_config.block_size,
