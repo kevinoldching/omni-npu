@@ -12,6 +12,9 @@ def register_models():
         "DeepSeekMTPModel",
         "omni_npu.v1.models.deepseek.deepseek_mtp:DeepSeekMTP")
     ModelRegistry.register_model(
+        "Qwen2VLForConditionalGeneration",
+        "omni_npu.v1.models.qwen.qwen2_vl:NpuQwen2VLForConditionalGeneration")
+    ModelRegistry.register_model(
         "Qwen3ForCausalLM",
         "omni_npu.v1.models.qwen.qwen3:Qwen3ForCausalLM")
     ModelRegistry.register_model(
