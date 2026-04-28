@@ -1068,11 +1068,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 attn_metadata,
             )
         else:
-            attn_output = self._apply_SWA_attention_decode(
-                q_nope,
-                q_pe,
-                kv_cache,
-                attn_metadata,
+            attn_output = torch.ops.vllm.npu_pangu_swa_decode(
+                q_nope, q_pe, kv_cache[0], kv_cache[1], self.prefix,
             )
 
         return self._mla_epilog(attn_output, attn_metadata, mome_metadata)
@@ -1121,17 +1118,21 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
             if local_size > 0:
                 num_local_reqs = fc2_metadata.req_idx_end[tp_rank] - fc2_metadata.req_idx_start[tp_rank]
-                y = torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
-                    x[:local_size, :dim], 
-                    layer.weight, 
-                    cache_for_sp[:num_local_reqs], 
-                    query_start_loc=fc2_metadata.qsl_local, 
-                    cache_indices=None,
-                    num_accepted_tokens=None, 
-                    num_computed_tokens=fc2_metadata.num_computed_tokens_local, 
-                    residual_connection=1, 
-                    conv_mode=1, 
-                    inplace=True, 
+                y = torch.ops.vllm.npu_pangu_mome_conv(
+                    x[:local_size, :dim],
+                    layer.weight,
+                    cache_for_sp[:num_local_reqs],
+                    fc2_metadata.qsl_local,
+                    None,
+                    None,
+                    fc2_metadata.num_computed_tokens_local,
+                    None,
+                    None,
+                    None,
+                    -1,
+                    -1,
+                    -1,
+                    0,
                 ) # (local_size, dim)
                 # we discard y since x is updated in-place
                 
@@ -1162,13 +1163,13 @@ class NPUPanguSparseAttention(torch.nn.Module):
             rearrange_ratio = fc2_metadata.rearrange_ratio
             all_caches = torch.cat(cache_list, dim=0) # (num_reqs, state_len, dim)
             assert all_caches.size(0) == mome_metadata.num_reqs and dim % rearrange_ratio == 0
-            torch.ops.custom.npu_ai_infra_scatter_block_update_(
-                kv_cache[kv_index].view(-1, state_len * rearrange_ratio, dim // rearrange_ratio),
-                fc2_metadata.cache_indices_rearranged, # (bsz * state_len * rearrange_ratio, 2)
-                all_caches.view(-1, dim // rearrange_ratio), # (bsz * state_len * rearrange_ratio, dim // rearrange_ratio)
+            return torch.ops.vllm.npu_pangu_mome_fc2_scatter_and_return(
+                gathered_results,
+                kv_cache[kv_index],
+                fc2_metadata.cache_indices_rearranged,
+                all_caches,
+                rearrange_ratio,
             )
-
-            return gathered_results
 
         if not self.on_ascend950:
             x = layer.forward(x, kv_cache[kv_index], mome_metadata, inplace=inplace)
@@ -2114,9 +2115,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         # KV
         kv = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
-        ret = self._npu_kvrmsnorm_rope_cache(
-            kv, kv_cache, cos, sin, attn_metadata, topk_indices,
+        new_kv_cache = torch.ops.vllm.npu_pangu_kv_cache_update(
+            kv, kv_cache[0], kv_cache[1], cos, sin, self.prefix,
         )
+        ret = (new_kv_cache, topk_indices)
 
         return (q_nope, q_pe, *ret)
 
@@ -2150,9 +2152,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
             hidden_states.record_stream(self.side_stream)
 
             kv = self._kv_down_mome(hidden_states, attn_metadata, mome_metadata)
-            ret = self._npu_kvrmsnorm_rope_cache(
-                kv, kv_cache, cos, sin, attn_metadata, None,
+            new_kv_cache = torch.ops.vllm.npu_pangu_kv_cache_update(
+                kv, kv_cache[0], kv_cache[1], cos, sin, self.prefix,
             )
+            ret = (new_kv_cache, None)
 
             # Q PE projection + RoPE (wait for q_lora from main)
             q_lora_event.wait(self.side_stream)
@@ -2259,11 +2262,11 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 indexer_k = torch.cat([k_pe_i, k_nope_i], dim=-1)
 
             # Cache update + lightning indexer (slot_mapping_2d precomputed in attn_metadata)
-            self.indexer._update_indexer_cache(
-                indexer_k, attn_metadata.slot_mapping_2d, kv_cache,
-            )
-            topk_indices = self.indexer._apply_lightning_indexer(
-                indexer_q, indexer_weights, attn_metadata, kv_cache,
+            kv_cache_2 = kv_cache[2] if len(kv_cache) > 2 else None
+            topk_indices = torch.ops.vllm.npu_pangu_indexer_cache_and_li(
+                indexer_q, indexer_k, indexer_weights,
+                kv_cache[0], kv_cache[1], kv_cache_2,
+                attn_metadata.slot_mapping_2d, self.prefix,
             )
             # record_stream for kv since main will use it for kvrmsnorm
             kv.record_stream(main_stream)
@@ -2282,9 +2285,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
         side_done.wait(main_stream)
         topk_indices.record_stream(main_stream)
 
-        ret = self._npu_kvrmsnorm_rope_cache(
-            kv, kv_cache, cos, sin, attn_metadata, topk_indices,
+        new_kv_cache = torch.ops.vllm.npu_pangu_kv_cache_update(
+            kv, kv_cache[0], kv_cache[1], cos, sin, self.prefix,
         )
+        ret = (new_kv_cache, topk_indices)
 
         return (q_nope, q_pe, *ret)
 
@@ -2651,5 +2655,250 @@ direct_register_custom_op(
     op_func=npu_pangu_forward,
     mutates_args=[],
     fake_impl=npu_pangu_forward_fake,
+    dispatch_key="PrivateUse1",
+)
+
+
+def _lookup_layer_and_attn_metadata(layer_name: str):
+    forward_context = get_forward_context()
+    self = forward_context.no_compile_layers[layer_name]
+    attn_metadata = forward_context.attn_metadata
+    if isinstance(attn_metadata, dict):
+        attn_metadata = attn_metadata.get(f"{self.prefix}.attn")
+    return self, attn_metadata
+
+
+def _indexer_cache_tuple(
+    kv_cache_0: torch.Tensor,
+    kv_cache_1: torch.Tensor,
+    kv_cache_2: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, ...]:
+    if kv_cache_2 is None:
+        return (kv_cache_0, kv_cache_1)
+    return (kv_cache_0, kv_cache_1, kv_cache_2)
+
+
+def npu_pangu_swa_decode(
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    kv_cache_0: torch.Tensor,
+    kv_cache_1: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    self, attn_metadata = _lookup_layer_and_attn_metadata(layer_name)
+    return self._apply_SWA_attention_decode(
+        q_nope, q_pe, (kv_cache_0, kv_cache_1), attn_metadata,
+    )
+
+
+def npu_pangu_swa_decode_fake(
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    kv_cache_0: torch.Tensor,
+    kv_cache_1: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    self, _ = _lookup_layer_and_attn_metadata(layer_name)
+    num_tokens = q_nope.size(0)
+    return torch.empty(
+        (num_tokens, self.num_local_heads * self.v_head_dim),
+        device=q_nope.device, dtype=q_nope.dtype,
+    )
+
+
+def npu_pangu_indexer_cache_and_li(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    kv_cache_0: torch.Tensor,
+    kv_cache_1: torch.Tensor,
+    kv_cache_2: Optional[torch.Tensor],
+    slot_mapping_2d: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    self, attn_metadata = _lookup_layer_and_attn_metadata(layer_name)
+    kv_cache = _indexer_cache_tuple(kv_cache_0, kv_cache_1, kv_cache_2)
+    self.indexer._update_indexer_cache(k, slot_mapping_2d, kv_cache)
+    return self.indexer._apply_lightning_indexer(
+        q, weights, attn_metadata, kv_cache,
+    )
+
+
+def npu_pangu_indexer_cache_and_li_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    kv_cache_0: torch.Tensor,
+    kv_cache_1: torch.Tensor,
+    kv_cache_2: Optional[torch.Tensor],
+    slot_mapping_2d: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    self, _ = _lookup_layer_and_attn_metadata(layer_name)
+    return torch.empty(
+        (q.size(0), 1, self.indexer.index_topk),
+        device=q.device,
+        dtype=torch.int32,
+    )
+
+
+def npu_pangu_kv_cache_update(
+    kv: torch.Tensor,
+    kv_cache_0: torch.Tensor,
+    kv_cache_1: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    self, attn_metadata = _lookup_layer_and_attn_metadata(layer_name)
+    kv_cache, _ = self._npu_kvrmsnorm_rope_cache(
+        kv, (kv_cache_0, kv_cache_1), cos, sin, attn_metadata, None,
+    )
+    return kv_cache
+
+
+def npu_pangu_kv_cache_update_fake(
+    kv: torch.Tensor,
+    kv_cache_0: torch.Tensor,
+    kv_cache_1: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(kv_cache_0), torch.empty_like(kv_cache_1)
+
+
+def npu_pangu_mome_fc2_scatter_and_return(
+    gathered_results: torch.Tensor,
+    kv_cache: torch.Tensor,
+    cache_indices_rearranged: torch.Tensor,
+    all_caches: torch.Tensor,
+    rearrange_ratio: int,
+) -> torch.Tensor:
+    _, state_len, dim = all_caches.shape
+    torch.ops.custom.npu_ai_infra_scatter_block_update_(
+        kv_cache.view(-1, state_len * rearrange_ratio, dim // rearrange_ratio),
+        cache_indices_rearranged,
+        all_caches.view(-1, dim // rearrange_ratio),
+    )
+    return gathered_results
+
+
+def npu_pangu_mome_fc2_scatter_and_return_fake(
+    gathered_results: torch.Tensor,
+    kv_cache: torch.Tensor,
+    cache_indices_rearranged: torch.Tensor,
+    all_caches: torch.Tensor,
+    rearrange_ratio: int,
+) -> torch.Tensor:
+    return torch.empty_like(gathered_results)
+
+
+def npu_pangu_mome_conv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    num_accepted_tokens: Optional[torch.Tensor],
+    num_computed_tokens: torch.Tensor,
+    block_idx_first_scheduled_token: Optional[torch.Tensor],
+    block_idx_last_scheduled_token: Optional[torch.Tensor],
+    initial_state_idx: Optional[torch.Tensor],
+    pad_slot_id: int,
+    max_query_len: int,
+    block_size: int,
+    mode: int,
+) -> torch.Tensor:
+    if mode == 0:
+        return torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
+            x,
+            weight,
+            conv_states,
+            query_start_loc=query_start_loc,
+            cache_indices=None,
+            num_accepted_tokens=None,
+            num_computed_tokens=num_computed_tokens,
+            residual_connection=1,
+            conv_mode=1,
+            inplace=False,
+        )
+
+    return torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
+        x,
+        weight,
+        conv_states,
+        query_start_loc=query_start_loc,
+        cache_indices=cache_indices,
+        num_accepted_tokens=num_accepted_tokens,
+        num_computed_tokens=num_computed_tokens,
+        block_idx_first_scheduled_token=block_idx_first_scheduled_token,
+        block_idx_last_scheduled_token=block_idx_last_scheduled_token,
+        initial_state_idx=initial_state_idx,
+        pad_slot_id=pad_slot_id,
+        max_query_len=max_query_len,
+        residual_connection=1,
+        block_size=block_size,
+        conv_mode=1,
+        inplace=False,
+    )
+
+
+def npu_pangu_mome_conv_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    num_accepted_tokens: Optional[torch.Tensor],
+    num_computed_tokens: torch.Tensor,
+    block_idx_first_scheduled_token: Optional[torch.Tensor],
+    block_idx_last_scheduled_token: Optional[torch.Tensor],
+    initial_state_idx: Optional[torch.Tensor],
+    pad_slot_id: int,
+    max_query_len: int,
+    block_size: int,
+    mode: int,
+) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+direct_register_custom_op(
+    op_name="npu_pangu_swa_decode",
+    op_func=npu_pangu_swa_decode,
+    mutates_args=[],
+    fake_impl=npu_pangu_swa_decode_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="npu_pangu_indexer_cache_and_li",
+    op_func=npu_pangu_indexer_cache_and_li,
+    mutates_args=[],
+    fake_impl=npu_pangu_indexer_cache_and_li_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="npu_pangu_kv_cache_update",
+    op_func=npu_pangu_kv_cache_update,
+    mutates_args=[],
+    fake_impl=npu_pangu_kv_cache_update_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="npu_pangu_mome_fc2_scatter_and_return",
+    op_func=npu_pangu_mome_fc2_scatter_and_return,
+    mutates_args=[],
+    fake_impl=npu_pangu_mome_fc2_scatter_and_return_fake,
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="npu_pangu_mome_conv",
+    op_func=npu_pangu_mome_conv,
+    mutates_args=[],
+    fake_impl=npu_pangu_mome_conv_fake,
     dispatch_key="PrivateUse1",
 )
