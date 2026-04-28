@@ -2054,14 +2054,21 @@ class NPUPanguSparseAttention(torch.nn.Module):
         return q_nope
 
     def _kv_down_mome(self, hidden_states, attn_metadata, mome_metadata):
-        """KV stream: kv_a_proj → MOME (in-place on k_nope slice)."""
+        """KV stream: kv_a_proj → MOME on k_nope slice.
+
+        On non-Ascend950 paths inplace=True mutates kv[:, :kv_lora_rank]
+        directly. On Ascend950, forward_decode returns a fresh tensor and
+        ignores inplace, so we explicitly cat the MoME output back with
+        the unchanged k_pe to rebuild kv.
+        """
         kv = self.kv_a_proj_with_mqa(hidden_states)
         if self.use_mome:
-            self._apply_MOME(
+            k_nope = self._apply_MOME(
                 kv[:, :self.kv_lora_rank],
                 self.compresskv_conv, 1, attn_metadata, mome_metadata,
                 inplace=True,
             )
+            kv = torch.cat([k_nope, kv[:, self.kv_lora_rank:]], dim=-1)
         return kv
 
     def _mla_prolog_sequential(
