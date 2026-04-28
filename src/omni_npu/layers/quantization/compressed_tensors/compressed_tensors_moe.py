@@ -48,6 +48,7 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
         self.sub_stream = named_stream("sub_stream")
+        self.moe_final_stream = named_stream("moe_final_stream")
         self.enable_best_ep = os.getenv("BEST_EP", 'False').lower() == 'true'
 
     def init_eplb(self, layer):
@@ -294,8 +295,8 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
         use_grouped_matmul_finalize_routing = (strategy == "agrs" and prepare_permute_result.row_idx_type == 1)
         finalize_params = None
         if use_grouped_matmul_finalize_routing and model_extra_config.operator_opt_config.moe_multi_stream_tune:
-            self.sub_stream.wait_stream(cur_stream)
-            with torch.npu.stream(self.sub_stream):
+            self.moe_final_stream.wait_stream(cur_stream)
+            with torch.npu.stream(self.moe_final_stream):
                 finalize_params = strategy_impl.prepare_finalize_params(
                     layer, topk_ids, prepare_permute_result
                 )
@@ -308,7 +309,7 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
         )
 
         if finalize_params is not None:
-            cur_stream.wait_stream(self.sub_stream)
+            cur_stream.wait_stream(self.moe_final_stream)
 
         shared_output = None
         if layer.shared_experts is not None:

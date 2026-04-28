@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.fused_moe import FusedMoE
@@ -24,7 +25,9 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
-    RowParallelLinear,
+)
+from omni_npu.v1.layers.linear import (
+    RowParallelFlashCommLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.linear_attn import MiniMaxText01RMSNormTP
@@ -32,8 +35,8 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
-    VocabParallelEmbedding,
 )
+from omni_npu.v1.layers.vocab_parallel_embedding import NPUVocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -52,6 +55,8 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 from omni_npu.layers.npu_rms_norm import NPUMiniMaxText01RMSNormTP
+from omni_npu.attention.backends.utils import SPManager
+from omni_npu.model_config.config_loader.loader import model_extra_config
 
 
 class NPUMiniMaxRMSNormTP(MiniMaxText01RMSNormTP):
@@ -214,7 +219,7 @@ class MiniMaxM2Attention(nn.Module):
             self.total_num_kv_heads, bias=qkv_bias,
             quant_config=quant_config, prefix=f"{prefix}.qkv_proj",
         )
-        self.o_proj = RowParallelLinear(
+        self.o_proj = RowParallelFlashCommLinear(
             self.total_num_heads * self.head_dim, hidden_size, bias=False,
             quant_config=quant_config, prefix=f"{prefix}.o_proj",
         )
@@ -262,6 +267,12 @@ class MiniMaxM2Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        if model_extra_config.parall_config.ena_seq_parallel:
+            sp_manager = SPManager.init_sp(
+                sp_group=get_tp_group(),
+                tok=positions.size(0),
+            )
+            hidden_states = sp_manager.ag_tokens(hidden_states)
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = NPUMiniMaxText01RMSNormTP.forward_qk(
@@ -269,6 +280,8 @@ class MiniMaxM2Attention(nn.Module):
         )
         q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v)
+        if model_extra_config.parall_config.ena_seq_parallel:
+            attn_output = sp_manager.align_tokens(attn_output)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -352,7 +365,7 @@ class MiniMaxM2Model(nn.Module):
         self.vocab_size = config.vocab_size
 
         if get_pp_group().is_first_rank:
-            self.embed_tokens = VocabParallelEmbedding(
+            self.embed_tokens = NPUVocabParallelEmbedding(
                 config.vocab_size, config.hidden_size,
                 quant_config=None, prefix=f"{prefix}.embed_tokens",
             )
@@ -380,7 +393,8 @@ class MiniMaxM2Model(nn.Module):
         self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        ena_sp = model_extra_config.parall_config.ena_seq_parallel
+        return self.embed_tokens(input_ids, enable_scatter=ena_sp)
 
     def _maybe_add_aux_hidden_state(
         self,
@@ -401,9 +415,19 @@ class MiniMaxM2Model(nn.Module):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        ena_sp = model_extra_config.parall_config.ena_seq_parallel
+        sp_manager = None
+        if ena_sp:
+            sp_manager = SPManager.init_sp(
+                sp_group=get_tp_group(),
+                tok=positions.size(0),
+            )
+
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+                if sp_manager is not None:
+                    hidden_states = sp_manager.slice_tokens(hidden_states)
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
@@ -426,6 +450,12 @@ class MiniMaxM2Model(nn.Module):
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
+
+        if sp_manager is not None:
+            hidden_states = sp_manager.ag_tokens(hidden_states)
+            if residual is not None:
+                residual = sp_manager.ag_tokens(residual)
+
         hidden_states, _ = self.norm(hidden_states, residual)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states

@@ -60,6 +60,22 @@ class _FakeAttn:
         return hidden_states + 2.0
 
 
+class _FakeSPManager:
+    """Fake SPManager that simulates slice_tokens / ag_tokens / align_tokens."""
+
+    def __init__(self, tok):
+        self.tok = tok
+
+    def slice_tokens(self, x):
+        return x[: self.tok // 2]
+
+    def ag_tokens(self, x):
+        return torch.cat([x, x], dim=0)[: self.tok]
+
+    def align_tokens(self, x):
+        return x
+
+
 @pytest.fixture
 def minimax_module():
     import omni_npu.v1.models.minimax.minimax_m2 as mod
@@ -140,7 +156,7 @@ class TestMiniMaxM2AttentionInit:
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_world_size", return_value=8)
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=3)
     @patch("omni_npu.v1.models.minimax.minimax_m2.QKVParallelLinear", MagicMock())
-    @patch("omni_npu.v1.models.minimax.minimax_m2.RowParallelLinear", MagicMock())
+    @patch("omni_npu.v1.models.minimax.minimax_m2.RowParallelFlashCommLinear", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_rope", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.Attention", MagicMock())
     def test_init_kv_heads_lt_tp(self, mock_rank, mock_world, minimax_module):
@@ -161,7 +177,7 @@ class TestMiniMaxM2AttentionInit:
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_world_size", return_value=4)
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=0)
     @patch("omni_npu.v1.models.minimax.minimax_m2.QKVParallelLinear", MagicMock())
-    @patch("omni_npu.v1.models.minimax.minimax_m2.RowParallelLinear", MagicMock())
+    @patch("omni_npu.v1.models.minimax.minimax_m2.RowParallelFlashCommLinear", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_rope", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.Attention", MagicMock())
     def test_init_kv_heads_ge_tp(self, mock_rank, mock_world, minimax_module):
@@ -179,7 +195,7 @@ class TestMiniMaxM2AttentionInit:
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_world_size", return_value=2)
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_tensor_model_parallel_rank", return_value=0)
     @patch("omni_npu.v1.models.minimax.minimax_m2.QKVParallelLinear", MagicMock())
-    @patch("omni_npu.v1.models.minimax.minimax_m2.RowParallelLinear", MagicMock())
+    @patch("omni_npu.v1.models.minimax.minimax_m2.RowParallelFlashCommLinear", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.get_rope", MagicMock())
     @patch("omni_npu.v1.models.minimax.minimax_m2.Attention", MagicMock())
     def test_init_partial_rotary_factor(self, mock_rank, mock_world, minimax_module):
@@ -287,21 +303,27 @@ class TestMiniMaxM2DecoderLayer:
 
 
 class TestMiniMaxM2Attention:
-    def test_forward(self, minimax_module):
+    def _make_attn(self, minimax_module, T=4):
         attn = minimax_module.MiniMaxM2Attention.__new__(minimax_module.MiniMaxM2Attention)
         attn.q_size = 6
         attn.kv_size = 2
-
-        attn.qkv_proj = MagicMock(return_value=(torch.ones(4, 10), None))
+        attn.qkv_proj = MagicMock(return_value=(torch.ones(T, 10), None))
         attn.q_norm = MagicMock()
         attn.k_norm = MagicMock()
-        attn.rotary_emb = MagicMock(return_value=(torch.ones(4, 6), torch.ones(4, 2)))
-        attn.attn = MagicMock(return_value=torch.ones(4, 6))
-        attn.o_proj = MagicMock(return_value=(torch.ones(4, 8), None))
+        attn.rotary_emb = MagicMock(return_value=(torch.ones(T, 6), torch.ones(T, 2)))
+        attn.attn = MagicMock(return_value=torch.ones(T, 6))
+        attn.o_proj = MagicMock(return_value=(torch.ones(T, 8), None))
+        return attn
+
+    def test_forward_no_sp(self, minimax_module):
+        attn = self._make_attn(minimax_module)
 
         with patch.object(
             minimax_module.NPUMiniMaxText01RMSNormTP, "forward_qk",
             return_value=(torch.ones(4, 6), torch.ones(4, 2))
+        ), patch.object(
+            minimax_module.model_extra_config.parall_config,
+            "ena_seq_parallel", False,
         ):
             out = attn.forward(positions=torch.zeros(4), hidden_states=torch.ones(4, 8))
 
@@ -311,12 +333,37 @@ class TestMiniMaxM2Attention:
         attn.attn.assert_called_once()
         attn.o_proj.assert_called_once()
 
+    def test_forward_with_sp(self, minimax_module):
+        """SP on: ag_tokens before QKV, align_tokens before o_proj."""
+        attn = self._make_attn(minimax_module)
+        fake_sp = _FakeSPManager(tok=4)
+
+        with patch.object(
+            minimax_module.NPUMiniMaxText01RMSNormTP, "forward_qk",
+            return_value=(torch.ones(4, 6), torch.ones(4, 2))
+        ), patch.object(
+            minimax_module.model_extra_config.parall_config,
+            "ena_seq_parallel", True,
+        ), patch.object(
+            minimax_module.SPManager, "init_sp", return_value=fake_sp,
+        ), patch.object(
+            minimax_module, "get_tp_group", return_value=MagicMock(),
+        ):
+            out = attn.forward(positions=torch.zeros(4), hidden_states=torch.ones(2, 8))
+
+        assert out.shape == (4, 8)
+        attn.qkv_proj.assert_called_once()
+        # Verify QKV received AllGathered input (size 4, not 2)
+        actual_hidden = attn.qkv_proj.call_args[0][0]
+        assert actual_hidden.size(0) == 4
+
 
 class TestMiniMaxM2ModelForward:
     def test_forward_first_rank(self, minimax_module):
         m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
         m.start_layer = 0
         m.end_layer = 1
+        m.aux_hidden_state_layers = ()
 
         fake_embed = MagicMock(return_value=torch.ones(2, 8))
         m.embed_tokens = fake_embed
@@ -325,7 +372,9 @@ class TestMiniMaxM2ModelForward:
         m.layers = [fake_layer]
         m.norm = MagicMock(side_effect=lambda h, r: (h + 1.0, r))
 
-        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+        with patch.object(minimax_module, "get_pp_group") as mock_pp, \
+             patch.object(minimax_module.model_extra_config.parall_config,
+                          "ena_seq_parallel", False):
             mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=True)
             out = m.forward(
                 input_ids=torch.zeros(2, dtype=torch.long),
@@ -478,11 +527,14 @@ class TestMiniMaxM2ModelForward:
         m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
         m.start_layer = 0
         m.end_layer = 0
+        m.aux_hidden_state_layers = ()
         m.layers = []
         m.norm = MagicMock(side_effect=lambda h, r: (h + 1.0, r))
 
         embeds = torch.randn(2, 8)
-        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+        with patch.object(minimax_module, "get_pp_group") as mock_pp, \
+             patch.object(minimax_module.model_extra_config.parall_config,
+                          "ena_seq_parallel", False):
             mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=True)
             out = m.forward(
                 input_ids=torch.zeros(2, dtype=torch.long),
@@ -493,14 +545,85 @@ class TestMiniMaxM2ModelForward:
 
         assert out.shape == (2, 8)
 
+    def test_forward_with_inputs_embeds_sp(self, minimax_module):
+        """SP on + inputs_embeds: should slice_tokens the embeds."""
+        m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
+        m.start_layer = 0
+        m.end_layer = 0
+        m.aux_hidden_state_layers = ()
+        m.layers = []
+        m.norm = MagicMock(side_effect=lambda h, r: (h + 1.0, r))
+        fake_sp = _FakeSPManager(tok=4)
+
+        embeds = torch.randn(4, 8)
+        with patch.object(minimax_module, "get_pp_group") as mock_pp, \
+             patch.object(minimax_module.model_extra_config.parall_config,
+                          "ena_seq_parallel", True), \
+             patch.object(minimax_module.SPManager, "init_sp",
+                          return_value=fake_sp), \
+             patch.object(minimax_module, "get_tp_group",
+                          return_value=MagicMock()):
+            mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+            out = m.forward(
+                input_ids=torch.zeros(4, dtype=torch.long),
+                positions=torch.zeros(4),
+                intermediate_tensors=None,
+                inputs_embeds=embeds,
+            )
+
+        assert out.shape == (4, 8)
+
+    def test_forward_sp_with_layers_and_final_norm_allgather(self, minimax_module):
+        """SP on with layers: final norm should AllGather hidden_states + residual."""
+        m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
+        m.start_layer = 0
+        m.end_layer = 1
+        m.aux_hidden_state_layers = ()
+
+        # Layer returns [T/8] hidden_states and residual (SP format)
+        fake_layer = MagicMock(return_value=(
+            torch.full((2, 8), 3.0),  # hidden_states [T/8=2]
+            torch.full((2, 8), 1.0),  # residual [T/8=2]
+        ))
+        m.layers = [fake_layer]
+        m.embed_tokens = MagicMock(return_value=torch.ones(2, 8))
+        m.norm = MagicMock(side_effect=lambda h, r: (h + 1.0, r))
+
+        fake_sp = _FakeSPManager(tok=4)
+
+        with patch.object(minimax_module, "get_pp_group") as mock_pp, \
+             patch.object(minimax_module.model_extra_config.parall_config,
+                          "ena_seq_parallel", True), \
+             patch.object(minimax_module.SPManager, "init_sp",
+                          return_value=fake_sp), \
+             patch.object(minimax_module, "get_tp_group",
+                          return_value=MagicMock()):
+            mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+            out = m.forward(
+                input_ids=torch.zeros(2, dtype=torch.long),
+                positions=torch.zeros(4),  # full T=4
+                intermediate_tensors=None,
+            )
+
+        assert isinstance(out, torch.Tensor)
+        # norm receives AllGathered hidden_states [T=4]
+        norm_call_h = m.norm.call_args[0][0]
+        assert norm_call_h.size(0) == 4
+        # norm receives AllGathered residual [T=4]
+        norm_call_r = m.norm.call_args[0][1]
+        assert norm_call_r.size(0) == 4
+
     def test_forward_not_last_rank_returns_intermediate(self, minimax_module):
         m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
         m.start_layer = 0
         m.end_layer = 0
+        m.aux_hidden_state_layers = ()
         m.layers = []
         m.embed_tokens = MagicMock(return_value=torch.ones(2, 8))
 
-        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+        with patch.object(minimax_module, "get_pp_group") as mock_pp, \
+             patch.object(minimax_module.model_extra_config.parall_config,
+                          "ena_seq_parallel", False):
             mock_pp.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=False)
             out = m.forward(
                 input_ids=torch.zeros(2, dtype=torch.long),
@@ -514,6 +637,7 @@ class TestMiniMaxM2ModelForward:
         m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
         m.start_layer = 0
         m.end_layer = 0
+        m.aux_hidden_state_layers = ()
         m.layers = []
         m.norm = MagicMock(side_effect=lambda h, r: (h + 1.0, r))
 
@@ -522,7 +646,9 @@ class TestMiniMaxM2ModelForward:
             "residual": torch.zeros(2, 8),
         })
 
-        with patch.object(minimax_module, "get_pp_group") as mock_pp:
+        with patch.object(minimax_module, "get_pp_group") as mock_pp, \
+             patch.object(minimax_module.model_extra_config.parall_config,
+                          "ena_seq_parallel", False):
             mock_pp.return_value = SimpleNamespace(is_first_rank=False, is_last_rank=True)
             out = m.forward(
                 input_ids=torch.zeros(2, dtype=torch.long),
@@ -532,11 +658,31 @@ class TestMiniMaxM2ModelForward:
 
         assert out.shape == (2, 8)
 
-    def test_embed_input_ids(self, minimax_module):
+    def test_embed_input_ids_no_sp(self, minimax_module):
         m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
         m.embed_tokens = MagicMock(return_value=torch.randn(3, 8))
-        out = m.embed_input_ids(torch.zeros(3, dtype=torch.long))
+        with patch.object(
+            minimax_module.model_extra_config.parall_config,
+            "ena_seq_parallel", False,
+        ):
+            out = m.embed_input_ids(torch.zeros(3, dtype=torch.long))
         assert out.shape == (3, 8)
+        m.embed_tokens.assert_called_once_with(
+            unittest.mock.ANY, enable_scatter=False,
+        )
+
+    def test_embed_input_ids_with_sp(self, minimax_module):
+        m = minimax_module.MiniMaxM2Model.__new__(minimax_module.MiniMaxM2Model)
+        m.embed_tokens = MagicMock(return_value=torch.randn(3, 8))
+        with patch.object(
+            minimax_module.model_extra_config.parall_config,
+            "ena_seq_parallel", True,
+        ):
+            out = m.embed_input_ids(torch.zeros(3, dtype=torch.long))
+        assert out.shape == (3, 8)
+        m.embed_tokens.assert_called_once_with(
+            unittest.mock.ANY, enable_scatter=True,
+        )
 
 
 class TestMiniMaxM2ForCausalLM:
