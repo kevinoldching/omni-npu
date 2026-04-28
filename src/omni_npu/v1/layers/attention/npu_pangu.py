@@ -1189,6 +1189,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
             )
 
             return gathered_results
+        
+        x, x_padded = torch.split(
+            x, [attn_metadata.num_actual_tokens, x.shape[0] - attn_metadata.num_actual_tokens], dim=0
+        )
 
         if not self.on_ascend950:
             x = layer.forward(x, kv_cache[kv_index], mome_metadata, inplace=False)        
@@ -1218,6 +1222,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         if layer_norm is not None:
             x = layer_norm(x)
+            
+        x = torch.cat([x, x_padded], dim=0)
 
         return x
 
