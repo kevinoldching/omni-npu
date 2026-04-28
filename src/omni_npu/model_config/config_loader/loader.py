@@ -100,6 +100,7 @@ class ModelParallelConfig:
     ena_seq_parallel: bool = False
     ena_context_parallel: bool = False
     enable_flashcomm2: bool = False
+    enable_aicpu_dp_sync: bool = False # dp coordination 是否使用aicpu, 需要HCCL_OP_EXPANSION_MODE=AI_CPU
 
  
 @dataclass

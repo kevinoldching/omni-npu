@@ -1,5 +1,6 @@
 {
     "model_parallel_config": {
+        "enable_aicpu_dp_sync": false,
         "layer_parallel_config": {
         }
     },
