@@ -2123,12 +2123,12 @@ class NPUPanguSparseAttention(torch.nn.Module):
     def _mla_prolog_swa_multistream(
         self, hidden_states, cos, sin, kv_cache, attn_metadata, mome_metadata,
     ):
-        """SWA decode multi-stream: Q PE on main, KV + Q nope + W_UK_T on side."""
+        """SWA decode multi-stream: Q nope + W_UK_T on main, KV + Q PE + RoPE on side."""
         main_stream = torch.npu.current_stream()
         kv_pre_event = torch.npu.Event()
         kv_pre_event.record()
 
-        # Q stream (main): q_lora prep + q_pe + RoPE
+        # Q stream (main): q_lora prep + q_nope + W_UK_T absorb
         q_lora = self.q_a_proj(hidden_states)
         if self.use_mome:
             q_lora = self._apply_MOME(
@@ -2140,10 +2140,11 @@ class NPUPanguSparseAttention(torch.nn.Module):
         q_lora_event.record()
         q_lora.record_stream(self.side_stream)
 
-        q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
-        q_pe = self._q_rope(q_pe, cos, sin)
+        q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
+        q_nope = self._w_uk_t_absorb(q_nope)
+        q_nope = q_nope.contiguous()
 
-        # Side stream: KV + Q nope projection + W_UK_T
+        # Side stream: KV + Q PE projection + RoPE
         with torch.npu.stream(self.side_stream):
             kv_pre_event.wait(self.side_stream)
             hidden_states.record_stream(self.side_stream)
@@ -2153,21 +2154,20 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 kv, kv_cache, cos, sin, attn_metadata, None,
             )
 
-            # Q nope projection + W_UK_T absorb (wait for q_lora from main)
+            # Q PE projection + RoPE (wait for q_lora from main)
             q_lora_event.wait(self.side_stream)
-            q_nope = F.linear(q_lora, self.q_b_nope_weight).view(-1, self.num_local_heads, self.qk_nope_head_dim)
-            q_nope = self._w_uk_t_absorb(q_nope)
+            q_pe = F.linear(q_lora, self.q_b_pe_weight).view(-1, self.num_local_heads, self.qk_rope_head_dim)
+            q_pe = self._q_rope(q_pe, cos, sin)
 
             side_done = torch.npu.Event()
             side_done.record()
 
         # Main waits for side
         side_done.wait(main_stream)
-        q_nope.record_stream(main_stream)
+        q_pe.record_stream(main_stream)
         for t in ret:
             if isinstance(t, torch.Tensor):
                 t.record_stream(main_stream)
-        q_nope = q_nope.contiguous()
 
         return (q_nope, q_pe, *ret)
 
