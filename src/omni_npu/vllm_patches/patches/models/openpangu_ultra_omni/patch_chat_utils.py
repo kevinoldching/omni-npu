@@ -60,6 +60,7 @@ def _resolve_video_chunks(items, modality_order, mm_processor=None):
 
 _orig_base_init = BaseMultiModalItemTracker.__init__
 _orig_base_add = BaseMultiModalItemTracker.add
+_orig_base_all_mm_uuids = BaseMultiModalItemTracker.all_mm_uuids
 _orig_sync_all_mm_data = MultiModalItemTracker.all_mm_data
 _orig_async_all_mm_data = AsyncMultiModalItemTracker.all_mm_data
 
@@ -68,7 +69,7 @@ _orig_async_all_mm_data = AsyncMultiModalItemTracker.all_mm_data
 
 @register_patch("OpenPanguV2VLBaseTrackerPatch", BaseMultiModalItemTracker)
 class OpenPanguV2VLBaseTrackerPatch(VLLMPatch):
-    _attr_names_to_apply = ['__init__', 'add', 'use_unified_vision_chunk_modality']
+    _attr_names_to_apply = ['__init__', 'add', 'all_mm_uuids', 'use_unified_vision_chunk_modality']
 
     def __init__(self, model_config):
         _orig_base_init(self, model_config)
@@ -96,6 +97,11 @@ class OpenPanguV2VLBaseTrackerPatch(VLLMPatch):
             )
         else:
             return _orig_base_add(self, modality, item, uuid)
+
+    def all_mm_uuids(self):
+        if "vision_chunk" in self._uuids_by_modality:
+            return None
+        return _orig_base_all_mm_uuids(self)
 
     use_unified_vision_chunk_modality = property(
         lambda self: getattr(self._model_config.hf_config,
