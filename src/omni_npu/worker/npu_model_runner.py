@@ -19,6 +19,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
     set_current_vllm_config,
 )
+from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import (
     get_pp_group,
@@ -52,17 +53,18 @@ from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.compilation.cuda_graph import CUDAGraphStat
 
-from omni_npu.worker.npu_mem_pool import NpuMemAllocator
+from omni_npu.compilation.acl_graph import ACLGraphWrapper, set_graph_params
+from omni_npu.model_config.config_loader.loader import model_extra_config
 from omni_npu.sample.sampler import NPUSamplerV1
 from omni_npu.sample.rejection_sampler import NPURejectionSampler
-from omni_npu.compilation.acl_graph import ACLGraphWrapper, set_graph_params
 from omni_npu.plugin_decorators import (
     init_config_decorator,
     prepare_inputs_decorator,
 )
 from omni_npu.v1.layers.vocab_parallel_embedding import NPUParallelLMHead
-from omni_npu.model_config.config_loader.loader import model_extra_config
-from vllm.distributed import get_dp_group
+from omni_npu.worker.npu_graph_dispatcher import NPUGraphDispatcher
+from omni_npu.worker.npu_mem_pool import NpuMemAllocator
+
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -170,6 +172,8 @@ class NPUModelRunner(GPUModelRunner):
 
         self._is_mm_encoder_only = False
 
+        # use npugraph dispatcher
+        self.cudagraph_dispatcher = NPUGraphDispatcher(self.vllm_config)
 
     def _build_conv_context(self, dummy:bool = False):
         forward_context = get_forward_context()
