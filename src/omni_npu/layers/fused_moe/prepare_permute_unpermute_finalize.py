@@ -541,7 +541,10 @@ class CommunicationStrategySelector:
             # tokens per rank
             local_num_tokens = cdiv(num_tokens, self.tp_size)
 
-        if self.is_a2_device or model_extra_config.operator_opt_config.enable_moe_agrs:
+        if self.is_a5_device or model_extra_config.operator_opt_config.enable_moe_agrs:
+            # Only supports AGRS on A5 now
+            strategy = "agrs"
+        elif self.is_a2_device:
             if model_extra_config.operator_opt_config.decode_moe_dispatch_combine:
                 if local_num_tokens > self.max_dispatch_combine_threshold:
                     if model_extra_config.parall_config.ena_seq_parallel:
@@ -560,9 +563,6 @@ class CommunicationStrategySelector:
                         strategy = "agrs"
                     else:
                         strategy = "all2all"
-        elif self.is_a5_device:
-            # Only supports AGRS on A5 now
-            strategy = "agrs"
         else:
             # TP or DP only
             if self.dp_size == 1 or self.tp_size == 1:
