@@ -63,6 +63,11 @@ def prepare_module(monkeypatch):
     forward_context_module.get_forward_context = lambda: context_holder
     monkeypatch.setitem(sys.modules, "vllm.forward_context", forward_context_module)
 
+    logger_module = types.ModuleType("vllm.logger")
+    logger_module.init_logger = lambda name: MagicMock()
+    logger_module.logger = MagicMock()
+    monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
+
     platforms_module = types.ModuleType("vllm.platforms")
     platforms_module.current_platform = SimpleNamespace(device_type="cpu")
     monkeypatch.setitem(sys.modules, "vllm.platforms", platforms_module)
@@ -225,7 +230,7 @@ def test_agrs_prepare_permute_with_quant(prepare_module):
         x=torch.ones(2, 3),
         topk_ids=torch.zeros(2, 1, dtype=torch.int32),
     )
-    
+
     stubs.torch_npu.npu_moe_init_routing_v2.assert_called_once()
     assert torch.equal(result.hidden_states_sorted_by_experts, expanded_x)
     assert torch.equal(result.expert_tokens, expert_tokens)
@@ -417,6 +422,81 @@ def test_agrs_unpermute_finalize_quant_masks_out_of_range_experts(prepare_module
     )
 
 
+def test_agrs_prepare_finalize_metadata_quant_precomputes_fp32_scales(prepare_module):
+    module, stubs = prepare_module
+    layer = SimpleNamespace(
+        global_num_experts=4,
+        local_num_experts=2,
+        quant_config=object(),
+    )
+    handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    prepare_result = module.AGRSPreparePermuteResult(
+        hidden_states_sorted_by_experts=torch.zeros(2, 2),
+        expert_tokens=torch.tensor([1, 1], dtype=torch.int32),
+        dynamic_scale=torch.ones(2),
+        expert_range=[2, 4],
+        expanded_row_idx=torch.tensor([0, 1], dtype=torch.int32),
+        gathered_topk_ids=torch.tensor([[0], [3], [0], [3]], dtype=torch.int32),
+        dtype=torch.float16,
+    )
+    topk_weights = torch.ones(2, 1, dtype=torch.bfloat16)
+
+    metadata = handler.prepare_finalize_metadata(
+        layer=layer,
+        topk_weights=topk_weights,
+        agrs_prepare_permute_result=prepare_result,
+    )
+
+    assert torch.equal(
+        metadata.gathered_topk_weights,
+        stubs.ep_group.all_gather(topk_weights, dim=0),
+    )
+    assert torch.equal(
+        metadata.routing_scales,
+        torch.tensor([[0.0], [1.0], [0.0], [1.0]], dtype=torch.float32),
+    )
+
+
+def test_agrs_unpermute_finalize_uses_prepared_metadata_without_regather(prepare_module):
+    module, stubs = prepare_module
+    layer = SimpleNamespace(
+        global_num_experts=4,
+        local_num_experts=2,
+        quant_config=object(),
+    )
+    stubs.torch_npu.npu_moe_finalize_routing.return_value = torch.ones(2, 2, dtype=torch.float32)
+    all_gather_mock = MagicMock(side_effect=stubs.ep_group.all_gather)
+    stubs.ep_group.all_gather = all_gather_mock
+    handler = module.AGRSPrepPmtAndUnpmtFinal(layer)
+    prepare_result = module.AGRSPreparePermuteResult(
+        hidden_states_sorted_by_experts=torch.zeros(2, 2),
+        expert_tokens=torch.tensor([1, 1], dtype=torch.int32),
+        dynamic_scale=torch.ones(2),
+        expert_range=[2, 4],
+        expanded_row_idx=torch.tensor([0, 1], dtype=torch.int32),
+        gathered_topk_ids=torch.tensor([[0], [3], [0], [3]], dtype=torch.int32),
+        dtype=torch.float16,
+    )
+    metadata = module.AGRSFinalizeMetadata(
+        gathered_topk_weights=torch.ones(4, 1, dtype=torch.bfloat16),
+        routing_scales=torch.tensor([[0.0], [1.0], [0.0], [1.0]], dtype=torch.float32),
+    )
+
+    y = handler.unpermute_finalize(
+        layer=layer,
+        hidden_states=torch.ones(2, 2, dtype=torch.float32),
+        topk_ids=torch.zeros(2, 1, dtype=torch.int32),
+        topk_weights=torch.ones(2, 1, dtype=torch.float32),
+        agrs_prepare_permute_result=prepare_result,
+        finalize_metadata=metadata,
+    )
+
+    assert y.dtype == torch.float16
+    all_gather_mock.assert_not_called()
+    scales = stubs.torch_npu.npu_moe_finalize_routing.call_args.kwargs["scales"]
+    assert scales is metadata.routing_scales
+
+
 def test_agrs_unpermute_finalize_quant_row_idx_type_1_uses_grouped_finalize(
     prepare_module, monkeypatch
 ):
@@ -475,6 +555,42 @@ def test_agrs_unpermute_finalize_quant_row_idx_type_1_uses_grouped_finalize(
     assert kwargs["group_list_type"] == 1
     assert kwargs["bias"] is layer.w2_bias
     assert kwargs["shared_input"] is None
+
+
+def test_strategy_selector_lazily_constructs_selected_strategy(
+    prepare_module, monkeypatch
+):
+    module, stubs = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    stubs.torch_npu.npu.get_device_name = lambda _: "Ascend910B"
+    module.get_tensor_model_parallel_world_size = lambda: 1
+    module.get_dp_group = lambda: SimpleNamespace(world_size=2)
+    module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
+    module.model_extra_config = SimpleNamespace(
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False),
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
+    )
+
+    class DummyAGRS:
+        def __init__(self, moe):
+            self.moe = moe
+
+    def fail_dispatch(_moe):
+        raise AssertionError("dispatch_combine should be constructed lazily")
+
+    monkeypatch.setattr(module, "AGRSPrepPmtAndUnpmtFinal", DummyAGRS)
+    monkeypatch.setattr(module, "DispatchCombinePrepPmtAndUnpmtFinal", fail_dispatch)
+
+    selector = module.CommunicationStrategySelector(layer)
+    assert selector.prepare_permute_and_unpermute_finalize_dict == {}
+
+    strategy, strategy_impl = selector.select_communication_strategy(num_tokens=999)
+    assert strategy == "agrs"
+    assert isinstance(strategy_impl, DummyAGRS)
+
+    _, cached_strategy_impl = selector.select_communication_strategy(num_tokens=999)
+    assert cached_strategy_impl is strategy_impl
+
 
 def test_strategy_selector_a2_tp_dp_branches(prepare_module):
     module, stubs = prepare_module

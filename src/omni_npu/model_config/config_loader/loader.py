@@ -108,7 +108,6 @@ class ModelParallelConfig:
     ena_dp_lmhead_parallel: bool = False  # lm_head 按 DP 维度切 vocab，显存降到 1/dp_size
     enable_aicpu_dp_sync: bool = False # dp coordination 是否使用aicpu, 需要HCCL_OP_EXPANSION_MODE=AI_CPU
 
- 
 @dataclass
 class ModelOperatorOptConfig:
     enable_kv_rmsnorm_rope_cache: bool = False
@@ -117,6 +116,7 @@ class ModelOperatorOptConfig:
     gmm_nz: bool = True
     moe_multi_stream_tune: bool = False
     shared_expert_multi_stream: bool = True
+    enable_agrs_finalize_metadata_overlap: bool = False
     unquant_bmm_nz: bool = True
     prefill_grouped_matmul_finalize_routing: bool = False
     decode_moe_dispatch_combine: bool = False

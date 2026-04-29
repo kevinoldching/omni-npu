@@ -36,6 +36,17 @@ class NPUFusedMoEMethodBase(ABC):
     ):
         return prepare_permute_and_unpermute_finalize.prepare_permute(layer, x, topk_ids)
 
+    def prepare_finalize_metadata(
+        self,
+        prepare_permute_and_unpermute_finalize: FusedMoEPreparePermuteAndUnpermuteFinalize,
+        layer: torch.nn.Module,
+        topk_weights: torch.Tensor,
+        prepare_permute_result: PreparePermuteResult,
+    ):
+        return prepare_permute_and_unpermute_finalize.prepare_finalize_metadata(
+            layer, topk_weights, prepare_permute_result
+        )
+
     def apply_unpermute_finalize(
         self,
         prepare_permute_and_unpermute_finalize: FusedMoEPreparePermuteAndUnpermuteFinalize,
@@ -45,14 +56,16 @@ class NPUFusedMoEMethodBase(ABC):
         topk_weights: torch.Tensor,
         prepare_permute_result: PreparePermuteResult,
         finalize_params=None,
+        finalize_metadata=None,
     ):
-        if finalize_params is not None:
-            return prepare_permute_and_unpermute_finalize.unpermute_finalize(
-                layer, hidden_states, topk_ids, topk_weights, prepare_permute_result,
-                finalize_params=finalize_params,
-            )
         return prepare_permute_and_unpermute_finalize.unpermute_finalize(
-            layer, hidden_states, topk_ids, topk_weights, prepare_permute_result,
+            layer,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            prepare_permute_result,
+            finalize_params=finalize_params,
+            finalize_metadata=finalize_metadata,
         )
 
     @abstractmethod

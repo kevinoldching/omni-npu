@@ -14,6 +14,7 @@
         }
     },
     "operator_optimization_config": {
-        "moe_multi_stream_tune": true
+        "moe_multi_stream_tune": true,
+        "enable_agrs_finalize_metadata_overlap": true
     }
 }

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 import importlib
 import sys
+import types
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -10,12 +11,27 @@ import torch
 
 
 class _DummyStream:
-    def wait_stream(self, _other):
+    def __init__(self):
+        self.waits = []
+
+    def wait_stream(self, other):
+        self.waits.append(other)
         return None
 
 
 @pytest.fixture
 def layer_module(monkeypatch):
+    # Mock vllm.logger before any import that depends on it
+    logger_module = types.ModuleType("vllm.logger")
+    logger_module.init_logger = lambda name: MagicMock()
+    logger_module.logger = MagicMock()
+    monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
+
+    # Ensure vllm.distributed exists in sys.modules with get_dp_group
+    if "vllm.distributed" not in sys.modules:
+        distributed_module = types.ModuleType("vllm.distributed")
+        monkeypatch.setitem(sys.modules, "vllm.distributed", distributed_module)
+
     torch_npu = sys.modules["torch_npu"]
     torch_npu.npu_format_cast = MagicMock(side_effect=lambda tensor, _: tensor)
     torch_npu.npu_grouped_matmul = MagicMock(
@@ -74,7 +90,19 @@ class _DummyStrategy:
             dynamic_scale=None,
         )
 
-    def unpermute_finalize(self, layer, hidden_states, topk_ids, topk_weights, result):
+    def prepare_finalize_metadata(self, layer, topk_weights, result):
+        return None
+
+    def unpermute_finalize(
+        self,
+        layer,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        result,
+        finalize_params=None,
+        finalize_metadata=None,
+    ):
         return hidden_states
 
 
@@ -85,6 +113,8 @@ def _stream_ctx(_stream):
 
 def _stub_apply_prefetch_attrs(method, module, monkeypatch):
     method.sub_stream = _DummyStream()
+    method.finalize_metadata_stream = _DummyStream()
+    method.enable_agrs_finalize_metadata_overlap = True
     method.model_prefetch = MagicMock()
     monkeypatch.setattr(module.torch.npu, "stream", _stream_ctx, raising=False)
 
@@ -233,6 +263,66 @@ def test_apply_slices_and_gathers_on_all2all(layer_module, monkeypatch):
 
     assert output.shape == (3, 4)
     assert method.apply_prepare_permute.call_args.args[2].shape == (2, 4)
+
+
+@pytest.mark.unit
+def test_apply_agrs_prepares_finalize_metadata_before_experts(layer_module, monkeypatch):
+    module, _, context_holder = layer_module
+    context_holder.attn_metadata = {}
+    method = module.NPUUnquantizedFusedMoEMethod.__new__(module.NPUUnquantizedFusedMoEMethod)
+    method.tp_size = 1
+    method.tp_rank = 0
+    _stub_apply_prefetch_attrs(method, module, monkeypatch)
+    events = []
+    metadata = object()
+    method.select_communication_strategy = MagicMock(return_value=("agrs", _DummyStrategy()))
+    method.apply_prepare_permute = MagicMock(
+        return_value=module.PreparePermuteResult(
+            hidden_states_sorted_by_experts=torch.ones(2, 4),
+            expert_tokens=torch.tensor([2], dtype=torch.int64),
+            dynamic_scale=None,
+        )
+    )
+    method.prepare_finalize_metadata = MagicMock(
+        side_effect=lambda *args: events.append("metadata") or metadata
+    )
+    method.apply_experts = MagicMock(
+        side_effect=lambda **kwargs: events.append("experts") or torch.full((2, 4), 2.0)
+    )
+
+    def _finalize(*args, **kwargs):
+        events.append("finalize")
+        assert kwargs["finalize_metadata"] is metadata
+        return torch.full((2, 4), 3.0)
+
+    method.apply_unpermute_finalize = MagicMock(side_effect=_finalize)
+    monkeypatch.setattr(
+        module.NPUFusedMoE,
+        "select_experts",
+        MagicMock(
+            return_value=(
+                torch.ones(2, 1, dtype=torch.float32),
+                torch.zeros(2, 1, dtype=torch.int32),
+            )
+        ),
+    )
+
+    layer = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(use_ep=True),
+        gate=None,
+        shared_experts=None,
+    )
+    output = method.apply(
+        layer=layer,
+        hidden_states=torch.ones(2, 4),
+        router_logits=torch.zeros(2, 2, dtype=torch.float32),
+        top_k=1,
+        renormalize=False,
+    )
+
+    assert torch.equal(output, torch.full((2, 4), 3.0))
+    assert events == ["metadata", "experts", "finalize"]
+    assert method.finalize_metadata_stream.waits
 
 
 @pytest.mark.unit

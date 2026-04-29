@@ -33,7 +33,6 @@ from omni_npu.model_config.config_loader.loader import model_extra_config
 torch.npu.config.allow_internal_format = True
 logger = init_logger(__name__)
 
-
 class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, NPUFusedMoEMethodBase):
     def __init__(
         self,
@@ -49,6 +48,10 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
         self.tp_rank = get_tensor_model_parallel_rank()
         self.sub_stream = named_stream("sub_stream")
         self.moe_final_stream = named_stream("moe_final_stream")
+        self.finalize_metadata_stream = named_stream("moe_finalize_metadata_stream")
+        self.enable_agrs_finalize_metadata_overlap = (
+            model_extra_config.operator_opt_config.enable_agrs_finalize_metadata_overlap
+        )
         self.enable_best_ep = os.getenv("BEST_EP", 'False').lower() == 'true'
 
     def init_eplb(self, layer):
@@ -288,6 +291,28 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
         prepare_permute_result = self.apply_prepare_permute(
             strategy_impl, layer, x_slice, topk_ids
         )
+        finalize_metadata = None
+        finalize_metadata_stream = self.finalize_metadata_stream
+        if strategy == "agrs" and self.enable_agrs_finalize_metadata_overlap:
+            if hasattr(self, "prepare_finalize_metadata"):
+                def _prepare_finalize_metadata():
+                    return self.prepare_finalize_metadata(
+                        strategy_impl, layer, topk_weights, prepare_permute_result
+                    )
+            elif hasattr(strategy_impl, "prepare_finalize_metadata"):
+                def _prepare_finalize_metadata():
+                    return strategy_impl.prepare_finalize_metadata(
+                        layer, topk_weights, prepare_permute_result
+                    )
+            else:
+                _prepare_finalize_metadata = None
+            if _prepare_finalize_metadata is not None:
+                if finalize_metadata_stream is not None:
+                    finalize_metadata_stream.wait_stream(cur_stream)
+                    with torch.npu.stream(finalize_metadata_stream):
+                        finalize_metadata = _prepare_finalize_metadata()
+                else:
+                    finalize_metadata = _prepare_finalize_metadata()
 
         if self.enable_eplb:
             self.planner.record_activation(self.moe_layer_idx, prepare_permute_result.expert_tokens, support_multi_stream=False)
@@ -325,6 +350,8 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             with torch.npu.stream(self.sub_stream):
                 self.model_prefetch.prefetch("next_attn", shared_output, layer=layer)
 
+        if finalize_metadata is not None and finalize_metadata_stream is not None:
+            cur_stream.wait_stream(finalize_metadata_stream)
         routed_output = self.apply_unpermute_finalize(
             strategy_impl,
             layer,
@@ -333,6 +360,7 @@ class NPUCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsW8A8Int8MoEMethod, 
             topk_weights,
             prepare_permute_result,
             finalize_params=finalize_params,
+            finalize_metadata=finalize_metadata,
         )
 
         if layer.shared_experts is not None or enable_prefetch:

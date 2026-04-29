@@ -49,6 +49,10 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
         self.tp_rank = get_tensor_model_parallel_rank()
         self.model_prefetch = PrefetchManager()
         self.sub_stream = named_stream("sub_stream")
+        self.finalize_metadata_stream = named_stream("moe_finalize_metadata_stream")
+        self.enable_agrs_finalize_metadata_overlap = (
+            model_extra_config.operator_opt_config.enable_agrs_finalize_metadata_overlap
+        )
 
     def apply(
         self,
@@ -149,6 +153,19 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
         prepare_permute_result = self.apply_prepare_permute(
             strategy_impl, layer, x_slice, topk_ids
         )
+        finalize_metadata = None
+        finalize_metadata_stream = self.finalize_metadata_stream
+        if strategy == "agrs" and self.enable_agrs_finalize_metadata_overlap:
+            if finalize_metadata_stream is not None:
+                finalize_metadata_stream.wait_stream(cur_stream)
+                with torch.npu.stream(finalize_metadata_stream):
+                    finalize_metadata = self.prepare_finalize_metadata(
+                        strategy_impl, layer, topk_weights, prepare_permute_result
+                    )
+            else:
+                finalize_metadata = self.prepare_finalize_metadata(
+                    strategy_impl, layer, topk_weights, prepare_permute_result
+                )
         output = self.apply_experts(
             layer=layer,
             prepare_permute_result=prepare_permute_result,
@@ -179,6 +196,8 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
             with torch.npu.stream(self.sub_stream):
                 self.model_prefetch.prefetch("next_attn", shared_output, layer=layer)
 
+        if finalize_metadata is not None and finalize_metadata_stream is not None:
+            cur_stream.wait_stream(finalize_metadata_stream)
         routed_output = self.apply_unpermute_finalize(
             strategy_impl,
             layer,
@@ -186,6 +205,7 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
             topk_ids,
             topk_weights,
             prepare_permute_result,
+            finalize_metadata=finalize_metadata,
         )
 
         if shared_expert_multi_stream or enable_prefetch:

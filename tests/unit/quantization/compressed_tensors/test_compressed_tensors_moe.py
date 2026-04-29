@@ -45,15 +45,16 @@ class DummyNPUFusedMoEMethodBase:
 
     def apply_unpermute_finalize(
         self, strategy_impl, layer, hidden_states, topk_ids, topk_weights, result,
-        finalize_params=None,
+        finalize_params=None, finalize_metadata=None,
     ):
-        if finalize_params is not None:
-            return strategy_impl.unpermute_finalize(
-                layer, hidden_states, topk_ids, topk_weights, result,
-                finalize_params=finalize_params,
-            )
         return strategy_impl.unpermute_finalize(
-            layer, hidden_states, topk_ids, topk_weights, result
+            layer,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            result,
+            finalize_params=finalize_params,
+            finalize_metadata=finalize_metadata,
         )
 
 
@@ -83,6 +84,8 @@ class DummyStrategyImpl:
         self._prepare_result = prepare_result
         self._final_output = final_output
         self._finalize_params = finalize_params
+        self.received_finalize_metadata = None
+        self.received_finalize_params = None
 
     def prepare_permute(self, layer, x, topk_ids):
         return self._prepare_result
@@ -90,10 +93,32 @@ class DummyStrategyImpl:
     def prepare_finalize_params(self, layer, topk_ids, result):
         return self._finalize_params
 
-    def unpermute_finalize(self, layer, hidden_states, topk_ids, topk_weights, result, finalize_params=None):
+    def unpermute_finalize(
+        self,
+        layer,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        result,
+        finalize_params=None,
+        finalize_metadata=None,
+    ):
+        self.received_finalize_params = finalize_params
+        self.received_finalize_metadata = finalize_metadata
         if self._final_output is None:
             return hidden_states
         return self._final_output
+
+
+class DummyFinalizeMetadataStrategy(DummyStrategyImpl):
+    def __init__(self, prepare_result, final_output=None, finalize_metadata=None):
+        super().__init__(prepare_result, final_output=final_output)
+        self.finalize_metadata = finalize_metadata
+        self.prepare_finalize_metadata_args = None
+
+    def prepare_finalize_metadata(self, layer, topk_weights, result):
+        self.prepare_finalize_metadata_args = (layer, topk_weights, result)
+        return self.finalize_metadata
 
 
 class DummyNPUFusedMoE:
@@ -143,6 +168,16 @@ class MockMoELayer(torch.nn.Module):
         self.quant_config = object()
         self.gate = None
         self.shared_experts = None
+
+
+def _operator_opt_config(**overrides):
+    values = {
+        "moe_multi_stream_tune": False,
+        "enable_prefetch": False,
+        "enable_agrs_finalize_metadata_overlap": False,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
 
 
 @pytest.fixture
@@ -264,7 +299,7 @@ def mock_dependencies(monkeypatch: pytest.MonkeyPatch):
     # Mock model_extra_config for v1 models config loader
     model_extra_config = SimpleNamespace(
         parall_config=SimpleNamespace(ena_seq_parallel=False),
-        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=False, enable_prefetch=False)
+        operator_opt_config=_operator_opt_config(),
     )
     config_loader_module = _make_module(
         monkeypatch, "omni_npu.model_config.config_loader.loader"
@@ -703,7 +738,7 @@ def test_apply_enable_eplb_with_best_ep_calls_apply_best_load_balance(
     # Setup model_extra_config mock - directly patch the module
     model_extra_config = SimpleNamespace(
         parall_config=SimpleNamespace(ena_seq_parallel=False),
-        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=False, enable_prefetch=False)
+        operator_opt_config=_operator_opt_config(),
     )
     monkeypatch.setattr(compressed_moe_module, "model_extra_config", model_extra_config)
 
@@ -754,7 +789,7 @@ def test_apply_enable_eplb_without_best_ep_calls_plan_path(
     # Setup model_extra_config mock - directly patch the module
     model_extra_config = SimpleNamespace(
         parall_config=SimpleNamespace(ena_seq_parallel=False),
-        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=True, enable_prefetch=False)
+        operator_opt_config=_operator_opt_config(moe_multi_stream_tune=True),
     )
     monkeypatch.setattr(compressed_moe_module, "model_extra_config", model_extra_config)
 
@@ -807,7 +842,7 @@ def test_apply_eplb_best_ep_respects_global_num_experts(
     """Test that apply_best_load_balance receives global_num_experts parameter correctly."""
     model_extra_config = SimpleNamespace(
         parall_config=SimpleNamespace(ena_seq_parallel=False),
-        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=True, enable_prefetch=False)
+        operator_opt_config=_operator_opt_config(moe_multi_stream_tune=True),
     )
     monkeypatch.setattr(compressed_moe_module, "model_extra_config", model_extra_config)
 
@@ -849,7 +884,7 @@ def test_apply_eplb_best_ep_respects_moe_multi_stream_tune(
     # Test with moe_multi_stream_tune=True - modify the already imported module
     model_extra_config = SimpleNamespace(
         parall_config=SimpleNamespace(ena_seq_parallel=False),
-        operator_opt_config=SimpleNamespace(moe_multi_stream_tune=True, enable_prefetch=False)
+        operator_opt_config=_operator_opt_config(moe_multi_stream_tune=True),
     )
     # Directly patch the model_extra_config in the compressed_moe_module
     monkeypatch.setattr(compressed_moe_module, "model_extra_config", model_extra_config)
@@ -1057,6 +1092,69 @@ def test_apply_multistream_finalize_with_moe_multi_stream_tune(compressed_moe_mo
 
     # Reset
     compressed_moe_module.model_extra_config.operator_opt_config.moe_multi_stream_tune = False
+
+
+def test_apply_agrs_finalize_metadata_uses_method_prepare_on_stream(compressed_moe_module):
+    layer = MockMoELayer(use_ep=True)
+    layer.quant_config = object()
+    prepare_result = _make_prepare_result(dynamic_scale=torch.ones(3), row_idx_type=1)
+    metadata = object()
+    strategy = DummyStrategyImpl(
+        prepare_result,
+        final_output=torch.full((3, 4), 4.0),
+    )
+    method = _make_method(compressed_moe_module, layer)
+    method.enable_agrs_finalize_metadata_overlap = True
+    method.prepare_finalize_metadata = MagicMock(return_value=metadata)
+    method.select_communication_strategy = lambda n: ("agrs", strategy)
+    method.apply_experts = MagicMock(return_value=torch.full((3, 4), 3.0))
+
+    output = method.apply(
+        layer=layer,
+        hidden_states=torch.randn(3, 4, dtype=torch.bfloat16),
+        router_logits=torch.randn(3, 2, dtype=torch.float32),
+        top_k=1,
+        renormalize=False,
+    )
+
+    method.prepare_finalize_metadata.assert_called_once()
+    assert method.prepare_finalize_metadata.call_args.args[0] is strategy
+    assert method.prepare_finalize_metadata.call_args.args[1] is layer
+    assert method.prepare_finalize_metadata.call_args.args[3] is prepare_result
+    assert strategy.received_finalize_metadata is metadata
+    assert torch.equal(output, torch.full((3, 4), 4.0))
+
+
+def test_apply_agrs_finalize_metadata_uses_strategy_prepare_without_stream(
+    compressed_moe_module,
+):
+    layer = MockMoELayer(use_ep=True)
+    layer.quant_config = object()
+    prepare_result = _make_prepare_result(dynamic_scale=torch.ones(3), row_idx_type=1)
+    metadata = object()
+    strategy = DummyFinalizeMetadataStrategy(
+        prepare_result,
+        final_output=torch.full((3, 4), 5.0),
+        finalize_metadata=metadata,
+    )
+    method = _make_method(compressed_moe_module, layer)
+    method.enable_agrs_finalize_metadata_overlap = True
+    method.finalize_metadata_stream = None
+    method.select_communication_strategy = lambda n: ("agrs", strategy)
+    method.apply_experts = MagicMock(return_value=torch.full((3, 4), 3.0))
+
+    output = method.apply(
+        layer=layer,
+        hidden_states=torch.randn(3, 4, dtype=torch.bfloat16),
+        router_logits=torch.randn(3, 2, dtype=torch.float32),
+        top_k=1,
+        renormalize=False,
+    )
+
+    assert strategy.prepare_finalize_metadata_args[0] is layer
+    assert strategy.prepare_finalize_metadata_args[2] is prepare_result
+    assert strategy.received_finalize_metadata is metadata
+    assert torch.equal(output, torch.full((3, 4), 5.0))
 
 
 def test_apply_multistream_with_shared_experts(compressed_moe_module, monkeypatch):

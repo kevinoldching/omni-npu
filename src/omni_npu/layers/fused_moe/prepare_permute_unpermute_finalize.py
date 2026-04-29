@@ -17,13 +17,12 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.logger import init_logger
 
-from omni_npu.v1.utils import on_ascend950
 from omni_npu.model_config.config_loader.loader import model_extra_config
-
+from omni_npu.v1.utils import on_ascend950
 
 logger = init_logger(__name__)
 
@@ -74,6 +73,12 @@ class AGRSFinalizeParams:
     w2_bias: Optional[torch.Tensor]
 
 
+@dataclass
+class AGRSFinalizeMetadata:
+    gathered_topk_weights: torch.Tensor
+    routing_scales: Optional[torch.Tensor] = None
+
+
 class FusedMoEPreparePermuteAndUnpermuteFinalize(ABC):
     def __init__(self, layer):
         self.num_experts = layer.global_num_experts
@@ -86,6 +91,14 @@ class FusedMoEPreparePermuteAndUnpermuteFinalize(ABC):
     ) -> PreparePermuteResult:
         raise NotImplementedError
 
+    def prepare_finalize_metadata(
+        self,
+        layer: torch.nn.Module,
+        topk_weights: torch.Tensor,
+        prepare_and_permute_result: PreparePermuteResult,
+    ):
+        return None
+
     @abstractmethod
     def unpermute_finalize(
         self,
@@ -94,6 +107,8 @@ class FusedMoEPreparePermuteAndUnpermuteFinalize(ABC):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         prepare_and_permute_result: PreparePermuteResult,
+        finalize_params=None,
+        finalize_metadata=None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
@@ -168,6 +183,8 @@ class All2AllPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         all2all_prepare_permute_result: All2AllPreparePermuteResult,
+        finalize_params=None,
+        finalize_metadata=None,
     ) -> torch.Tensor:
         gathered_idxs_unsort = all2all_prepare_permute_result.gathered_idxs_unsort
         expanded_x = all2all_prepare_permute_result.expanded_x
@@ -230,11 +247,11 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
             if self.is_a2_device and (not is_prefill or model_extra_config.operator_opt_config.prefill_grouped_matmul_finalize_routing):
                 row_idx_type = 1
             moe_quant_config = getattr(layer.quant_method, "moe_quant_config", None)
-            if moe_quant_config and moe_quant_config.use_hifloat8_w8a8:
+            if moe_quant_config and getattr(moe_quant_config, "use_hifloat8_w8a8", False):
                 x_scale = torch.ones((x.shape[0], ), dtype=torch.float32, device=x.device)
                 x_fp8 = torch_npu.npu_dtype_cast(x, torch_npu.hifloat8)
                 x_quant = x_fp8.view(dtype=torch.int8)
-            elif moe_quant_config and moe_quant_config.use_mxfp8_w8a8:
+            elif moe_quant_config and getattr(moe_quant_config, "use_mxfp8_w8a8", False):
                 # OCP MXFP8: E4M3 data + E8M0 block scale (one scale per 32 elements
                 # along the channel dim). Scale shape is (M, K // 32) uint8.
                 # x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
@@ -264,7 +281,8 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
                 row_idx_type=row_idx_type,
             )
         # TODO init routing will support mxfp8 scale at 0430
-        if layer.quant_method.moe_quant_config is not None and layer.quant_method.moe_quant_config.use_mxfp8_w8a8:
+        moe_quant_config = getattr(layer.quant_method, "moe_quant_config", None)
+        if moe_quant_config is not None and getattr(moe_quant_config, "use_mxfp8_w8a8", False):
             expanded_x, dynamic_scale = torch_npu.npu_dynamic_mx_quant(expanded_x, dst_type=torch.float8_e4m3fn)
         if layer.quant_config is not None:
             expanded_row_idx = torch.clamp(expanded_row_idx, min=0, max=expanded_row_idx.shape[0] - 1)
@@ -322,6 +340,28 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
             w2_bias=w2_bias,
         )
 
+    def prepare_finalize_metadata(
+        self,
+        layer: torch.nn.Module,
+        topk_weights: torch.Tensor,
+        agrs_prepare_permute_result: AGRSPreparePermuteResult,
+    ) -> AGRSFinalizeMetadata:
+        gathered_topk_weights = get_ep_group().all_gather(topk_weights, dim=0)
+        routing_scales = None
+        if layer.quant_config is not None and agrs_prepare_permute_result.row_idx_type != 1:
+            expert_range = agrs_prepare_permute_result.expert_range
+            gathered_topk_ids = agrs_prepare_permute_result.gathered_topk_ids
+            valid_mask = (gathered_topk_ids >= expert_range[0]) & (
+                gathered_topk_ids < expert_range[1]
+            )
+            routing_scales = (
+                gathered_topk_weights * valid_mask.to(gathered_topk_weights.dtype)
+            ).float()
+        return AGRSFinalizeMetadata(
+            gathered_topk_weights=gathered_topk_weights,
+            routing_scales=routing_scales,
+        )
+
     def unpermute_finalize(
         self,
         layer: torch.nn.Module,
@@ -330,14 +370,18 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
         topk_weights: torch.Tensor,
         agrs_prepare_permute_result: AGRSPreparePermuteResult,
         finalize_params: Optional[AGRSFinalizeParams] = None,
+        finalize_metadata: Optional[AGRSFinalizeMetadata] = None,
     ) -> torch.Tensor:
         expanded_row_idx = agrs_prepare_permute_result.expanded_row_idx
         gathered_topk_ids = agrs_prepare_permute_result.gathered_topk_ids
         row_idx_type = agrs_prepare_permute_result.row_idx_type
         expert_tokens = agrs_prepare_permute_result.expert_tokens
 
-        gathered_topk_weights = get_ep_group().all_gather(topk_weights, dim=0)
-
+        if finalize_metadata is None:
+            finalize_metadata = self.prepare_finalize_metadata(
+                layer, topk_weights, agrs_prepare_permute_result
+            )
+        gathered_topk_weights = finalize_metadata.gathered_topk_weights
         if layer.quant_config is not None:
             # TODO wjc: 1.hif8 gmmfr adaption 2. add share_experts_output.
             if row_idx_type == 1 and finalize_params is not None:
@@ -396,17 +440,21 @@ class AGRSPrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFinalize):
                     shared_input_offset=0
                 ).to(agrs_prepare_permute_result.dtype)
             else:
-                expert_range = agrs_prepare_permute_result.expert_range
-                valid_mask = (gathered_topk_ids >= expert_range[0]) & (
-                    gathered_topk_ids < expert_range[1]
-                )
-                gathered_topk_weights = gathered_topk_weights * valid_mask.to(gathered_topk_weights.dtype)
+                routing_scales = finalize_metadata.routing_scales
+                if routing_scales is None:
+                    expert_range = agrs_prepare_permute_result.expert_range
+                    valid_mask = (gathered_topk_ids >= expert_range[0]) & (
+                        gathered_topk_ids < expert_range[1]
+                    )
+                    routing_scales = (
+                        gathered_topk_weights * valid_mask.to(gathered_topk_weights.dtype)
+                    ).float()
                 y = torch_npu.npu_moe_finalize_routing(
                     hidden_states.float(),
                     skip1=None,
                     skip2=None,
                     bias=None,
-                    scales=gathered_topk_weights.float(),
+                    scales=routing_scales,
                     expanded_src_to_dst_row=expanded_row_idx,
                     export_for_source_row=gathered_topk_ids,
                     drop_pad_mode=2,
@@ -430,7 +478,7 @@ class DispatchCombinePrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFina
         super().__init__(layer)
         if on_ascend950():
             # TODO zhaoyi: fix get_hccl_comm_name error on A5
-            logger.warning_once("DispatchCombinePrepPmtAndUnpmtFinal's initialization is skipped due to get_hccl_comm_name error on Ascend950.")  
+            logger.warning_once("DispatchCombinePrepPmtAndUnpmtFinal's initialization is skipped due to get_hccl_comm_name error on Ascend950.")
         else:
             self.moe_all_to_all_group = get_ep_group().device_group
             self.moe_all_to_all_group_name = self.moe_all_to_all_group._get_backend(
@@ -483,6 +531,8 @@ class DispatchCombinePrepPmtAndUnpmtFinal(FusedMoEPreparePermuteAndUnpermuteFina
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         dispatch_combine_prepare_permute_result: DispatchCombinePreparePermuteResult,
+        finalize_params=None,
+        finalize_metadata=None,
     ) -> torch.Tensor:
         return torch_npu.npu_moe_distribute_combine_v2(
             expand_x=hidden_states,
@@ -521,11 +571,21 @@ class CommunicationStrategySelector:
             assert self.max_dispatch_combine_threshold <= 512, \
             f"{self.max_dispatch_combine_threshold=} should be no larger than 512 on A3 devices."
 
-        self.prepare_permute_and_unpermute_finalize_dict = {
-            "all2all": All2AllPrepPmtAndUnpmtFinal(moe),
-            "agrs": AGRSPrepPmtAndUnpmtFinal(moe),
-            "dispatch_combine": DispatchCombinePrepPmtAndUnpmtFinal(moe),
+        self.moe = moe
+        self.prepare_permute_and_unpermute_finalize_cls_dict = {
+            "all2all": All2AllPrepPmtAndUnpmtFinal,
+            "agrs": AGRSPrepPmtAndUnpmtFinal,
+            "dispatch_combine": DispatchCombinePrepPmtAndUnpmtFinal,
         }
+        self.prepare_permute_and_unpermute_finalize_dict = {}
+
+    def _get_strategy_impl(self, strategy: str):
+        strategy_impl = self.prepare_permute_and_unpermute_finalize_dict.get(strategy)
+        if strategy_impl is None:
+            strategy_impl_cls = self.prepare_permute_and_unpermute_finalize_cls_dict[strategy]
+            strategy_impl = strategy_impl_cls(self.moe)
+            self.prepare_permute_and_unpermute_finalize_dict[strategy] = strategy_impl
+        return strategy_impl
 
     def select_communication_strategy(self, num_tokens: int):
         forward_ctx = get_forward_context()
@@ -577,4 +637,4 @@ class CommunicationStrategySelector:
                 else:
                     strategy = "all2all"
 
-        return strategy, self.prepare_permute_and_unpermute_finalize_dict[strategy]
+        return strategy, self._get_strategy_impl(strategy)
