@@ -73,6 +73,9 @@ class NPUWorker(WorkerBase):
         assert current_platform.device_type == "npu"
         self.profiler = None
         current_platform.pre_register_and_update()
+        self.enable_prefill_profiler = (
+            os.environ.get('ENABLE_PREFILL_PROFILER', 'FALSE').lower() == 'true'
+            )
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         """Get KV connector metadata from this worker if available."""
@@ -258,10 +261,15 @@ class NPUWorker(WorkerBase):
         scheduler_output: "SchedulerOutput",  # type: ignore[name-defined]
     ) -> Optional[Union[ModelRunnerOutput, AsyncModelRunnerOutput]]:
         if envs.VLLM_TORCH_PROFILER_DIR and self._use_token_for_profile:
-            if not self.profile_already_start and scheduler_output.total_num_scheduled_tokens == self.profiler_token_threshold:
-                self.profiler.start()
-                self.profile_already_start = True
-                self.profile_step = 0
+            if not self.profile_already_start:
+                num_tokens = scheduler_output.total_num_scheduled_tokens
+                if (self.enable_prefill_profiler
+                        and num_tokens > self.profiler_token_threshold) or (num_tokens == self.profiler_token_threshold):
+                    # Prefill phase: only when ENABLE_PREFILL_PROFILER is set
+                    # Decode phase: always profile
+                    self.profiler.start()
+                    self.profile_already_start = True
+                    self.profile_step = 0
 
         output = self.model_runner.execute_model(scheduler_output)
         if envs.VLLM_TORCH_PROFILER_DIR and self._use_token_for_profile:
