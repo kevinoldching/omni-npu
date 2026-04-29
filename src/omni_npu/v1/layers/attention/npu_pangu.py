@@ -1218,6 +1218,10 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 rearrange_ratio,
             )
 
+        x, x_padded = torch.split(
+            x, [attn_metadata.num_actual_tokens, x.shape[0] - attn_metadata.num_actual_tokens], dim=0
+        )
+
         if not self.on_ascend950:
             x = torch.ops.vllm.npu_pangu_mome_conv(
                 x, layer.weight, kv_cache[kv_index],
@@ -1253,6 +1257,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
         if layer_norm is not None:
             x = layer_norm(x)
+        
+        x = torch.cat([x, x_padded], dim=0)
 
         return x
 
@@ -1735,16 +1741,9 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 enable_sequence_parallel=self.tp_size > 1 and self.all2all_backend != "naive", 
                 gather_tokens=True, 
             )
-        # Trim TP padding to keep only actual prefill tokens
-        k_nope, k_pe = torch.split(
-            kv[:num_prefill_tokens],
-            [self.kv_lora_rank, self.qk_rope_head_dim],
-            dim=-1,
-        )
 
         k_up_nope, k_pe, v_up = self._npu_kvrmsnorm_rope_cache(
-            k_nope,
-            k_pe,
+            kv[:num_prefill_tokens], 
             kv_cache,
             prefill_cos,
             prefill_sin,
