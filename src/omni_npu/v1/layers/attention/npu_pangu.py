@@ -2140,13 +2140,16 @@ class NPUPanguSparseAttention(torch.nn.Module):
     def _kv_down_mome(self, hidden_states, attn_metadata, mome_metadata):
         """KV stream: kv_a_proj → MOME on k_nope slice.
 
-        Non-Ascend950: relies on inplace=True mutation of kv[:, :kv_lora_rank]
-        being visible to AOT (mome_conv wrapper declares mutates_args=["x"]).
+        Non-Ascend950: use the specialized inplace wrapper that takes the
+        whole kv tensor (a leaf tensor, not a view) so AOT can declare
+        mutates_args=["kv"] without hitting view-input-mutation assert,
+        and the kvrmsnorm afterwards sees the post-MoME data — no cat.
+
         Ascend950: forward_decode/forward_prefill ignore inplace and return
-        a fresh tensor, so cat it back with k_pe to rebuild kv.
+        a fresh tensor, so cat the MoME output back with k_pe.
         """
         kv = self.kv_a_proj_with_mqa(hidden_states)
-        if self.use_mome:
+        if self.use_mome and attn_metadata is not None and mome_metadata is not None:
             if self.on_ascend950:
                 k_nope = self._apply_MOME(
                     kv[:, :self.kv_lora_rank],
@@ -2154,10 +2157,22 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 )
                 kv = torch.cat([k_nope, kv[:, self.kv_lora_rank:]], dim=-1)
             else:
-                self._apply_MOME(
-                    kv[:, :self.kv_lora_rank],
-                    self.compresskv_conv, 1, attn_metadata, mome_metadata,
-                    inplace=True,
+                conv_states = self.mome_attn.kv_cache[get_forward_context().virtual_engine][1]
+                kv = torch.ops.vllm.npu_pangu_kv_down_mome_inplace(
+                    kv,
+                    self.compresskv_conv.weight,
+                    conv_states,
+                    mome_metadata.query_start_loc,
+                    mome_metadata.cache_indices,
+                    mome_metadata.num_accepted_tokens,
+                    mome_metadata.num_computed_tokens,
+                    mome_metadata.block_idx_first_scheduled_token,
+                    mome_metadata.block_idx_last_scheduled_token,
+                    mome_metadata.block_idx_last_computed_token,
+                    mome_metadata.pad_slot_id,
+                    mome_metadata.max_query_len,
+                    mome_metadata.B_size,
+                    self.kv_lora_rank,
                 )
         return kv
 
@@ -2993,7 +3008,79 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_mome_conv",
     op_func=npu_pangu_mome_conv,
-    mutates_args=["x"],
+    mutates_args=[],
     fake_impl=npu_pangu_mome_conv_fake,
+    dispatch_key="PrivateUse1",
+)
+
+
+def npu_pangu_kv_down_mome_inplace(
+    kv: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    num_accepted_tokens: Optional[torch.Tensor],
+    num_computed_tokens: torch.Tensor,
+    block_idx_first_scheduled_token: Optional[torch.Tensor],
+    block_idx_last_scheduled_token: Optional[torch.Tensor],
+    initial_state_idx: Optional[torch.Tensor],
+    pad_slot_id: int,
+    max_query_len: int,
+    block_size: int,
+    kv_lora_rank: int,
+) -> torch.Tensor:
+    """Apply MoME conv inplace on kv[:, :kv_lora_rank], return whole kv.
+
+    Wrapper takes the WHOLE kv tensor (a leaf tensor, not a view) so
+    declaring mutates_args=["kv"] doesn't trigger AOT's view-input-mutation
+    assertion. Slice + inplace mutation happen inside the opaque op,
+    so the kvrmsnorm reading kv afterwards sees the post-MoME data.
+    """
+    torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
+        kv[:, :kv_lora_rank],
+        weight,
+        conv_states,
+        query_start_loc=query_start_loc,
+        cache_indices=cache_indices,
+        num_accepted_tokens=num_accepted_tokens,
+        num_computed_tokens=num_computed_tokens,
+        block_idx_first_scheduled_token=block_idx_first_scheduled_token,
+        block_idx_last_scheduled_token=block_idx_last_scheduled_token,
+        initial_state_idx=initial_state_idx,
+        pad_slot_id=pad_slot_id,
+        max_query_len=max_query_len,
+        residual_connection=1,
+        block_size=block_size,
+        conv_mode=1,
+        inplace=True,
+    )
+    return kv
+
+
+def npu_pangu_kv_down_mome_inplace_fake(
+    kv: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: Optional[torch.Tensor],
+    num_accepted_tokens: Optional[torch.Tensor],
+    num_computed_tokens: torch.Tensor,
+    block_idx_first_scheduled_token: Optional[torch.Tensor],
+    block_idx_last_scheduled_token: Optional[torch.Tensor],
+    initial_state_idx: Optional[torch.Tensor],
+    pad_slot_id: int,
+    max_query_len: int,
+    block_size: int,
+    kv_lora_rank: int,
+) -> torch.Tensor:
+    return kv
+
+
+direct_register_custom_op(
+    op_name="npu_pangu_kv_down_mome_inplace",
+    op_func=npu_pangu_kv_down_mome_inplace,
+    mutates_args=["kv"],
+    fake_impl=npu_pangu_kv_down_mome_inplace_fake,
     dispatch_key="PrivateUse1",
 )
