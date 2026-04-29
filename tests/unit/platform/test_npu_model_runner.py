@@ -13,6 +13,7 @@ from omni_npu.worker.npu_model_runner import (
     NPUModelRunner,
     switch_torch_device,
 )
+
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
@@ -129,9 +130,17 @@ class TestNPUModelRunner:
                 get_hidden_size=lambda: 1024,
                 get_inputs_embeds_size=lambda: 1024,
                 max_model_len=4096,
+                parallel_drafting=False,
+                uses_mrope=lambda : False,
+                uses_xdrope_dim=lambda :0,
             ),
             num_speculative_tokens=4,
             speculative_token_tree="[(0,), (1,), (2,), (3,)]",
+            uses_draft_model=lambda : False,
+            parallel_drafting=False,
+            use_local_argmax_reduction=False,
+            disable_padded_drafter_batch=False,
+            use_ngram_gpu=lambda : False,
         )
 
         # Mock EagleProposer to avoid actual initialization
@@ -264,8 +273,16 @@ class TestNPUModelRunner:
                 get_hidden_size=lambda: 1024,
                 get_inputs_embeds_size=lambda: 1024,
                 max_model_len=4096,
+                parallel_drafting=False,
+                uses_mrope=lambda: False,
+                uses_xdrope_dim=lambda: 0,
             ),
             speculative_token_tree="[(0,), (1,), (2,), (3,)]",
+            uses_draft_model=lambda: False,
+            parallel_drafting=False,
+            use_local_argmax_reduction=False,
+            disable_padded_drafter_batch=False,
+            use_ngram_gpu=lambda: False,
         )
 
         # initialize runner with new config
@@ -492,26 +509,6 @@ class TestNPUModelRunner:
         assert backend.reshape_kv_cache_called
         assert backend.head_size_v == 8
 
-    # @pytest.mark.skip(reason="Skipping test_load_model_with_gegraph due to mock conflicts")
-    def test_load_model_with_gegraph(self, monkeypatch):
-        """Test load_model with gegraph."""
-        # Create runner
-        runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
-
-        # Enable use_gegraph
-        runner.vllm_config.npu_compilation_config.use_gegraph = True
-
-        # Mock original_get_model
-        mock_model = MagicMock()
-        monkeypatch.setattr("vllm.model_executor.model_loader.get_model",
-                            lambda **kwargs: mock_model)
-
-        # Call load_model
-        runner.load_model(eep_scale_up=False)
-
-        # Verify model was set from original_get_model
-        assert runner.model == mock_model
-
     def test_load_model_with_aclgraph_wrapper_for_drafter(self, monkeypatch):
         """Test load_model with ACLGraphWrapper for drafter."""
         # _graph_params had been set in other case, reset it here.
@@ -520,11 +517,8 @@ class TestNPUModelRunner:
         # Create runner
         runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
 
-        # Disable use_gegraph
-        runner.vllm_config.npu_compilation_config.use_gegraph = False
-
         # Mock super().load_model
-        def mock_load_model(self, eep_scale_up):
+        def mock_load_model(self, load_dummy_weights):
             self.model = MagicMock()
         monkeypatch.setattr(GPUModelRunner, "load_model", mock_load_model)
 
@@ -544,35 +538,10 @@ class TestNPUModelRunner:
                             lambda *args, **kwargs: None)
 
         # Call load_model
-        runner.load_model(eep_scale_up=False)
+        runner.load_model(load_dummy_weights=False)
 
         # Verify drafter.model was wrapped with ACLGraphWrapper
         assert runner.drafter.model == mock_acl_graph_wrapper
-
-    def test_capture_model_with_gegraph(self, monkeypatch):
-        """Test capture_model with gegraph."""
-        # Create runner
-        runner = NPUModelRunner(self.vllm_cfg, self.npu_device)
-
-        # Enable use_gegraph
-        runner.vllm_config.npu_compilation_config.use_gegraph = True
-        runner.max_num_reqs = 8
-
-        # Mock _dummy_run and logger
-        mock_dummy_run = MagicMock()
-        monkeypatch.setattr(runner, "_dummy_run", mock_dummy_run)
-        monkeypatch.setattr("omni_npu.worker.npu_model_runner.logger.info",
-                            lambda *args, **kwargs: None)
-        monkeypatch.setattr("omni_npu.worker.npu_model_runner.logger.debug",
-                            lambda *args, **kwargs: None)
-
-        # Call capture_model
-        runner.capture_model()
-
-        # Verify _dummy_run was called with correct parameters
-        mock_dummy_run.assert_called_once_with(8,
-                                               force_attention=True,
-                                               uniform_decode=True)
 
     def test_model_forward_with_dummy_conv_context(self, monkeypatch):
         """Test model forward with dummy conv context."""
@@ -610,8 +579,6 @@ class TestNPUModelRunner:
                             "maybe_add_kv_sharing_layers_to_kv_cache_groups",
                             MagicMock())
         monkeypatch.setattr(runner, "initialize_attn_backend", MagicMock())
-        monkeypatch.setattr(runner, "_prepare_kernel_block_sizes",
-                            lambda config: [16])
         monkeypatch.setattr(runner, "initialize_metadata_builders",
                             MagicMock())
         monkeypatch.setattr(runner, "may_reinitialize_input_batch",
@@ -914,8 +881,8 @@ class TestNPUModelRunner:
         """
         super_called = {}
 
-        def mock_super_load_model(self, eep_scale_up=False):
-            super_called.setdefault("args", eep_scale_up)
+        def mock_super_load_model(self, load_dummy_weights=False):
+            super_called.setdefault("args", load_dummy_weights)
             # Don't actually call super, just record the call
             if not hasattr(self, "model"):
                 self.model = SimpleNamespace()
@@ -939,7 +906,7 @@ class TestNPUModelRunner:
         if hasattr(self.runner, "drafter"):
             delattr(self.runner, "drafter")
 
-        self.runner.load_model(eep_scale_up=False)
+        self.runner.load_model(load_dummy_weights=False)
         assert super_called.get("args") is False
 
         # Test line 161: drafter is EagleProposer branch
@@ -965,10 +932,18 @@ class TestNPUModelRunner:
             draft_model_config=SimpleNamespace(
                 get_hidden_size=lambda: 1024,
                 get_inputs_embeds_size=lambda: 1024,
+                parallel_drafting=False,
+                uses_mrope=lambda: False,
+                uses_xdrope_dim=lambda: 0,
             ),
             method="eagle",
             num_speculative_tokens=4,
             speculative_token_tree="[(0,), (1,), (2,), (3,)]",
+            uses_draft_model=lambda: False,
+            parallel_drafting=False,
+            use_local_argmax_reduction=False,
+            disable_padded_drafter_batch=False,
+            use_ngram_gpu=lambda: False,
         )
         self.runner.drafter = EagleProposer(
             vllm_config=self.runner.vllm_config,
@@ -981,7 +956,7 @@ class TestNPUModelRunner:
         assert isinstance(self.runner.drafter, EagleProposer)
 
         # Call load_model again to trigger line 161
-        self.runner.load_model(eep_scale_up=False)
+        self.runner.load_model(load_dummy_weights=False)
         assert prepare_called["called"] is True
 
     def test_load_model_calls_setup_prefetch_for_model(self, monkeypatch):
@@ -989,7 +964,7 @@ class TestNPUModelRunner:
         monkeypatch.setattr(
             GPUModelRunner,
             "load_model",
-            lambda self, eep_scale_up=False: None,
+            lambda self, load_dummy_weights=False: None,
         )
 
         self.runner.compilation_config = SimpleNamespace(
@@ -1013,7 +988,7 @@ class TestNPUModelRunner:
         if hasattr(self.runner, "drafter"):
             delattr(self.runner, "drafter")
 
-        self.runner.load_model(eep_scale_up=False)
+        self.runner.load_model(load_dummy_weights=False)
         assert seen == [inner]
 
     def test_load_model_with_cudagraph(self, monkeypatch):
@@ -1026,7 +1001,7 @@ class TestNPUModelRunner:
         monkeypatch.setattr(
             GPUModelRunner,
             "load_model",
-            lambda self, eep_scale_up=False: super_called.setdefault(
+            lambda self, load_dummy_weights=False: super_called.setdefault(
                 "called", True),
         )
 
@@ -1791,11 +1766,19 @@ class TestNPUModelRunner:
             draft_model_config=SimpleNamespace(
                 get_hidden_size=lambda: 1024,
                 get_inputs_embeds_size=lambda: 1024,
+                parallel_drafting=False,
+                uses_mrope=lambda: False,
+                uses_xdrope_dim=lambda: 0,
             ),
             method="eagle",
             num_speculative_tokens=4,
             speculative_token_tree=
             "[(0,), (1,), (2,), (3,)]",  # Simple tree structure for testing
+            uses_draft_model=lambda: False,
+            parallel_drafting=False,
+            use_local_argmax_reduction=False,
+            disable_padded_drafter_batch=False,
+            use_ngram_gpu=lambda: False,
         )
         self.runner.speculative_config = self.runner.vllm_config.speculative_config
 
@@ -1863,7 +1846,7 @@ class TestNPUModelRunner:
             # Call _dummy_run with activate_lora=True to trigger line 450
             hidden_states2, logits2 = self.runner._dummy_run(num_tokens=10,
                                                             skip_eplb=True,
-                                                            activate_lora=True)
+                                                            num_active_loras=1)
             assert hidden_states2 is not None
             assert logits2 is not None
 

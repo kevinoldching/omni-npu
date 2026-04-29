@@ -12,38 +12,6 @@ from omni_npu.logger import update_configure_vllm_root_logger
 update_configure_vllm_root_logger()
 logger = init_logger(__name__)
 
-class ConfigUpdater:
-    """Handles configuration validation and updates for the NPU platform."""
-
-    @classmethod
-    def update_vllm_config(cls, vllm_config: 'VllmConfig') -> None:
-        """Update the vLLM configuration for NPU compatibility.
-
-        Args:
-            vllm_config: The vLLM configuration to update.
-        """
-        from omni_npu.compilation.ge_compile_config import NPUCompilationConfig
-        vllm_config.npu_compilation_config = NPUCompilationConfig()
-        import os
-        vllm_config.npu_compilation_config.use_gegraph = os.getenv("TORCH_COMPILE_GE", "False").lower() == "true"
-        cls._handle_graph_mode(vllm_config)
-
-        additional_config = vllm_config.additional_config
-        if additional_config:
-            graph_model_compile_config = additional_config.get("graph_model_compile_config", None)
-            if graph_model_compile_config is not None:
-                vllm_config.npu_compilation_config.build_from_cli(graph_model_compile_config, vllm_config)
-                logger.debug(f"Graph model compile config: {graph_model_compile_config}")
-
-    @staticmethod
-    def _handle_graph_mode(vllm_config: 'VllmConfig') -> None:
-        """Handle graph mode configuration for NPU."""
-        from vllm.utils.torch_utils import supports_dynamo
-        if not supports_dynamo():
-            logger.warning("Graph mode unsupported due to low torch version. Disabling.")
-            vllm_config.npu_compilation_config.use_gegraph = False
-
-
 class NPUPlatform(Platform):
     try:
         # In case vllm already defined HUAWEI_NPU platform
@@ -57,6 +25,10 @@ class NPUPlatform(Platform):
     ray_device_key: str = "NPU"
     dist_backend: str = "hccl"
     device_control_env_var: str = "ASCEND_RT_VISIBLE_DEVICES"
+    ray_noset_device_env_vars: list[str] = [
+        "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES",
+    ]
+    simple_compile_backend = "eager"
 
     def __init__(self):
         """Initialize the NPU platform and configure environment."""
@@ -89,16 +61,13 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_current_memory_usage(cls, device: Optional[torch.types.Device] = None) -> float:
+        torch.npu.empty_cache()
         torch.npu.reset_peak_memory_stats(device)
         return torch.npu.max_memory_allocated(device)
 
     @classmethod
     def device_count(cls) -> int:
         return torch.npu.device_count()
-
-    @classmethod
-    def mem_get_info(cls) -> tuple[int, int]:
-        return torch.npu.mem_get_info()
 
     def is_cuda_alike(self) -> bool:
         """Stateless version of [torch.cuda.is_available][]."""
@@ -128,10 +97,11 @@ class NPUPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:  # type: ignore[name-defined]
-        ConfigUpdater.update_vllm_config(vllm_config)
         # Minimal defaults to match vLLM expectations.
         parallel_config = vllm_config.parallel_config
-        parallel_config.worker_cls = "omni_npu.worker.npu_worker.NPUWorker"
+
+        if parallel_config.worker_cls == "auto":
+            parallel_config.worker_cls = "omni_npu.worker.npu_worker.NPUWorker"
 
         cache_config = vllm_config.cache_config
         if cache_config and cache_config.block_size is None:
@@ -163,6 +133,7 @@ class NPUPlatform(Platform):
         cls,
         selected_backend,
         attn_selector_config,
+        num_heads: int | None = None,
     ) -> str:
         if attn_selector_config.use_mla:
             if attn_selector_config.use_sparse:
@@ -171,10 +142,6 @@ class NPUPlatform(Platform):
                 return "omni_npu.attention.backends.mla.NPUMLABackend"
         else:
             return "omni_npu.attention.backends.attention.NPUAttentionBackend"
-
-    @property
-    def simple_compile_backend(self):
-        return "eager"
 
     @classmethod
     def support_static_graph_mode(cls) -> bool:

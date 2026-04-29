@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Union
 
+import numpy as np
 import torch
 from torch import nn
 from transformers import BatchFeature, DeepseekV3Config
@@ -50,7 +51,7 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
 )
-from vllm.multimodal.profiling import BaseDummyInputsBuilder
+from vllm.multimodal.processing.dummy_inputs import BaseDummyInputsBuilder
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processor import cached_get_image_processor
@@ -221,6 +222,13 @@ class KimiK25Config(PretrainedConfig):
 
 class KimiK25DataParser(MultiModalDataParser):
     """Extends vLLM's data parser to support the vision_chunk modality."""
+
+    def _is_empty(self, data: object) -> bool:
+        if isinstance(data, list):
+            return len(data) == 0
+        if isinstance(data, (np.ndarray, torch.Tensor)):
+            return data.size == 0
+        return False
 
     def _parse_vision_chunk_data(self, data):
         if data is None:

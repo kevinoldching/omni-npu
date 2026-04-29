@@ -22,9 +22,9 @@ from vllm.forward_context import get_forward_context
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
-from vllm.v1.attention.backends.mla.common import (
+from vllm.v1.attention.backend import MLAAttentionImpl
+from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBackend,
-    MLACommonBaseImpl,
     MLACommonDecodeMetadata,
     MLACommonMetadata,
     MLACommonMetadataBuilder,
@@ -264,7 +264,7 @@ class NPUMLAMetadataBuilder(MLACommonMetadataBuilder[NPUMLAMetadata]):
         return offset + (token_pos // dcp) + (token_pos % dcp * local_cu_lens[-1])
 
 
-class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
+class NPUMLAImpl(MLAAttentionImpl[NPUMLAMetadata]):
     can_return_lse_for_decode: bool = True
     SHARE_MASK_TRIL_SPARSE = None
     MAX_WINDOW_SIZE = 2**31 - 1
@@ -275,27 +275,48 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
         head_size: int,
         scale: float,
         num_kv_heads: int,
-        alibi_slopes: Optional[list[float]],
-        sliding_window: Optional[int],
+        alibi_slopes: list[float] | None,
+        sliding_window: float | None,
         kv_cache_dtype: str,
-        logits_soft_cap: Optional[float],
+        logits_soft_cap: float | None,
         attn_type: str,
-        kv_sharing_target_layer_name: Optional[str],
+        kv_sharing_target_layer_name: str | None,
         # MLA Specific Arguments
-        **mla_args,
+        q_lora_rank: int | None,
+        kv_lora_rank: int,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        qk_head_dim: int,
+        v_head_dim: int,
+        kv_b_proj,
+        indexer: object | None = None,
+        q_pad_num_heads: int | None = None,
     ) -> None:
-        super().__init__(
-            num_heads,
-            head_size,
-            scale,
-            num_kv_heads,
-            alibi_slopes,
-            sliding_window,
-            kv_cache_dtype,
-            logits_soft_cap,
-            attn_type,
-            kv_sharing_target_layer_name,
-            **mla_args,
+        if kv_sharing_target_layer_name is not None:
+            raise NotImplementedError("KV sharing is not supported for MLA")
+
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.scale = float(scale)
+        self.kv_cache_dtype = kv_cache_dtype
+
+        self.q_lora_rank = q_lora_rank
+        self.kv_lora_rank = kv_lora_rank
+        self.qk_nope_head_dim = qk_nope_head_dim
+        self.qk_rope_head_dim = qk_rope_head_dim
+        self.qk_head_dim = qk_head_dim
+        self.v_head_dim = v_head_dim
+        self.kv_b_proj = kv_b_proj
+        self.indexer = indexer
+        self.q_pad_num_head =q_pad_num_heads
+        self.supports_quant_query_input = True
+
+        self._use_flashinfer_concat_mla_k = False
+
+        self.dcp_world_size: int = -1
+
+        self.cp_kv_cache_interleave_size: int = (
+            get_current_vllm_config().parallel_config.cp_kv_cache_interleave_size
         )
 
         self.chunked_prefill_workspace_size = (
@@ -326,6 +347,20 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
 
         self.ensure_decode_attn_mask()
 
+        self.get_w_uk_t_func = None
+
+    @property
+    def W_UK_T(self) -> torch.Tensor:
+        # MLACommonImpl no longer loads weights directly, so it cannot obtain attribute
+        # W_UK_T and requires it to be passed in.
+        if self.get_w_uk_t_func is None:
+            raise RuntimeError("Cannot get W_UK_T before set!")
+        return self.get_w_uk_t_func()
+
+    @W_UK_T.setter
+    def W_UK_T(self, value: torch.Tensor):
+        self.get_w_uk_t_func = lambda: value
+
     @classmethod
     def ensure_decode_attn_mask(cls) -> None:
         if cls.SHARE_MASK_TRIL_SPARSE is None:
@@ -337,14 +372,6 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
         self.sink_k_pe = sink_k_pe.unsqueeze(1)
         self.sink_compressed_kv = sink_compressed_kv
         self.sink_len = sink_compressed_kv.shape[0]
-
-    def _v_up_proj(self, x: torch.Tensor):
-        x = x.view(self.num_heads, -1, self.kv_lora_rank)
-
-        # Multiply (N, B, L) x (N, L, V) -> (N, B, V)
-        out2 = torch.bmm(x, self.W_UV)
-        out_new = out2.transpose(0, 1).contiguous().view(-1, self.num_heads * self.v_head_dim)
-        return out_new
 
     def _compute_prefill_context_dcp(
         self,
@@ -480,109 +507,6 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
                 output_lse = output_lse_tmp
 
         return output, output_lse
-
-    def _forward_prefill(
-        self,
-        q: torch.Tensor,
-        kv_c_normed: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_cache: Tuple[torch.Tensor, torch.Tensor],
-        attn_metadata: NPUMLAMetadata,
-        k_scale: torch.Tensor,
-    ) -> torch.Tensor:
-        assert attn_metadata.prefill is not None
-
-        has_context = attn_metadata.prefill.chunked_context is not None
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        tnd_cumlens = attn_metadata.prefill.query_start_loc_list[1:]
-
-        if self.sink_len > 0:
-            q_nope = q_nope.transpose(0, 1)
-            ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
-            query_heads = 1 << (self.num_heads - 1).bit_length()
-            pad_len = query_heads - self.num_heads
-            if pad_len > 0:
-                ql_nope_pad = ql_nope.new_empty(
-                    (ql_nope.shape[0], pad_len, ql_nope.shape[-1])
-                )
-                ql_nope = torch.cat([ql_nope, ql_nope_pad], dim=1)
-                q_pe_pad = q_pe.new_empty((q_pe.shape[0], pad_len, q_pe.shape[-1]))
-                q_pe = torch.cat([q_pe, q_pe_pad], dim=1)
-
-            if self.sliding_window is not None:
-                window_size = self.sliding_window - 1
-            else:
-                window_size = NPUMLAImpl.MAX_WINDOW_SIZE
-
-            o = torch.ops.custom.npu_fused_infer_attention_sink(
-                query=ql_nope,
-                key=kv_cache[0],
-                value=kv_cache[0],
-                query_rope=q_pe,
-                key_rope=kv_cache[1],
-                num_query_heads=query_heads,
-                num_key_value_heads=1,
-                input_layout="TND",
-                softmax_scale=self.scale,
-                block_table=attn_metadata.prefill.block_table,
-                block_size=128,
-                actual_seq_qlen=attn_metadata.prefill.query_cumlens,
-                actual_seq_kvlen=attn_metadata.prefill.seq_lens,
-                atten_mask=NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,
-                sparse_mode=4,
-                sink_number=self.sink_len,
-                pre_tokens=window_size,
-                next_tokens=0,
-            )[0].transpose(0, 1).contiguous()
-            return self._v_up_proj(o[: self.num_heads])
-
-        kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-        )
-        k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        output, output_lse = torch.ops.npu.npu_fused_infer_attention_score(
-            q_nope,
-            k_nope,
-            v,
-            query_rope=q_pe,
-            key_rope=k_pe.view(-1, 1, self.qk_rope_head_dim).repeat(1, self.num_heads, 1),
-            num_heads=self.num_heads,
-            num_key_value_heads=self.num_heads,
-            input_layout="TND",
-            atten_mask=NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,
-            sparse_mode=3,
-            actual_seq_lengths=tnd_cumlens,
-            actual_seq_lengths_kv=tnd_cumlens,
-            scale=self.scale,
-            next_tokens=0,
-            softmax_lse_flag=has_context,
-        )
-
-        if has_context:
-            if self.dcp_world_size > 1:
-                context_output, context_lse = self._compute_prefill_context_dcp(
-                    q_nope, q_pe, kv_cache, attn_metadata,
-                ) # DCP not support scaled kvcache now
-            else:
-                context_output, context_lse = self._compute_prefill_context(
-                    q_nope=q_nope,
-                    q_pe=q_pe,
-                    kv_c_cache=kv_cache[0],
-                    k_pe_cache=kv_cache[1],
-                    attn_metadata=attn_metadata,
-                    k_scale=k_scale,
-                )
-            merged_output = torch.empty_like(output, dtype=torch.float32)
-            ops.merge_attn_states(
-                output=merged_output,
-                prefix_output=context_output,
-                prefix_lse=context_lse,
-                suffix_output=output,
-                suffix_lse=output_lse,
-            )
-            output = merged_output
-
-        return output.to(torch.bfloat16).flatten(start_dim=-2)
 
     def _forward_decode_dcp(
         self,
@@ -777,127 +701,194 @@ class NPUMLAImpl(MLACommonBaseImpl[NPUMLAMetadata]):
 
         return o
 
-    def forward(
+    def do_kv_cache_update(
         self,
-        layer: AttentionLayer,
-        q: torch.Tensor,
-        k_c_normed: torch.Tensor,  # key in unified attn
-        k_pe: torch.Tensor,  # value in unified attn
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
         kv_cache: Tuple[torch.Tensor, torch.Tensor],
-        attn_metadata: NPUMLAMetadata,
-        output: Optional[torch.Tensor] = None,
-        output_scale: Optional[torch.Tensor] = None,
-        output_block_scale: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        assert output is not None, "Output tensor must be provided."
+        slot_mapping: torch.Tensor,
+        kv_cache_dtype: str,
+        k_scale: torch.Tensor,
+    ) -> None:
+        """Update KV cache with NPU-specific scatter operation.
 
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError(
-                "fused output quantization is not yet supported for NPUMLAImpl"
-            )
+        Args:
+            kv_c_normed: Compressed KV tensor
+            k_pe: Position encoding tensor
+            kv_cache: Tuple of (kv_c_cache, k_pe_cache) - separated for NPU
+            slot_mapping: Slot mapping for cache update
+            kv_cache_dtype: Data type of KV cache
+            k_scale: Scale for quantization (not used in NPU implementation)
+        """
+        if kv_cache[0].numel() == 0 or kv_cache[1].numel() == 0:
+            return
 
-        if attn_metadata is None:
-            # During the profile run try to simulate to worse case output size
-            # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-            # since this can be large
-            _ = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size,
-                    self.num_heads,
-                    self.qk_nope_head_dim + self.v_head_dim,
-                ),
-                device=k_c_normed.device,
-                dtype=k_c_normed.dtype,
-            )
+        # NPU-specific: use torch_npu.npu_scatter_nd_update_
+        def store_kv(cache: torch.Tensor, kv: torch.Tensor):
+            cache_flat = cache.flatten(end_dim=-2)
+            slots = slot_mapping.view(-1, 1)
+            torch_npu.npu_scatter_nd_update_(cache_flat, slots, kv)
 
-            # The zero fill is required when used with DP + EP
-            # to ensure all ranks within a DP group compute the
-            # same expert outputs.
-            return output.fill_(0)
-
-        num_actual_toks = attn_metadata.num_actual_tokens
-        assert isinstance(kv_cache, (list, tuple)), f"{type(kv_cache)=}."
-        assert len(kv_cache) == 2, f"{len(kv_cache)=}."
-        k_nope, k_rope = kv_cache
-        assert isinstance(k_nope, torch.Tensor) and isinstance(k_rope, torch.Tensor), \
-            f"{type(k_nope)=}, {type(k_rope)=}."
-        assert k_nope.numel() > 0 and k_rope.numel() > 0, \
-            f"{k_nope.shape=}, {k_rope.shape=}"
-
-        # Inputs and outputs may be padded for CUDA graphs
-        output_padded = output
-        # logger.debug(f"<<< {output.shape=}, {q.shape=}, {k_c_normed.shape=}, {k_pe.shape=}")
-        assert (
-            attn_metadata.num_decodes is not None
-            and attn_metadata.num_prefills is not None
-            and attn_metadata.num_decode_tokens is not None
-        )
-
-        has_decode = attn_metadata.num_decodes > 0
-        has_prefill = attn_metadata.num_prefills > 0
-        num_decode_tokens = attn_metadata.num_decode_tokens
-
-        decode_q = q[:num_decode_tokens]
-
-        def store_kv(cache, kv):
-            if self.dcp_world_size == 1:
-                slots = attn_metadata.slot_mapping
-            else:
-                # TODO: DCP not yet support graph mode
-                slots = attn_metadata.dcp_local_slots
-                kv = kv[attn_metadata.dcp_local_kv_idx]
-            cache = cache.flatten(end_dim=-2)
-            slots = slots.view(-1, 1)
-            torch_npu.npu_scatter_nd_update_(cache, slots, kv)
-
-        # write the latent and rope to kv cache
-        store_kv(kv_cache[0], k_c_normed)
+        # Store kv_c_normed to kv_cache[0], k_pe to kv_cache[1]
+        store_kv(kv_cache[0], kv_c_normed)
         store_kv(kv_cache[1], k_pe.squeeze(1))
 
-        if has_prefill:
-            output = output[:num_actual_toks, ...]
-            q = q[:num_actual_toks, ...]
-            k_c_normed = k_c_normed[:num_actual_toks, ...]
-            k_pe = k_pe[:num_actual_toks, ...]
-            prefill_q = q[num_decode_tokens:]
-            prefill_k_pe = k_pe[num_decode_tokens:]
-            prefill_k_c_normed = k_c_normed[num_decode_tokens:]
-            output[num_decode_tokens:] = self._forward_prefill(
-                prefill_q,
-                prefill_k_c_normed,
-                prefill_k_pe,
-                kv_cache,
-                attn_metadata,
-                layer._k_scale,
-            )
-        if has_decode:
-            assert attn_metadata.decode is not None
-            decode_q_nope, decode_q_pe = decode_q.split(
-                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-            )
-            # Convert from (B, N, P) to (N, B, P)
-            decode_q_nope = decode_q_nope.transpose(0, 1)
-            N, B, P = decode_q_nope.shape
-            _, _, L = self.W_UK_T.shape
-            # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
-            decode_ql_nope = torch.bmm(decode_q_nope, self.W_UK_T)
-            # Convert from (N, B, L) to (B, N, L)
-            decode_ql_nope = decode_ql_nope.transpose(0, 1)
+    def forward_mha(
+        self,
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: Tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: "NPUMLAMetadata",
+        k_scale: torch.Tensor,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """MHA-style prefill forward pass.
 
-            # call decode attn
-            if self.dcp_world_size == 1:
-                attn_out = self._forward_decode(
-                    decode_ql_nope, decode_q_pe, kv_cache, attn_metadata, layer
+        Args:
+            q: Query tensor
+            kv_c_normed: Compressed KV tensor
+            k_pe: Position encoding tensor
+            kv_cache: Tuple of (kv_c_cache, k_pe_cache) - separated for NPU
+            attn_metadata: Attention metadata
+            k_scale: Scale for quantization
+
+        Returns:
+            Output tensor to write results
+        """
+        assert attn_metadata.prefill is not None
+
+        has_context = attn_metadata.prefill.chunked_context is not None
+        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        tnd_cumlens = attn_metadata.prefill.query_start_loc_list[1:]
+
+        if self.sink_len > 0:
+            q_nope = q_nope.transpose(0, 1)
+            ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
+            query_heads = 1 << (self.num_heads - 1).bit_length()
+            pad_len = query_heads - self.num_heads
+            if pad_len > 0:
+                ql_nope_pad = ql_nope.new_empty(
+                    (ql_nope.shape[0], pad_len, ql_nope.shape[-1])
                 )
+                ql_nope = torch.cat([ql_nope, ql_nope_pad], dim=1)
+                q_pe_pad = q_pe.new_empty((q_pe.shape[0], pad_len, q_pe.shape[-1]))
+                q_pe = torch.cat([q_pe, q_pe_pad], dim=1)
+
+            if self.sliding_window is not None:
+                window_size = self.sliding_window - 1
             else:
-                attn_out = self._forward_decode_dcp(
-                    decode_ql_nope, decode_q_pe, kv_cache, attn_metadata, layer
-                )
+                window_size = NPUMLAImpl.MAX_WINDOW_SIZE
 
-            # v_up projection
-            out_proj = self._v_up_proj(attn_out)
-            output[:out_proj.shape[0]].copy_(out_proj)
-        return output_padded
+            o = torch.ops.custom.npu_fused_infer_attention_sink(
+                query=ql_nope,
+                key=kv_cache[0],
+                value=kv_cache[0],
+                query_rope=q_pe,
+                key_rope=kv_cache[1],
+                num_query_heads=query_heads,
+                num_key_value_heads=1,
+                input_layout="TND",
+                softmax_scale=self.scale,
+                block_table=attn_metadata.prefill.block_table,
+                block_size=128,
+                actual_seq_qlen=attn_metadata.prefill.query_cumlens,
+                actual_seq_kvlen=attn_metadata.prefill.seq_lens,
+                atten_mask=NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,
+                sparse_mode=4,
+                sink_number=self.sink_len,
+                pre_tokens=window_size,
+                next_tokens=0,
+            )[0].transpose(0, 1).contiguous()
+            return self._v_up_proj(o[: self.num_heads])
+
+        kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
+            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
+        )
+        k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+        output, output_lse = torch.ops.npu.npu_fused_infer_attention_score(
+            q_nope,
+            k_nope,
+            v,
+            query_rope=q_pe,
+            key_rope=k_pe.view(-1, 1, self.qk_rope_head_dim).repeat(1, self.num_heads, 1),
+            num_heads=self.num_heads,
+            num_key_value_heads=self.num_heads,
+            input_layout="TND",
+            atten_mask=NPUMLAImpl.SHARE_MASK_TRIL_SPARSE,
+            sparse_mode=3,
+            actual_seq_lengths=tnd_cumlens,
+            actual_seq_lengths_kv=tnd_cumlens,
+            scale=self.scale,
+            next_tokens=0,
+            softmax_lse_flag=has_context,
+        )
+
+        if has_context:
+            if self.dcp_world_size > 1:
+                context_output, context_lse = self._compute_prefill_context_dcp(
+                    q_nope, q_pe, kv_cache, attn_metadata,
+                ) # DCP not support scaled kvcache now
+            else:
+                context_output, context_lse = self._compute_prefill_context(
+                    q_nope=q_nope,
+                    q_pe=q_pe,
+                    kv_c_cache=kv_cache[0],
+                    k_pe_cache=kv_cache[1],
+                    attn_metadata=attn_metadata,
+                    k_scale=k_scale,
+                )
+            merged_output = torch.empty_like(output, dtype=torch.float32)
+            ops.merge_attn_states(
+                output=merged_output,
+                prefix_output=context_output,
+                prefix_lse=context_lse,
+                suffix_output=output,
+                suffix_lse=output_lse,
+            )
+            output = merged_output
+
+        prefill_output = output.to(torch.bfloat16).flatten(start_dim=-2)
+
+        return prefill_output
+
+    def forward_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: Tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: "NPUMLAMetadata",
+        layer: AttentionLayer,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """MQA-style decode forward pass for vLLM 0.17.0+.
+
+        This method wraps _forward_decode() to adapt to vLLM 0.17.0 API.
+
+        Args:
+            q: Either a single tensor or tuple of (ql_nope, q_pe)
+            kv_cache: Tuple of (kv_c_cache, k_pe_cache) - separated for NPU
+            attn_metadata: Attention metadata
+            layer: Attention layer
+
+        Returns:
+            Tuple of (output tensor, lse or None)
+        """
+        # q is expected to be (ql_nope, q_pe) tuple from patched forward_impl
+        if not isinstance(q, tuple):
+            raise TypeError("q must be a tuple of tensors!")
+
+        decode_ql_nope, decode_q_pe = q
+
+        # Call decode attention
+        if self.dcp_world_size == 1:
+            attn_out = self._forward_decode(
+                decode_ql_nope, decode_q_pe, kv_cache, attn_metadata, layer
+            )
+        else:
+            attn_out = self._forward_decode_dcp(
+                decode_ql_nope, decode_q_pe, kv_cache, attn_metadata, layer
+            )
+
+        return attn_out, None
 
     @staticmethod
     def _insert_tensor_by_start_loc(

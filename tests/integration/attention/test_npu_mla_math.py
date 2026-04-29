@@ -118,6 +118,7 @@ class DummyCompilationConfig:
 
 class DummyParallelConfig:
     pipeline_parallel_size = 1
+    cp_kv_cache_interleave_size: int = 1
 
 
 class DummySchedulerConfig:
@@ -415,10 +416,6 @@ def _build_module(
     # - tensor parallel helpers (so TP group init is not required in unit tests)
     dummy_config = DummyVllmConfig()
     monkeypatch.setattr(
-        "vllm.attention.layer.get_current_vllm_config",
-        lambda: dummy_config,
-    )
-    monkeypatch.setattr(
         "vllm.config.get_current_vllm_config",
         lambda: dummy_config,
     )
@@ -456,7 +453,7 @@ def _build_module(
         lambda: ctx,
     )
     monkeypatch.setattr(
-        "vllm.attention.layer.get_forward_context",
+        "vllm.forward_context.get_forward_context",
         lambda: ctx,
     )
 

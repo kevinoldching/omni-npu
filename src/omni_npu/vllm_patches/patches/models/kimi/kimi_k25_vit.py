@@ -112,7 +112,7 @@ def is_vit_use_data_parallel() -> bool:
 # ── MMEncoderAttention ─────────────────────────────────────────────────────
 
 
-@CustomOp.register("mm_encoder_attn")
+@CustomOp.register_oot(name="mm_encoder_attn")
 class MMEncoderAttention(CustomOp):
     """Multi-headed attention without any cache, used for multimodal encoder."""
 

@@ -49,7 +49,6 @@ def create_vllm_config(
     cache_config = CacheConfig(
         block_size=block_size,
         gpu_memory_utilization=0.9,
-        swap_space=0,
         cache_dtype="auto",
         enable_prefix_caching=True,
     )
@@ -65,6 +64,7 @@ def create_vllm_config(
         device_config=DeviceConfig("cpu"),
     )
     vllm_config.model_config = model_config
+    vllm_config.speculative_config = None
     return vllm_config
 
 def create_scheduler(
@@ -101,7 +101,7 @@ def create_scheduler(
 _request_count = count(1)
 def create_request(
     request_id: int | None = None,
-    num_tokens: int = 10,
+    num_tokens: int = 16,
     common_prefix_len=0,
     max_tokens: int = 16,
     do_remote_decode: bool = False,
@@ -137,13 +137,20 @@ def create_request(
     suffix = [i * request_id for i in range(num_tokens - common_prefix_len)]
     prompt_token_ids = common_prefix + suffix
 
+    # calc required number of block
+    num_blocks = (num_tokens + block_size -1) // block_size
+
+    # return enough block hashes
+    def mock_block_hasher(req: Request) -> list:
+        return [f"hash_[{i}]".encode() for i in range(num_blocks)]
+
     req = Request(
         request_id=f"id-{request_id}",
         prompt_token_ids=prompt_token_ids,
         sampling_params=sampling_params,
         pooling_params=None,
         mm_features=None,
-        eos_token_id=None
+        block_hasher=mock_block_hasher
     )
     req.kv_transfer_params = kv_transfer_params
     return req

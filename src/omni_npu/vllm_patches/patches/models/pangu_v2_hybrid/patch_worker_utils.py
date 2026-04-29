@@ -11,7 +11,7 @@ from collections import defaultdict
 import torch
 
 from vllm.v1.worker import utils as worker_utils
-from vllm.attention.layer import Attention
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.models.utils import extract_layer_index
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 

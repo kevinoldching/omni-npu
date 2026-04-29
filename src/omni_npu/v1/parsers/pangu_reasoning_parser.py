@@ -4,7 +4,7 @@
 
 from collections.abc import Sequence
 from vllm.reasoning.deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParser
-from vllm.entrypoints.openai.protocol import DeltaMessage
+from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 from vllm.tokenizers import TokenizerLike
 
 

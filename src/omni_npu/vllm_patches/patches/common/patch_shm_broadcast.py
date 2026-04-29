@@ -8,7 +8,7 @@ from threading import Event
 from vllm.distributed.device_communicators.shm_broadcast import (
     VLLM_RINGBUFFER_WARNING_INTERVAL,
     logger,
-    long_wait_time_msg,
+    LONG_WAIT_TIME_LOG_MSG,
 )
 from vllm.distributed.device_communicators import shm_broadcast
 from vllm.distributed.device_communicators.shm_broadcast import memory_fence
@@ -51,7 +51,7 @@ class ShmBroadcastMessageQueuePatch(VLLMPatch):
                     # if we wait for a long time, log a message
                     if elapsed > VLLM_RINGBUFFER_WARNING_INTERVAL * n_warning:
                         logger.info(
-                            long_wait_time_msg(VLLM_RINGBUFFER_WARNING_INTERVAL)
+                            LONG_WAIT_TIME_LOG_MSG, VLLM_RINGBUFFER_WARNING_INTERVAL
                         )
                         n_warning += 1
 

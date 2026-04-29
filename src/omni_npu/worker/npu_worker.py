@@ -70,6 +70,7 @@ class NPUWorker(WorkerBase):
         assert device_config.device_type == "npu"
         assert current_platform.device_type == "npu"
         self.profiler = None
+        self.profiler_config = vllm_config.profiler_config
         current_platform.pre_register_and_update()
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
@@ -196,13 +197,6 @@ class NPUWorker(WorkerBase):
             else:
                 self.model_runner.initialize_kv_cache(kv_cache_config)
 
-
-    def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
-        # NOP: KV caches are fully initialized in initialize_from_config.
-        # vLLM calls this with (num_gpu_blocks, num_cpu_blocks);
-        # for NPU we don't need additional allocation here.
-        return None
-
     def profile(self, is_start: bool = True):
         if self.profiler is None:
             raise RuntimeError("Profiler is not enabled.")
@@ -214,10 +208,11 @@ class NPUWorker(WorkerBase):
         else:
             self.profiler.stop()
 
-    def compile_or_warm_up_model(self) -> None:
+    def compile_or_warm_up_model(self) -> float:
         if not self.model_config.enforce_eager:
             self.model_runner.capture_model()
         set_random_seed(self.model_config.seed)
+        return self.compilation_config.compilation_time
 
     def get_model(self):
         return self.model_runner.get_model()
@@ -263,14 +258,14 @@ class NPUWorker(WorkerBase):
         self,
         scheduler_output: "SchedulerOutput",  # type: ignore[name-defined]
     ) -> Optional[Union[ModelRunnerOutput, AsyncModelRunnerOutput]]:
-        if envs.VLLM_TORCH_PROFILER_DIR and self._use_token_for_profile:
+        if self.profiler_config.torch_profiler_dir and self._use_token_for_profile:
             if not self.profile_already_start and scheduler_output.total_num_scheduled_tokens == self.profiler_token_threshold:
                 self.profiler.start()
                 self.profile_already_start = True
                 self.profile_step = 0
 
         output = self.model_runner.execute_model(scheduler_output)
-        if envs.VLLM_TORCH_PROFILER_DIR and self._use_token_for_profile:
+        if self.profiler_config.torch_profiler_dir and self._use_token_for_profile:
             if self.profile_already_start and not self.profile_finished:
                 self.profile_step += 1
             if not self.profile_finished and self.profile_step > self.profiler_stop_step:
@@ -279,8 +274,8 @@ class NPUWorker(WorkerBase):
         return output
 
     def _init_profiler(self):
-        # Torch profiler. Enabled and configured through env vars:
-        # VLLM_TORCH_PROFILER_DIR=/path/to/save/trace
+        # Torch profiler. Enabled through profiler_config and configured through env vars:
+        # self.profiler_config.torch_profiler_dir=/path/to/save/trace
         # PROFILER_TOKEN_THRESHOLD=1
         # PROFILER_STOP_STEP=5
         self.profile_already_start = False
@@ -288,10 +283,10 @@ class NPUWorker(WorkerBase):
         self.profile_finished = False
         self._use_token_for_profile = os.getenv("PROFILER_TOKEN_THRESHOLD") is not None
 
-        if envs.VLLM_TORCH_PROFILER_DIR:
+        if self.profiler_config.torch_profiler_dir:
             self.profiler_token_threshold = int(os.environ.get('PROFILER_TOKEN_THRESHOLD',"1"))
             self.profiler_stop_step = int(os.environ.get('PROFILER_STOP_STEP',"5"))
-            torch_profiler_trace_dir = envs.VLLM_TORCH_PROFILER_DIR
+            torch_profiler_trace_dir = self.profiler_config.torch_profiler_dir
             logger.info("Profiling enabled. Traces will be saved to: %s",
                         torch_profiler_trace_dir)
 
@@ -306,10 +301,10 @@ class NPUWorker(WorkerBase):
                     torch_npu.profiler.ProfilerActivity.CPU,
                     torch_npu.profiler.ProfilerActivity.NPU,
                 ],
-                record_shapes=envs.VLLM_TORCH_PROFILER_RECORD_SHAPES,
-                profile_memory=envs.VLLM_TORCH_PROFILER_WITH_PROFILE_MEMORY,
-                with_stack=envs.VLLM_TORCH_PROFILER_WITH_STACK,
-                with_flops=envs.VLLM_TORCH_PROFILER_WITH_FLOPS,
+                record_shapes=self.profiler_config.torch_profiler_record_shapes,
+                profile_memory=self.profiler_config.torch_profiler_with_memory,
+                with_stack=self.profiler_config.torch_profiler_with_stack,
+                with_flops=self.profiler_config.torch_profiler_with_flops,
                 experimental_config=experimental_config,
                 on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
                     torch_profiler_trace_dir))

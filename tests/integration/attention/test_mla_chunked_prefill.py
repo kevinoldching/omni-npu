@@ -39,6 +39,9 @@ if not (hasattr(torch, "npu") and torch.npu.device_count() > 0):
 from types import SimpleNamespace
 
 from omni_npu.attention.backends.mla import NPUMLAImpl, NPUMLAMetadataBuilder
+from vllm.config.attention import AttentionConfig
+from vllm.config.cache import CacheConfig
+from vllm.config.vllm import VllmConfig
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -293,12 +296,12 @@ def test_mla_chunked_prefill_matches_full_attention(
 
     # Patch vLLM config lookups and workspace-size to keep the unit test self-contained.
     monkeypatch.setattr(
-        "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+        "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
         lambda *_args, **_kwargs: 32 * batch_size,
     )
     monkeypatch.setattr(
         "omni_npu.attention.backends.mla.get_current_vllm_config",
-        lambda: None,
+        lambda: VllmConfig(),
     )
     ctx = type("Ctx", (), {"batch_descriptor": None, "virtual_engine": 0})()
     # vLLM's MLA code may use `get_forward_context` via different import paths
@@ -306,16 +309,6 @@ def test_mla_chunked_prefill_matches_full_attention(
     # if one doesn't exist.
     monkeypatch.setattr(
         "vllm.forward_context.get_forward_context",
-        lambda: ctx,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "vllm.attention.layer.get_forward_context",
-        lambda: ctx,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "vllm.v1.attention.backends.mla.common.get_forward_context",
         lambda: ctx,
         raising=False,
     )
@@ -420,6 +413,8 @@ def test_mla_chunked_prefill_matches_full_attention(
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=0),
         kv_transfer_config=None,
         speculative_config=None,
+        cache_config=CacheConfig(),
+        attention_config=AttentionConfig(),
     )
 
     kv_cache_spec = AttentionSpec(
@@ -501,16 +496,18 @@ def test_mla_chunked_prefill_matches_full_attention(
 
     layer = type("Layer", (), {})()
     layer._k_scale = None
+    k_scale = torch.tensor(1.0, dtype=torch.float32, device=device)
+    kv_cache_tuple = (kv_cache[0], kv_cache[1])
 
     output = torch.empty((total_q, NUM_HEADS * V_HEAD_DIM), device=device, dtype=dtype)
 
-    actual = impl.forward(
-        layer=layer,
+    actual = impl.forward_mha(
         q=q,
-        k_c_normed=suffix_kv_c_normed,
+        kv_c_normed=suffix_kv_c_normed,
         k_pe=suffix_k_pe,
-        kv_cache=kv_cache,
+        kv_cache=kv_cache_tuple,
         attn_metadata=attn_metadata,
+        k_scale=k_scale,
         output=output,
     )
 

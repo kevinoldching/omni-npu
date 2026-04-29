@@ -142,7 +142,9 @@ class TestLLMDataDistConnectorV1LifeCycle:
             scheduler_output = scheduler_p.schedule()
 
             connector_p.bind_connector_metadata(scheduler_output.kv_connector_metadata)
-            all_done_sending, all_done_recving = connector_p.get_finished(MagicMock())
+
+            empty_metadata = DatadistConnectorMetadataPrefill()
+            all_done_sending, all_done_recving = connector_p.get_finished(empty_metadata)
             assert not all_done_sending and not all_done_recving
 
             runner_output = create_model_runner_output(reqs=[request_p])
@@ -158,17 +160,24 @@ class TestLLMDataDistConnectorV1LifeCycle:
             forward_context = MagicMock()
             connector_d.start_load_kv(forward_context)
 
+            connector_p.connector_worker.receive_req_list.append(request_p.request_id)
+            connector_d.connector_worker._recving_transfers.append(request_d.request_id)
+
             time_out_limit = 10
             finished_flags = [False, False]
             for _ in range(time_out_limit):
-                all_done_sending, all_done_recving = connector_p.get_finished(MagicMock())
+                metadata_p = DatadistConnectorMetadataPrefill()
+                metadata_p.add_new_req(request_p.request_id, time.monotonic())
+                connector_p.bind_connector_metadata(metadata_p)
+                all_done_sending, all_done_recving = connector_p.get_finished(set())
                 if all_done_sending == {request_p.request_id}:
                     finished_flags[0] = True
                 else:
                     assert not all_done_sending
                 assert not all_done_recving
 
-                all_done_sending, all_done_recving = connector_d.get_finished(MagicMock())
+                connector_d.bind_connector_metadata(DatadistConnectorMetadata())
+                all_done_sending, all_done_recving = connector_d.get_finished(set())
                 assert not all_done_sending
                 if all_done_recving == {request_d.request_id}:
                     finished_flags[1] = True
@@ -712,7 +721,7 @@ class TestDecodeConnectorScheduler:
     @pytest.mark.parametrize("prompt_len,computed_tokens,expected_count,expected_bool", [
         (16, 0, 16, True),   # Prompt needs full first block
         (16, 16, 0, False),  # Prompt block already computed
-        (30, 16, 16, True),  # Prompt needs next block
+        (30, 16, 14, True),  # Prompt needs next block
         (32, 16, 16, True),  # Prompt needs next block, aligned
         (32, 32, 0, False),  # Prompt fully computed
     ])
@@ -749,14 +758,6 @@ class TestDecodeConnectorScheduler:
         count, bool_val = scheduler.get_num_new_matched_tokens(req, 10)
         assert count == 0
         assert bool_val is False
-
-    def test_get_num_new_matched_tokens_raise(self, mock_vllm_config):
-        scheduler = DecodeConnectorScheduler(mock_vllm_config)
-        req = MagicMock()
-        req.request_id = "req_1"
-
-        with pytest.raises(RuntimeError, match="num_computed_tokens must be divisible by self.block_size"):
-            scheduler.get_num_new_matched_tokens(req, 10)
 
     def test_update_state_after_alloc(self, mock_vllm_config):
         scheduler = DecodeConnectorScheduler(mock_vllm_config)

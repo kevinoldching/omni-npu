@@ -12,7 +12,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.models.deepseek_v2 import Indexer
-from vllm.v1.attention.backends.mla.common import MLACommonMetadata
+from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 

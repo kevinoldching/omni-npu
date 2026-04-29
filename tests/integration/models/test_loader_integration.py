@@ -169,13 +169,7 @@ class TestConfigLoaderIntegration(unittest.TestCase):
         class MockVllmConfig:
             def __init__(self):
                 self.additional_config = {"enable_pd_elastic_scaling": True}
-                self.npu_compilation_config = MockNpuCompilationConfig()
                 self.parallel_config = MockParallelConfig()
-        
-        class MockNpuCompilationConfig:
-            def __init__(self):
-                self.use_gegraph = False
-                self.decode_gear_list = [1]
         
         class MockParallelConfig:
             def __init__(self):

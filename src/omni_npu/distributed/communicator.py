@@ -21,14 +21,8 @@ class NPUCommunicator(CudaCommunicator):
     follows the same semantics as CpuCommunicator where possible.
     """
 
-    def __init__(
-        self,
-        cpu_group: ProcessGroup,
-        device: Optional[torch.device] = None,
-        device_group: Optional[ProcessGroup] = None,
-        unique_name: str = "",
-    ):
-        super().__init__(cpu_group, device, device_group, unique_name)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.dist_module = torch.distributed
 
         # Validate platform to help early diagnostics

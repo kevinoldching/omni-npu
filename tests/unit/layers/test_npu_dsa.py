@@ -239,8 +239,8 @@ def _mock_mla_attention(
                 kv_lora_rank, num_heads, qk_nope_head_dim + v_head_dim
             )
             w_uk, w_uv = w.split([qk_nope_head_dim, v_head_dim], dim=-1)
-            impl.W_UK_T = w_uk.permute(1, 2, 0).contiguous()
-            impl.W_UV = w_uv.transpose(0, 1).contiguous()
+            self.W_UK_T = w_uk.permute(1, 2, 0).contiguous()
+            self.W_UV = w_uv.transpose(0, 1).contiguous()
             self.impl = impl
             self.sink_k_pe = torch.zeros((128, qk_rope_head_dim), dtype=torch.bfloat16)
             self.sink_compressed_kv = torch.zeros((128, kv_lora_rank), dtype=torch.bfloat16)
@@ -426,7 +426,6 @@ def _make_vllm_config(
 ):
     return SimpleNamespace(
         speculative_config=speculative_config,
-        npu_compilation_config=SimpleNamespace(decode_gear_list=decode_gear_list or [1]),
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=cudagraph_capture_sizes),
         cache_config=SimpleNamespace(block_size=128),
     )

@@ -34,7 +34,7 @@ from torch import nn
 from transformers.models.glm4_moe import Glm4MoeConfig
 
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.attention.layer import Attention
+from vllm.model_executor.layers.attention import Attention
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, ParallelConfig, get_current_vllm_config
 from vllm.distributed import (

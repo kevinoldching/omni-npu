@@ -377,6 +377,7 @@ class TestOpenPanguEmbeddedAttention(unittest.TestCase):
             num_hidden_layers=2,
             num_attention_heads=4,
             num_key_value_heads=4,
+            rope_parameters=None,
         )
         attn = openpangu_mod.OpenPanguEmbeddedAttention(
             config=cfg,
@@ -405,6 +406,7 @@ class TestOpenPanguEmbeddedAttention(unittest.TestCase):
                 num_nextn_predict_layers=0,
                 model_type="PanguEmbedded",
                 rope_scaling={"mrope_section": [1, 2, 3]},  # Fix: add rope_scaling to config
+                rope_parameters=None,
             )
             attn = openpangu_mod.OpenPanguEmbeddedAttention.__new__(
                 openpangu_mod.OpenPanguEmbeddedAttention

@@ -7,7 +7,8 @@ from typing import Any
 
 import torch
 from vllm.config import (VllmConfig, SchedulerConfig, ModelConfig, CacheConfig,
-                         KVTransferConfig, DeviceConfig, ParallelConfig)
+                         KVTransferConfig, DeviceConfig, ParallelConfig,
+                         ProfilerConfig)
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec, FullAttentionSpec
@@ -40,6 +41,7 @@ def create_vllm_config(
     max_model_len: int = 10000,
     enable_chunked_prefill: bool = True,
     enable_permute_local_kv: bool = False,
+    profiler_config: ProfilerConfig | None = None,
 ) -> VllmConfig:
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
@@ -60,7 +62,6 @@ def create_vllm_config(
     cache_config = CacheConfig(
         block_size=block_size,
         gpu_memory_utilization=0.9,
-        swap_space=0,
         cache_dtype="auto",
         enable_prefix_caching=True,
     )
@@ -70,12 +71,15 @@ def create_vllm_config(
         enable_permute_local_kv=enable_permute_local_kv,
     )
     parallel_config = ParallelConfig()
+    if profiler_config is None:
+        profiler_config = ProfilerConfig()
     vllm_config = VllmConfig(
         scheduler_config=scheduler_config,
         cache_config=cache_config,
         kv_transfer_config=kv_transfer_config,
         device_config=DeviceConfig("cpu"),
         parallel_config=parallel_config,
+        profiler_config=profiler_config,
     )
     vllm_config.model_config = model_config
     return vllm_config

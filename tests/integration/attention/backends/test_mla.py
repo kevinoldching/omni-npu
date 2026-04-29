@@ -12,6 +12,7 @@ from omni_npu.attention.backends.mla import (
     NPUMLAImpl,
     NPUMLAMetadata,
 )
+from vllm.config.vllm import VllmConfig
 from vllm.v1.attention.backend import AttentionType, CommonAttentionMetadata
 
 from integration.utils.common_utils import (
@@ -65,8 +66,8 @@ class TestNPUAttentionBackendMLAImplIntegration(unittest.TestCase):
                 uniform=True,
             )
 
-            with patch('vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size', return_value=64), \
-                patch('omni_npu.attention.backends.mla.get_current_vllm_config', return_value=None):
+            with patch('vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size', return_value=64), \
+                patch('omni_npu.attention.backends.mla.get_current_vllm_config', return_value=VllmConfig()):
 
                 # Create kv_b_proj and convert to bfloat16
                 kv_b_proj = torch.nn.Linear(
@@ -157,14 +158,17 @@ class TestNPUAttentionBackendMLAImplIntegration(unittest.TestCase):
 
                 layer = MagicMock()
                 layer._k_scale = None
+                k_scale = torch.tensor(1.0, dtype=torch.float32, device=self.device)
 
-                result = impl.forward(
-                    layer=layer,
+                kv_cache_tensor = torch.cat([kv_cache[0], kv_cache[1]], dim=-1)
+
+                result = impl.forward_mha(
                     q=q,
-                    k_c_normed=k_c_normed,
+                    kv_c_normed=k_c_normed,
                     k_pe=k_pe,
-                    kv_cache=kv_cache,
+                    kv_cache=kv_cache_tensor,
                     attn_metadata=attn_metadata,
+                    k_scale=k_scale,
                     output=output,
                 )
 

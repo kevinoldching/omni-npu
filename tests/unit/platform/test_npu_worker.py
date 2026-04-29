@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import torch
 import pytest
 from omni_npu.worker.npu_worker import NPUWorker
-from tests.unit.platform.utils import create_vllm_config, DeviceConfig
+from tests.unit.platform.utils import create_vllm_config, DeviceConfig, ProfilerConfig
 
 
 class TestNpuWorker:
@@ -306,10 +306,19 @@ class TestNpuWorker:
         """
         worker = self._create_worker(monkeypatch)
 
+        # Use ProfilerConfig for vllm/
+        worker.profiler_config = ProfilerConfig(
+            profiler="torch",
+            torch_profiler_dir="/tmp/profiler",
+            torch_profiler_record_shapes=False,
+            torch_profiler_with_memory=False,
+            torch_profiler_with_stack=False,
+            torch_profiler_with_flops=False,
+        )
+
         # Mock environment variables
         monkeypatch.setenv("PROFILER_TOKEN_THRESHOLD", "10")
         monkeypatch.setenv("PROFILER_STOP_STEP", "5")
-        monkeypatch.setenv("VLLM_TORCH_PROFILER_DIR", "/tmp/profiler")
 
         # Mock torch_npu.profiler
         mock_profiler = MagicMock()
@@ -328,14 +337,6 @@ class TestNpuWorker:
             "torch_npu.profiler.profile",
             lambda **kwargs: mock_profiler,
         )
-        monkeypatch.setattr("vllm.envs.VLLM_TORCH_PROFILER_DIR",
-                            "/tmp/profiler")
-        monkeypatch.setattr("vllm.envs.VLLM_TORCH_PROFILER_RECORD_SHAPES",
-                            True)
-        monkeypatch.setattr(
-            "vllm.envs.VLLM_TORCH_PROFILER_WITH_PROFILE_MEMORY", True)
-        monkeypatch.setattr("vllm.envs.VLLM_TORCH_PROFILER_WITH_STACK", True)
-        monkeypatch.setattr("vllm.envs.VLLM_TORCH_PROFILER_WITH_FLOPS", True)
 
         result = worker._init_profiler()
 
@@ -350,13 +351,22 @@ class TestNpuWorker:
         """Test _init_profiler when environment variables are not set.
         
         Verifies that profiler initialization returns None and sets
-        _use_token_for_profile to False when VLLM_TORCH_PROFILER_DIR is not set.
+        _use_token_for_profile to False when torch_profiler_dir is not set.
         """
         worker = self._create_worker(monkeypatch)
 
-        # Do not set VLLM_TORCH_PROFILER_DIR
-        monkeypatch.delenv("VLLM_TORCH_PROFILER_DIR", raising=False)
-        monkeypatch.setattr("vllm.envs.VLLM_TORCH_PROFILER_DIR", None)
+        # Use ProfilerConfig for vllm/ (torch_profiler_dir is empty)
+        worker.profiler_config = ProfilerConfig(
+            torch_profiler_dir="",
+            torch_profiler_record_shapes=False,
+            torch_profiler_with_memory=False,
+            torch_profiler_with_stack=False,
+            torch_profiler_with_flops=False,
+        )
+
+        # Do not set PROFILER_TOKEN_THRESHOLD
+        monkeypatch.delenv("PROFILER_TOKEN_THRESHOLD", raising=False)
+        monkeypatch.delenv("PROFILER_STOP_STEP", raising=False)
 
         result = worker._init_profiler()
 
@@ -681,12 +691,10 @@ class TestNpuWorker:
         mock_profiler.stop.assert_not_called()
 
         # Test case: token threshold is enabled
-        monkeypatch.setenv("PROFILER_TOKEN_THRESHOLD", "3")
-        monkeypatch.setenv("PROFILER_STOP_STEP", "5")
-        import vllm.envs as envs
-        monkeypatch.setattr(envs, "VLLM_TORCH_PROFILER_DIR", "/tmp/profiler")
-        monkeypatch.setattr(
-            "omni_npu.worker.npu_worker.envs.VLLM_TORCH_PROFILER_DIR", "/tmp/profiler")
+        worker.profiler_config = ProfilerConfig(
+            profiler="torch",
+            torch_profiler_dir="/tmp/profiler",
+        )
 
         worker._use_token_for_profile = True
         worker.profile_already_start = False
@@ -712,15 +720,20 @@ class TestNpuWorker:
         """Test _init_profiler method.
         
         Verifies profiler initialization in different scenarios:
-        - Profiler disabled (no VLLM_TORCH_PROFILER_DIR)
+        - Profiler disabled (no torch_profiler_dir)
         - Profiler enabled with token threshold
         - Profiler enabled without token threshold
         """
         worker = self._create_worker(monkeypatch)
 
         # Test case: profiler disabled
-        monkeypatch.setattr(
-            "omni_npu.worker.npu_worker.envs.VLLM_TORCH_PROFILER_DIR", None)
+        worker.profiler_config = ProfilerConfig(
+            torch_profiler_dir="",
+            torch_profiler_record_shapes=False,
+            torch_profiler_with_memory=False,
+            torch_profiler_with_stack=False,
+            torch_profiler_with_flops=False,
+        )
         monkeypatch.delenv("PROFILER_TOKEN_THRESHOLD", raising=False)
         monkeypatch.delenv("PROFILER_STOP_STEP", raising=False)
 
@@ -731,9 +744,14 @@ class TestNpuWorker:
         assert worker.profile_finished is False
 
         # Test case: profiler enabled with token threshold
-        monkeypatch.setattr(
-            "omni_npu.worker.npu_worker.envs.VLLM_TORCH_PROFILER_DIR",
-            "/tmp/profiler")
+        worker.profiler_config = ProfilerConfig(
+            profiler="torch",
+            torch_profiler_dir="/tmp/profiler",
+            torch_profiler_record_shapes=False,
+            torch_profiler_with_memory=False,
+            torch_profiler_with_stack=False,
+            torch_profiler_with_flops=False,
+        )
         monkeypatch.setenv("PROFILER_TOKEN_THRESHOLD", "10")
         monkeypatch.setenv("PROFILER_STOP_STEP", "20")
 
@@ -766,18 +784,6 @@ class TestNpuWorker:
             "torch_npu.profiler.ProfilerActivity",
             SimpleNamespace(CPU="cpu", NPU="npu"),
         )
-        monkeypatch.setattr(
-            "omni_npu.worker.npu_worker.envs.VLLM_TORCH_PROFILER_RECORD_SHAPES",
-            False)
-        monkeypatch.setattr(
-            "omni_npu.worker.npu_worker.envs.VLLM_TORCH_PROFILER_WITH_PROFILE_MEMORY",
-            False)
-        monkeypatch.setattr(
-            "omni_npu.worker.npu_worker.envs.VLLM_TORCH_PROFILER_WITH_STACK",
-            False)
-        monkeypatch.setattr(
-            "omni_npu.worker.npu_worker.envs.VLLM_TORCH_PROFILER_WITH_FLOPS",
-            False)
 
         profiler = worker._init_profiler()
 

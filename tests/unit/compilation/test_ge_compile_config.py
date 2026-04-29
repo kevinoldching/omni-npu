@@ -28,7 +28,6 @@ from omni_npu.compilation.ge_compile_config import(
 @pytest.fixture
 def default_vllm_config() -> VllmConfig:
     return VllmConfig(
-        model="test-model",
         scheduler_config=SchedulerConfig(
             max_num_seqs=64, 
             max_num_batched_tokens=128,

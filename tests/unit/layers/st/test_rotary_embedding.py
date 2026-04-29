@@ -726,8 +726,21 @@ def test_npu_mrope_decode_npu_mrope_kernel(npu_device):
 # --- NPUMRotaryEmbeddingInterleaved ---
 
 
-def test_npu_mrope_interleaved_forward_matches_reference(npu_device):
+def test_npu_mrope_interleaved_forward_matches_reference(npu_device, monkeypatch):
     """NPUMRotaryEmbeddingInterleaved forward vs reference (rotary_mode=half)."""
+    from omni_npu.vllm_patches.patches.models.openpangu_ultra_omni.patch_m_rotary_embedding import rotary_embeddingPatch
+    from vllm.model_executor.layers import rotary_embedding
+    from vllm.model_executor.custom_op import op_registry_oot
+    monkeypatch.setattr(
+        rotary_embedding,
+        'MRotaryEmbeddingInterleaved',
+        rotary_embeddingPatch.MRotaryEmbeddingInterleaved
+    )
+
+    if "omni_npu.layers.rotary_embedding.mrope_interleaved_torch_npu" in sys.modules:
+        op_registry_oot.pop("MRotaryEmbeddingInterleaved", None)
+        del sys.modules["omni_npu.layers.rotary_embedding.mrope_interleaved_torch_npu"]
+
     try:
         from omni_npu.layers.rotary_embedding.mrope_interleaved_torch_npu import (
             NPUMRotaryEmbeddingInterleaved,
@@ -764,8 +777,21 @@ def test_npu_mrope_interleaved_forward_matches_reference(npu_device):
     _assert_rotary_outputs_match(out_q, out_k, exp_q, exp_k)
 
 
-def test_npu_mrope_interleaved_forward_key_none(npu_device):
+def test_npu_mrope_interleaved_forward_key_none(npu_device, monkeypatch):
     """NPUMRotaryEmbeddingInterleaved key=None."""
+    from omni_npu.vllm_patches.patches.models.openpangu_ultra_omni.patch_m_rotary_embedding import rotary_embeddingPatch
+    from vllm.model_executor.layers import rotary_embedding
+    from vllm.model_executor.custom_op import op_registry_oot
+    monkeypatch.setattr(
+        rotary_embedding,
+        'MRotaryEmbeddingInterleaved',
+        rotary_embeddingPatch.MRotaryEmbeddingInterleaved
+    )
+
+    if "omni_npu.layers.rotary_embedding.mrope_interleaved_torch_npu" in sys.modules:
+        op_registry_oot.pop("MRotaryEmbeddingInterleaved", None)
+        del sys.modules["omni_npu.layers.rotary_embedding.mrope_interleaved_torch_npu"]
+
     try:
         from omni_npu.layers.rotary_embedding.mrope_interleaved_torch_npu import (
             NPUMRotaryEmbeddingInterleaved,

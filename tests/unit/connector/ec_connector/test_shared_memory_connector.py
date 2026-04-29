@@ -411,7 +411,7 @@ class TestECSharedMemoryConnectorHasCaches:
 
         with patch('multiprocessing.shared_memory.SharedMemory') as mock_shm:
             mock_shm.return_value.close = MagicMock()
-            result = connector.has_caches(mock_request_with_3_mm)
+            result = connector.has_cache_item(mock_request_with_3_mm)
 
             # All should exist (mock returns successfully)
             assert len(result) == 3
@@ -426,7 +426,7 @@ class TestECSharedMemoryConnectorHasCaches:
 
         with patch('multiprocessing.shared_memory.SharedMemory') as mock_shm:
             mock_shm.side_effect = FileNotFoundError("Not found")
-            result = connector.has_caches(mock_request_with_3_mm)
+            result = connector.has_cache_item(mock_request_with_3_mm)
 
             # All should not exist
             assert len(result) == 3
@@ -440,7 +440,7 @@ class TestECSharedMemoryConnectorHasCaches:
         )
 
         with patch('multiprocessing.shared_memory.SharedMemory'):
-            connector.has_caches(mock_request_with_3_mm)
+            connector.has_cache_item(mock_request_with_3_mm)
 
             # Should add all hashes to need_loads
             hashes = [f.identifier for f in mock_request_with_3_mm.mm_features]
@@ -719,7 +719,7 @@ class TestECSharedMemoryConnectorEdgeCases:
 
         mock_request = MockRequest("empty_req", [])
 
-        result = connector.has_caches(mock_request)
+        result = connector.has_cache_item(mock_request)
 
         assert len(result) == 0
         assert result == []

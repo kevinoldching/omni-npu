@@ -5,7 +5,7 @@ import torch
 from torch import nn
 import torch_npu
 
-from vllm.attention.layer import Attention, MLAAttention
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.config import CacheConfig, VllmConfig
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger

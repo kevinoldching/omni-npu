@@ -12,7 +12,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadata,
     AttentionType,
 )
-from vllm.attention.layer import Attention
+from vllm.model_executor.layers.attention import Attention
 from vllm.config import CacheConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -25,7 +25,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     SinkFullAttentionSpec,
 )
-import vllm.attention.layer as layers
+import vllm.model_executor.layers.attention as layers
 
 from vllm.platforms import current_platform
 

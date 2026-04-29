@@ -88,7 +88,7 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
-from vllm.multimodal.profiling import BaseDummyInputsBuilder
+from vllm.multimodal.processing.dummy_inputs import BaseDummyInputsBuilder
 from vllm.sequence import IntermediateTensors
 from vllm.utils.collection_utils import is_list_of
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -123,7 +123,7 @@ from vllm.model_executor.models.utils import (
 from vllm.model_executor.models.utils  import _merge_multimodal_embeddings
 
 from vllm.model_executor.models.vision import (
-    get_vit_attn_backend,
+    _get_vit_attn_backend,
     run_dp_sharded_mrope_vision_model,
 )
 
@@ -226,7 +226,6 @@ class Qwen3_VisionBlock(nn.Module):
             num_heads=num_heads,
             projection_size=dim,
             quant_config=quant_config,
-            multimodal_config=multimodal_config,
             prefix=f"{prefix}.attn",
         )
         self.mlp = Qwen3_VisionMLP(
@@ -253,6 +252,7 @@ class Qwen3_VisionBlock(nn.Module):
             rotary_pos_emb_cos=rotary_pos_emb_cos,
             rotary_pos_emb_sin=rotary_pos_emb_sin,
             max_seqlen=max_seqlen,
+            sequence_lengths=None,
         )
 
         x = x + self.mlp(self.norm2(x))
@@ -389,7 +389,7 @@ class Qwen3_VisionTransformer(nn.Module):
         attn_backend_override = (
             multimodal_config.mm_encoder_attn_backend if multimodal_config else None
         )
-        self.attn_backend = get_vit_attn_backend(
+        self.attn_backend = _get_vit_attn_backend(
             head_size=head_dim,
             dtype=torch.get_default_dtype(),
             attn_backend_override=attn_backend_override,
@@ -647,6 +647,7 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         num_frames: int = 2,
         do_resize: bool = True,
         image_processor: Qwen2VLImageProcessorFast | Qwen3VLVideoProcessor | None,
+        mm_kwargs: Mapping[str, object],
     ) -> tuple[ImageSize, int]:
         if image_processor is None and num_frames > 1:
             image_processor = self.get_video_processor()
@@ -719,6 +720,7 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
             image_height=target_height,
             num_frames=self.get_num_frames_with_most_features(seq_len, mm_counts),
             image_processor=None,
+            mm_kwargs="",
         )
         return num_video_soft_tokens
 
@@ -830,6 +832,7 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
             image_height=target_height,
             num_frames=target_num_frames,
             image_processor=self.info.get_video_processor(),
+            mm_kwargs="",
         )
         # NOTE: we need to do this check here since Qwen3-VL resizes video
         # frames depending on how many frames there are.
@@ -1979,7 +1982,6 @@ class Qwen3VLForConditionalGeneration(
             input_ids,
             self.language_model.embed_input_ids,
             is_multimodal=is_multimodal,
-            handle_oov_mm_token=handle_oov_mm_token,
         )
 
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:

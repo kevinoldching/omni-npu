@@ -13,10 +13,10 @@ import importlib
 from pathlib import Path
 import yaml
 
-from vllm.entrypoints.openai.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from functools import wraps
 from typing import AsyncGenerator
-from vllm.entrypoints.openai.serving_chat import OpenAIServingChat
+from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.engine.core import EngineCore
 

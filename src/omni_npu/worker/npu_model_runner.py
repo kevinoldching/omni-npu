@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from operator import invert
 from typing import TYPE_CHECKING, Optional, Union, Any, cast, TypeAlias
 import os
 
@@ -11,6 +12,7 @@ import numpy as np
 import torch.nn as nn
 from dataclasses import replace
 
+from vllm.tracing import instrument
 from vllm.config import (
     CompilationMode,
     CUDAGraphMode,
@@ -35,17 +37,21 @@ from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    EncoderOnlyAttentionSpec,
     KVCacheSpec,
     KVCacheConfig,
     MambaSpec,
     MLAAttentionSpec,
+    UniformTypeKVCacheSpecs,
 )
-from vllm.model_executor.models.interfaces import supports_mm_encoder_only
 from vllm.v1.worker.ubatch_utils import maybe_create_ubatch_slices
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 from vllm.v1.worker.ubatch_utils import UBatchSlices
+from vllm.v1.worker.utils import prepare_kernel_block_sizes
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput, SamplerOutput, LogprobsLists, LogprobsTensors
+from vllm.v1.spec_decode.draft_model import DraftModelProposer
 from vllm.v1.spec_decode.eagle import EagleProposer
+from vllm.v1.spec_decode.extract_hidden_states import ExtractHiddenStatesProposer
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.compilation.cuda_graph import CUDAGraphStat
@@ -85,7 +91,8 @@ class NPUModelRunner(GPUModelRunner):
         # enable mtp acl graph mode
         if self.speculative_config and isinstance(self.drafter, EagleProposer):
             if self.compilation_config.mode == CompilationMode.VLLM_COMPILE:
-                self.drafter.use_cuda_graph = self.compilation_config.cudagraph_mode.has_mode(CUDAGraphMode.FULL)
+                self.drafter.use_cuda_graph = self.compilation_config.cudagraph_mode.has_mode(
+                    CUDAGraphMode.FULL)
                 self.drafter.batch_desc = None
                 self.drafter.target_model_cuda_graph_mode = None
 
@@ -93,8 +100,7 @@ class NPUModelRunner(GPUModelRunner):
         # otherwise an implicit conversion would happen which might hurt performance.
         self.query_start_loc = self._make_buffer(self.max_num_reqs + 1,
                                                  dtype=torch.int64)
-        self.seq_lens = self._make_buffer(self.max_num_reqs,
-                                          dtype=torch.int64)
+        self.seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int64)
 
         # sampled_token_ids is int32 in npu, sampled_token_ids_pinned_cpu should
         # be same dtype to synchronize.
@@ -114,11 +120,16 @@ class NPUModelRunner(GPUModelRunner):
         if vllm_config.additional_config is not None:
             from omni_npu.compilation.npugraph_ex_config import init_aclgraph_config
             init_aclgraph_config(vllm_config)
-            self.use_rejection_sampler = vllm_config.additional_config.get("use_rejection_sampler", False)
-            self.use_penalty = vllm_config.additional_config.get("use_penalty", False)
-            self.total_step = vllm_config.additional_config.get("multi_step", 1)
-            self.combine_block = vllm_config.additional_config.get("combine_block", 1)
-            self.use_process_before_sample = vllm_config.additional_config.get("use_process_before_sample", False)
+            self.use_rejection_sampler = vllm_config.additional_config.get(
+                "use_rejection_sampler", False)
+            self.use_penalty = vllm_config.additional_config.get(
+                "use_penalty", False)
+            self.total_step = vllm_config.additional_config.get(
+                "multi_step", 1)
+            self.combine_block = vllm_config.additional_config.get(
+                "combine_block", 1)
+            self.use_process_before_sample = vllm_config.additional_config.get(
+                "use_process_before_sample", False)
         else:
             self.use_rejection_sampler = False
             self.use_penalty = False
@@ -126,34 +137,42 @@ class NPUModelRunner(GPUModelRunner):
             self.combine_block = 1
             self.use_process_before_sample = False
         self.use_spec_decode = False
-        num_tokens_per_reqs_decode = 1 if not self.use_spec_decode else (1 + self.speculative_config.num_speculative_tokens)
+        num_tokens_per_reqs_decode = 1 if not self.use_spec_decode else (
+            1 + self.speculative_config.num_speculative_tokens)
         self.block_size = vllm_config.cache_config.block_size
-        self.max_num_blocks_per_req = cdiv(self.model_config.max_model_len,
-                                           self.block_size*self.combine_block)*self.combine_block
+        self.max_num_blocks_per_req = cdiv(
+            self.model_config.max_model_len,
+            self.block_size * self.combine_block) * self.combine_block
         self.graph_block_tables = np.zeros(
             (self.max_num_reqs * num_tokens_per_reqs_decode,
              self.max_num_blocks_per_req),
             dtype=np.int32)
-        val = getattr(self.model_config.hf_text_config, "router_sliding_window", 0)
+        val = getattr(self.model_config.hf_text_config,
+                      "router_sliding_window", 0)
         if isinstance(val, (int, float)):
             self.router_sliding_window = val
         else:
             self.router_sliding_window = 0
         if self.router_sliding_window > 0:
             self.req_cache_map = {self.max_num_reqs + 1: 0}
-            self.cache_slot_id = torch.zeros(self.max_num_reqs, 
-                                    dtype=torch.long, device=self.device)
+            self.cache_slot_id = torch.zeros(self.max_num_reqs,
+                                             dtype=torch.long,
+                                             device=self.device)
             self.cache_length = self.router_sliding_window - 1
             spec_token_num = 0
             if self.speculative_config:
                 spec_token_num = self.speculative_config.num_speculative_tokens
             self.cache_capacity = self.cache_length + spec_token_num
-            self.target_indices = torch.arange(self.cache_capacity).repeat(self.max_num_reqs, 1).to(self.device)
-            self.cache_range = torch.arange(self.cache_capacity, device=self.device)
+            self.target_indices = torch.arange(self.cache_capacity).repeat(
+                self.max_num_reqs, 1).to(self.device)
+            self.cache_range = torch.arange(self.cache_capacity,
+                                            device=self.device)
         hf_config = vllm_config.model_config.hf_config
-        if getattr(hf_config, "use_mhc", False) and hasattr(hf_config, "vision_config"):
-            self.inputs_embeds.gpu=self.inputs_embeds.gpu.repeat(1,hf_config.mhc_num_stream)
-        
+        if getattr(hf_config, "use_mhc", False) and hasattr(
+                hf_config, "vision_config"):
+            self.inputs_embeds.gpu = self.inputs_embeds.gpu.repeat(
+                1, hf_config.mhc_num_stream)
+
         self.batch_execution_and_padding_state: tuple[
             CUDAGraphMode,
             BatchDescriptor,
@@ -169,36 +188,47 @@ class NPUModelRunner(GPUModelRunner):
         num_scheduled_tokens: int,
         spec_decode_metadata: SpecDecodeMetadata | None,
     ) -> tuple[
-        dict[str, int],
-        LogprobsLists | None,
-        list[list[int]],
-        dict[str, LogprobsTensors | None],
-        list[str],
-        dict[str, int],
-        list[int],
+            dict[str, int],
+            LogprobsLists | None,
+            list[list[int]],
+            dict[str, LogprobsTensors | None],
+            list[str],
+            dict[str, int],
+            list[int],
     ]:
-        ret = super()._bookkeeping_sync(scheduler_output, sampler_output, logits, hidden_states, num_scheduled_tokens, spec_decode_metadata)
+        ret = super()._bookkeeping_sync(scheduler_output, sampler_output,
+                                        logits, hidden_states,
+                                        num_scheduled_tokens,
+                                        spec_decode_metadata)
 
         if spec_decode_metadata and self.router_sliding_window > 0:
-            num_accepted_tokens = (sampler_output.sampled_token_ids != -1).sum(dim=-1)
+            num_accepted_tokens = (sampler_output.sampled_token_ids
+                                   != -1).sum(dim=-1)
             num_reqs = self.input_batch.num_reqs
             spec_shifts = num_accepted_tokens - 1
-            indices_to_copy = ((self.cache_range.unsqueeze(0) + spec_shifts.unsqueeze(1)) % self.cache_capacity)
+            indices_to_copy = (
+                (self.cache_range.unsqueeze(0) + spec_shifts.unsqueeze(1)) %
+                self.cache_capacity)
             self.target_indices[:num_reqs].copy_(indices_to_copy)
             if self.supports_mm_inputs:
                 self.model.language_model.model.layer_cache_lmove(
-                    self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
+                    self.cache_slot_id[:num_reqs],
+                    self.target_indices[:num_reqs])
             else:
                 self.model.model.layer_cache_lmove(
-                    self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
+                    self.cache_slot_id[:num_reqs],
+                    self.target_indices[:num_reqs])
             self.drafter.model.model.layer_cache_lmove(
                 self.cache_slot_id[:num_reqs], self.target_indices[:num_reqs])
         return ret
 
-    def _build_conv_context(self, dummy:bool = False):
+    def _build_conv_context(self, dummy: bool = False):
         forward_context = get_forward_context()
         if not dummy:
-            keys_to_remove = [k for k in self.req_cache_map if k not in self.input_batch.req_ids]
+            keys_to_remove = [
+                k for k in self.req_cache_map
+                if k not in self.input_batch.req_ids
+            ]
             for k in keys_to_remove:
                 del self.req_cache_map[k]
             for idx, req_id in enumerate(self.input_batch.req_ids):
@@ -264,7 +294,8 @@ class NPUModelRunner(GPUModelRunner):
                 if isinstance(kv_cache_spec, MambaSpec):
                     # Original page_size is padded, the actual applied size is the real required one,
                     # refer to get_kv_cache_config_from_groups in KVCacheUtilsPatch.
-                    kv_cache_spec = replace(kv_cache_spec, page_size_padded=None)
+                    kv_cache_spec = replace(kv_cache_spec,
+                                            page_size_padded=None)
                 raw_tensor = kv_cache_raw_tensors[layer_name]
                 assert raw_tensor.numel() % kv_cache_spec.page_size_bytes == 0
                 num_blocks = (raw_tensor.numel() //
@@ -282,13 +313,16 @@ class NPUModelRunner(GPUModelRunner):
                 elif isinstance(kv_cache_spec, MambaSpec):
                     state_tensors = []
                     offset = 0
-                    for shape, dtype in zip(kv_cache_spec.shapes, kv_cache_spec.dtypes):
+                    for shape, dtype in zip(kv_cache_spec.shapes,
+                                            kv_cache_spec.dtypes):
                         dtype_size = get_dtype_size(dtype)
                         target_shape = (num_blocks, *shape)
 
                         # Make contiguous tensor
                         size_bytes = np.prod(target_shape) * dtype_size
-                        final_tensor = raw_tensor[offset:offset + size_bytes].view(dtype).view(target_shape)
+                        final_tensor = raw_tensor[offset:offset +
+                                                  size_bytes].view(dtype).view(
+                                                      target_shape)
                         offset += size_bytes
                         assert final_tensor.is_contiguous()
                         state_tensors.append(final_tensor)
@@ -303,25 +337,34 @@ class NPUModelRunner(GPUModelRunner):
         return kv_caches
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        if self.vllm_config.model_config.use_mla and hasattr(self.vllm_config.model_config.hf_config, "index_topk"):
+        if self.vllm_config.model_config.use_mla and hasattr(
+                self.vllm_config.model_config.hf_config, "index_topk"):
             indexer_head_size = self.vllm_config.model_config.hf_config.index_head_dim
             kv_cache_spec: dict[str, KVCacheSpec] = {}
             layer_type = cast(type[Any], AttentionLayerBase)
-            attn_layers = get_layers_from_vllm_config(self.vllm_config, layer_type)
+            attn_layers = get_layers_from_vllm_config(self.vllm_config,
+                                                      layer_type)
             for layer_name, attn_module in attn_layers.items():
                 config = self.vllm_config.model_config.hf_config
-                is_dsa = not hasattr(config, "dsa_layers") or extract_layer_index(layer_name) in config.dsa_layers
+                is_dsa = not hasattr(config,
+                                     "dsa_layers") or extract_layer_index(
+                                         layer_name) in config.dsa_layers
                 head_size = (attn_module.head_size if hasattr(attn_module, 'head_size') else attn_module.head_dim) + \
                     (indexer_head_size if is_dsa else 0)
                 if not getattr(attn_module, 'sink_len', 0):
-                    if int(os.getenv("ENABLE_OMNI_CACHE", "0")) and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer":
+                    if int(
+                            os.getenv("ENABLE_OMNI_CACHE", "0")
+                    ) and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer":
                         head_size = indexer_head_size
                     kv_cache_spec[layer_name] = MLAAttentionSpec(
                         block_size=self.vllm_config.cache_config.block_size,
                         num_kv_heads=1,
                         head_size=head_size,
-                        dtype=kv_cache_dtype_str_to_dtype(self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config),
-                        cache_dtype_str=self.vllm_config.cache_config.cache_dtype,
+                        dtype=kv_cache_dtype_str_to_dtype(
+                            self.vllm_config.cache_config.cache_dtype,
+                            self.vllm_config.model_config),
+                        cache_dtype_str=self.vllm_config.cache_config.
+                        cache_dtype,
                     )
                 else:
                     from vllm.v1.kv_cache_interface import SinkMLAAttentionSpec
@@ -329,8 +372,11 @@ class NPUModelRunner(GPUModelRunner):
                         block_size=self.vllm_config.cache_config.block_size,
                         num_kv_heads=1,
                         head_size=head_size,
-                        dtype=kv_cache_dtype_str_to_dtype(self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config),
-                        cache_dtype_str=self.vllm_config.cache_config.cache_dtype,
+                        dtype=kv_cache_dtype_str_to_dtype(
+                            self.vllm_config.cache_config.cache_dtype,
+                            self.vllm_config.model_config),
+                        cache_dtype_str=self.vllm_config.cache_config.
+                        cache_dtype,
                         sink_len=attn_module.sink_len,
                     )
             return kv_cache_spec
@@ -361,6 +407,7 @@ class NPUModelRunner(GPUModelRunner):
         # be improved in model runner v2)
         force_uniform_decode: bool | None = None,
         force_has_lora: bool | None = None,
+        force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
     ) -> tuple[
         CUDAGraphMode,
@@ -382,26 +429,28 @@ class NPUModelRunner(GPUModelRunner):
             self.model_config.is_encoder_decoder and num_encoder_reqs > 0
         )
 
-        has_lora = (
-            len(self.input_batch.lora_id_to_lora_request) > 0
-            if force_has_lora is None
-            else force_has_lora
+        # Compute LoRA state for cudagraph dispatch
+        num_active_loras = (
+            force_num_active_loras
+            if force_num_active_loras is not None
+            else len(self.input_batch.lora_id_to_lora_request)
         )
+        has_lora = num_active_loras > 0 if force_has_lora is None else force_has_lora
 
         num_tokens_padded = self._pad_for_sequence_parallelism(num_tokens)
-        dispatch_cudagraph = (
-            lambda num_tokens, disable_full: self.cudagraph_dispatcher.dispatch(
+
+        def dispatch_cudagraph(num_tokens, disable_full=False, valid_modes=None):
+            return self.cudagraph_dispatcher.dispatch(
                 num_tokens=num_tokens,
                 has_lora=has_lora,
                 uniform_decode=uniform_decode,
-                disable_full=disable_full,
+                num_active_loras=num_active_loras,
+                valid_modes={CUDAGraphMode.NONE} if force_eager else valid_modes,
+                invalid_modes={CUDAGraphMode.FULL} if disable_full else None,
             )
-            if not force_eager
-            else (CUDAGraphMode.NONE, BatchDescriptor(num_tokens_padded))
-        )
 
         cudagraph_mode, batch_descriptor = dispatch_cudagraph(
-            num_tokens_padded, use_cascade_attn or has_encoder_output
+            num_tokens_padded, disable_full=use_cascade_attn or has_encoder_output
         )
         num_tokens_padded = batch_descriptor.num_tokens
         if self.compilation_config.pass_config.enable_sp:
@@ -418,24 +467,11 @@ class NPUModelRunner(GPUModelRunner):
         # across ranks
         should_ubatch, num_tokens_across_dp = False, None
         if self.vllm_config.parallel_config.data_parallel_size > 1:
-            # Disable DP padding when running eager to avoid excessive padding when
-            # running prefills. This lets us set cudagraph_mode="NONE" on the prefiller
-            # in a P/D setup and still use CUDA graphs (enabled by this padding) on the
-            # decoder.
-
-            # Adapt start: Add padding for EP
-            allow_dp_padding = (
-                self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-                or self.parallel_config.enable_expert_parallel
-            )
-            # Adapt end: Add padding for EP
-
             should_ubatch, num_tokens_across_dp, synced_cudagraph_mode = (
                 coordinate_batch_across_dp(
                     num_tokens_unpadded=num_tokens,
                     parallel_config=self.parallel_config,
                     allow_microbatching=allow_microbatching,
-                    allow_dp_padding=allow_dp_padding,
                     num_tokens_padded=num_tokens_padded,
                     uniform_decode=uniform_decode,
                     num_scheduled_tokens_per_request=num_scheduled_tokens_np,
@@ -450,7 +486,7 @@ class NPUModelRunner(GPUModelRunner):
                 # Re-dispatch with DP padding so we have the correct batch_descriptor
                 cudagraph_mode, batch_descriptor = dispatch_cudagraph(
                     num_tokens_padded,
-                    disable_full=synced_cudagraph_mode <= CUDAGraphMode.PIECEWISE.value,
+                    valid_modes={CUDAGraphMode(synced_cudagraph_mode)},
                 )
                 # Assert to make sure the agreed upon token count is correct otherwise
                 # num_tokens_across_dp will no-longer be valid
@@ -473,6 +509,7 @@ class NPUModelRunner(GPUModelRunner):
                 batch_descriptor,
                 num_tokens_across_dp,
             )
+
         return (
             cudagraph_mode,
             batch_descriptor,
@@ -480,28 +517,27 @@ class NPUModelRunner(GPUModelRunner):
             num_tokens_across_dp,
             cudagraph_stats,
         )
-
-    def load_model(self, eep_scale_up: bool = False) -> None:
+    
+    @instrument(span_name="Loading (NPU)")
+    def load_model(self, load_dummy_weights: bool = False) -> None:
         """
         Args:
             eep_scale_up: the model loading is for elastic EP scale up.
         """
-        logger.debug(f"<<< {self.vllm_config.npu_compilation_config.use_gegraph=}")
-        if self.vllm_config.npu_compilation_config.use_gegraph:
-            from vllm.model_executor.model_loader import get_model as original_get_model
-            self.model = original_get_model(vllm_config=self.vllm_config)
-            return
-        super().load_model(eep_scale_up)
+        super().load_model(load_dummy_weights)
 
         if hasattr(self.model, "model"):
             from omni_npu.layers.prefetch import setup_prefetch_for_model
             setup_prefetch_for_model(self.model.model)
 
-        if hasattr(self, "drafter") and isinstance(self.drafter, EagleProposer):
+        if hasattr(self, "drafter") and isinstance(self.drafter,
+                                                   EagleProposer):
             prepare_communication_buffer_for_model(self.drafter.model)
 
         # wrap the model with full graph wrapper if needed.
-        logger.debug(f"<<< {self.compilation_config.cudagraph_mode.has_full_cudagraphs()=}")
+        logger.debug(
+            f"<<< {self.compilation_config.cudagraph_mode.has_full_cudagraphs()=}"
+        )
         if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             self.update_stream: torch.npu.Stream = torch.npu.Stream()
             self.draft_update_stream: torch.npu.Stream = torch.npu.Stream()
@@ -511,22 +547,24 @@ class NPUModelRunner(GPUModelRunner):
                                          runtime_mode=CUDAGraphMode.FULL,
                                          update_stream=self.update_stream)
             logger.debug("<<< Wrapped original model with ACLGraphWrapper")
-            if hasattr(self, "drafter") and isinstance(self.drafter, EagleProposer):
+            if hasattr(self, "drafter") and isinstance(self.drafter,
+                                                       EagleProposer):
                 self.drafter.model = ACLGraphWrapper(
                     self.drafter.model,
                     self.vllm_config,
                     runtime_mode=CUDAGraphMode.FULL,
-                    update_stream=self.draft_update_stream
-                )
+                    update_stream=self.draft_update_stream)
                 logger.debug("<<< Wrapped drafter model with ACLGraphWrapper")
 
     def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
-        if not (self.speculative_config and self.speculative_config.draft_model_config):
+        if not (self.speculative_config
+                and self.speculative_config.draft_model_config):
             return None
 
         hf_config = self.speculative_config.draft_model_config.hf_config
 
-        layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
+        layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids",
+                            None)
         if layer_ids and isinstance(layer_ids, (list, tuple)):
             return tuple(layer_ids)
 
@@ -540,14 +578,13 @@ class NPUModelRunner(GPUModelRunner):
 
         return None
 
+    @instrument(span_name="Capture model")
     def capture_model(self) -> int:
         logger.debug("<<< Capturing model in npu_model_runner")
-        if self.vllm_config.npu_compilation_config.use_gegraph:
-            logger.info(f"<<< capture_model use gegraph, dummy_run max_num_reqs={self.max_num_reqs}")
-            self._dummy_run(self.max_num_reqs, force_attention=True, uniform_decode=True)
-            return
         with switch_torch_device():
-            super().capture_model()
+            from unittest.mock import patch
+            with patch("torch.accelerator.empty_cache", torch.npu.empty_cache):
+                super().capture_model()
 
     @torch.inference_mode()
     def execute_model(
@@ -583,8 +620,9 @@ class NPUModelRunner(GPUModelRunner):
         is_profile: bool = False,
         create_mixed_batch: bool = False,
         remove_lora: bool = True,
-        activate_lora: bool = False,
         is_graph_capturing: bool = False,
+        num_active_loras: int = 0,
+        profile_seq_lens: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Run a dummy forward pass to warm up/profile run or capture the
@@ -607,17 +645,20 @@ class NPUModelRunner(GPUModelRunner):
             create_mixed_batch: If True, create a mixed batch with both decode
                 (1 token) and prefill (multiple tokens) requests.
             remove_lora: If False, dummy LoRAs are not destroyed after the run
-            activate_lora: If False, dummy_run is performed without LoRAs.
+            num_active_loras: Number of distinct active LoRAs to capture for.
+                LoRA is activated when num_active_loras > 0.
+            profile_seq_lens: If provided, use this value for seq_lens instead
+                of max_query_len. Used to profile attention workspace that
+                scales with context length.
         """
-        if supports_mm_encoder_only(self.model):
+        mm_config = self.vllm_config.model_config.multimodal_config
+        if mm_config and mm_config.mm_encoder_only:
             # The current dummy run only covers LM execution, so we can skip it.
             # mm encoder dummy run may need to add in the future.
             return torch.tensor([]), torch.tensor([])
 
-        assert (
-            cudagraph_runtime_mode is None
-            or cudagraph_runtime_mode.valid_runtime_modes()
-        )
+        assert (cudagraph_runtime_mode is None
+                or cudagraph_runtime_mode.is_valid_runtime_mode())
 
         # If cudagraph_mode.decode_mode() == FULL and
         # cudagraph_mode.separate_routine(). This means that we are using
@@ -637,7 +678,7 @@ class NPUModelRunner(GPUModelRunner):
         # Set num_scheduled_tokens based on num_tokens and max_num_seqs
         # for dummy run with LoRA so that the num_reqs collectively
         # has num_tokens in total.
-        assert num_tokens <= self.scheduler_config.max_num_batched_tokens
+        assert num_tokens <= self.max_num_tokens
         max_num_reqs = self.scheduler_config.max_num_seqs
         if create_mixed_batch:
             assert not uniform_decode
@@ -648,7 +689,9 @@ class NPUModelRunner(GPUModelRunner):
             num_reqs = num_decode_tokens + 1
 
             # Create decode requests (1 token each) followed by prefill request
-            num_scheduled_tokens_list = [1] * num_decode_tokens + [num_prefill_tokens]
+            num_scheduled_tokens_list = [1] * num_decode_tokens + [
+                num_prefill_tokens
+            ]
             # Note: Overriding max_query_len to be the prefill tokens
             max_query_len = num_prefill_tokens
         elif uniform_decode:
@@ -665,7 +708,8 @@ class NPUModelRunner(GPUModelRunner):
 
         assert sum(num_scheduled_tokens_list) == num_tokens
         assert len(num_scheduled_tokens_list) == num_reqs
-        num_scheduled_tokens = np.array(num_scheduled_tokens_list, dtype=np.int32)
+        num_scheduled_tokens = np.array(num_scheduled_tokens_list,
+                                        dtype=np.int32)
         num_tokens_unpadded = int(num_scheduled_tokens.sum())
 
         num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
@@ -688,9 +732,11 @@ class NPUModelRunner(GPUModelRunner):
                 # `force_has_lora` is used for cudagraph capture; because LoRA is
                 # activated later in the context manager, but we need to know the
                 # LoRA state when determining the batch descriptor for capture
-                force_has_lora=activate_lora,
-            )
-        )
+                force_has_lora=num_active_loras > 0,
+                # `force_num_active_loras` is used for cudagraph capture; because we
+                # need to capture graphs for specific num_active_loras counts
+                force_num_active_loras=num_active_loras,
+            ))
 
         if cudagraph_runtime_mode is None:
             cudagraph_runtime_mode = _cudagraph_mode
@@ -701,9 +747,8 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         num_tokens_padded = batch_desc.num_tokens
-        num_reqs_padded = (
-            batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
-        )
+        num_reqs_padded = (batch_desc.num_reqs
+                           if batch_desc.num_reqs is not None else num_reqs)
         ubatch_slices, ubatch_slices_padded = maybe_create_ubatch_slices(
             should_ubatch,
             num_scheduled_tokens,
@@ -719,47 +764,68 @@ class NPUModelRunner(GPUModelRunner):
 
         attn_metadata: PerLayerAttnMetadata | None = None
 
-        # If force_attention is True, we always capture attention. Otherwise,
-        # it only happens for cudagraph_runtime_mode=FULL.
-        if force_attention or cudagraph_runtime_mode == CUDAGraphMode.FULL:
-            if create_mixed_batch:
-                # In the mixed batch mode (used for FI warmup), we use
-                # shorter sequence lengths to run faster.
-                # TODO(luka) better system for describing dummy batches
-                seq_lens = [1] * num_decode_tokens + [num_prefill_tokens + 1]
-            else:
-                seq_lens = max_query_len  # type: ignore[assignment]
-            self.seq_lens.np[:num_reqs] = seq_lens
-            self.seq_lens.np[num_reqs:] = 0
-            self.seq_lens.copy_to_gpu()
+        slot_mappings_by_group, slot_mappings = self._get_slot_mappings(
+            num_tokens_padded=num_tokens,
+            num_reqs_padded=num_reqs_padded,
+            num_tokens_unpadded=num_tokens_unpadded,
+            ubatch_slices=ubatch_slices_padded,
+        )
 
-            cum_num_tokens, _ = self._get_cumsum_and_arange(num_scheduled_tokens)
-            self.query_start_loc.np[1 : num_reqs + 1] = cum_num_tokens
-            self.query_start_loc.np[num_reqs + 1 :] = cum_num_tokens[-1]
-            self.query_start_loc.copy_to_gpu()
+        # _dummy_run shares pinned CPU buffers (seq_lens, query_start_loc,
+        # etc.) with execute_model.  It must participate in the same event
+        # protocol so that back-to-back dummy/real steps don't overwrite
+        # pinned memory while a prior non_blocking H2D DMA is still reading.
+        with self.synchronize_input_prep():
+            # If force_attention is True, we always capture attention.
+            # Otherwise, it only happens for cudagraph_runtime_mode=FULL.
+            if force_attention or cudagraph_runtime_mode == CUDAGraphMode.FULL:
+                if profile_seq_lens is not None:
+                    seq_lens = profile_seq_lens  # type: ignore[assignment]
+                elif create_mixed_batch:
+                    # In the mixed batch mode (used for FI warmup), we use
+                    # shorter sequence lengths to run faster.
+                    # TODO(luka) better system for describing dummy batches
+                    seq_lens = [1] * num_decode_tokens + [
+                        num_prefill_tokens + 1
+                    ]  # type: ignore[assignment]
+                else:
+                    seq_lens = max_query_len  # type: ignore[assignment]
+                self.seq_lens.np[:num_reqs] = seq_lens
+                self.seq_lens.np[num_reqs:] = 0
+                self.seq_lens.copy_to_gpu()
 
-            pad_attn = cudagraph_runtime_mode == CUDAGraphMode.FULL
-            attn_metadata, _ = self._build_attention_metadata(
-                num_tokens=num_tokens_unpadded,
-                num_tokens_padded=num_tokens_padded,
-                num_reqs=num_reqs_padded,
-                max_query_len=max_query_len,
-                ubatch_slices=ubatch_slices_padded if pad_attn else ubatch_slices,
-                for_cudagraph_capture=is_graph_capturing,
-            )
+                cum_num_tokens, _ = self._get_cumsum_and_arange(
+                    num_scheduled_tokens)
+                self.query_start_loc.np[1:num_reqs + 1] = cum_num_tokens
+                self.query_start_loc.np[num_reqs + 1:] = cum_num_tokens[-1]
+                self.query_start_loc.copy_to_gpu()
+
+                pad_attn = cudagraph_runtime_mode == CUDAGraphMode.FULL
+                attn_metadata, _ = self._build_attention_metadata(
+                    num_tokens=num_tokens_unpadded,
+                    num_tokens_padded=num_tokens_padded if pad_attn else None,
+                    num_reqs=num_reqs_padded,
+                    max_query_len=max_query_len,
+                    ubatch_slices=(ubatch_slices_padded
+                                   if pad_attn else ubatch_slices),
+                    for_cudagraph_capture=is_graph_capturing,
+                    slot_mappings=slot_mappings_by_group,
+                    use_spec_decode=self.speculative_config is not None,
+                )
 
         with self.maybe_dummy_run_with_lora(
-            self.lora_config,
-            num_scheduled_tokens,
-            num_sampled_tokens,
-            activate_lora,
-            remove_lora,
+                self.lora_config,
+                num_scheduled_tokens,
+                num_sampled_tokens,
+                remove_lora,
+                num_active_loras,
         ):
             # Make sure padding doesn't exceed max_num_tokens
             assert num_tokens_padded <= self.max_num_tokens
             model_kwargs = self._init_model_kwargs()
             if self.supports_mm_inputs and not self.model_config.is_encoder_decoder:
-                input_ids, inputs_embeds = self._prepare_mm_inputs(num_tokens_padded)
+                input_ids, inputs_embeds = self._prepare_mm_inputs(
+                    num_tokens_padded)
 
                 model_kwargs = {
                     **model_kwargs,
@@ -789,12 +855,10 @@ class NPUModelRunner(GPUModelRunner):
                             batch_size=self.max_num_tokens,
                             dtype=self.model_config.dtype,
                             device=self.device,
-                        )
-                    )
+                        ))
 
                 intermediate_tensors = self.sync_and_slice_intermediate_tensors(
-                    num_tokens_padded, None, False
-                )
+                    num_tokens_padded, None, False)
 
             if ubatch_slices_padded is not None:
                 # Adjust values to reflect a single ubatch.
@@ -805,16 +869,17 @@ class NPUModelRunner(GPUModelRunner):
                     num_tokens_across_dp[:] = num_tokens_padded
 
             with (
-                self.maybe_randomize_inputs(input_ids, inputs_embeds),
-                set_forward_context(
-                    attn_metadata,
-                    self.vllm_config,
-                    num_tokens=num_tokens_padded,
-                    num_tokens_across_dp=num_tokens_across_dp,
-                    cudagraph_runtime_mode=cudagraph_runtime_mode,
-                    batch_descriptor=batch_desc,
-                    ubatch_slices=ubatch_slices_padded,
-                ),
+                    self.maybe_randomize_inputs(input_ids, inputs_embeds),
+                    set_forward_context(
+                        attn_metadata,
+                        self.vllm_config,
+                        num_tokens=num_tokens_padded,
+                        num_tokens_across_dp=num_tokens_across_dp,
+                        cudagraph_runtime_mode=cudagraph_runtime_mode,
+                        batch_descriptor=batch_desc,
+                        ubatch_slices=ubatch_slices_padded,
+                        slot_mapping=slot_mappings,
+                    ),
             ):
                 if self.router_sliding_window > 1:
                     self._build_conv_context(dummy=True)
@@ -833,18 +898,22 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 hidden_states = outputs
 
-            if self.speculative_config and self.speculative_config.use_eagle():
-                assert isinstance(self.drafter, EagleProposer)
+            if self.speculative_config and (
+                    self.speculative_config.use_eagle()
+                    or self.speculative_config.uses_draft_model()
+                    or self.speculative_config.uses_extract_hidden_states()):
+                assert isinstance(
+                    self.drafter,
+                    EagleProposer | DraftModelProposer
+                    | ExtractHiddenStatesProposer,
+                )
+                assert self.speculative_config is not None
                 # Adapt start: enable mtp acl graph mode
                 use_cudagraphs = (
-                    (
-                        is_graph_capturing
-                        and cudagraph_runtime_mode == CUDAGraphMode.FULL
-                    )
-                    or (
-                        not is_graph_capturing
-                        and cudagraph_runtime_mode != CUDAGraphMode.NONE
-                    )
+                    (is_graph_capturing
+                     and cudagraph_runtime_mode == CUDAGraphMode.FULL) or
+                    (not is_graph_capturing
+                     and cudagraph_runtime_mode != CUDAGraphMode.NONE)
                 ) and not self.speculative_config.enforce_eager
                 # Adapt end: enable mtp acl graph mode
 
@@ -852,7 +921,8 @@ class NPUModelRunner(GPUModelRunner):
                 # lora cases when cudagraph_specialize_lora is enabled. This is a
                 # short term mitigation for issue mentioned in
                 # https://github.com/vllm-project/vllm/issues/28334
-                if self.compilation_config.cudagraph_specialize_lora and activate_lora:
+                if (self.compilation_config.cudagraph_specialize_lora
+                        and num_active_loras > 0):
                     use_cudagraphs = False
 
                 # Adapt start: to pass attn_metadata
@@ -861,6 +931,7 @@ class NPUModelRunner(GPUModelRunner):
                     num_tokens,
                     use_cudagraphs=use_cudagraphs,
                     is_graph_capturing=is_graph_capturing,
+                    slot_mappings=slot_mappings,
                 )
                 # Adapt end: to pass attn_metadata
 
@@ -887,8 +958,7 @@ class NPUModelRunner(GPUModelRunner):
 
         logit_indices = np.cumsum(num_scheduled_tokens) - 1
         logit_indices_device = torch.from_numpy(logit_indices).to(
-            self.device, non_blocking=True
-        )
+            self.device, non_blocking=True)
         return hidden_states, hidden_states[logit_indices_device]
 
     def initialize_omni_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
@@ -902,7 +972,8 @@ class NPUModelRunner(GPUModelRunner):
         # backends for that group only supports block_size 64, we will return
         # kernel_block_size 64 and split the 256-token-block to 4 blocks with 64
         # tokens each.
-        kernel_block_sizes = self._prepare_kernel_block_sizes(kv_cache_config)
+        kernel_block_sizes = prepare_kernel_block_sizes(
+            kv_cache_config, self.attn_groups)
 
         # create metadata builders
         self.initialize_metadata_builders(kv_cache_config, kernel_block_sizes)
@@ -933,17 +1004,21 @@ class NPUModelRunner(GPUModelRunner):
 
         omni_cache.update_kv_cache_spec(kv_cache_config, self.vllm_config)
         omni_cache.update_model_runner(self)
-        omni_cache.ensure_device_cache_initialized() # 
+        omni_cache.ensure_device_cache_initialized()  #
         if self.vllm_config.kv_transfer_config.kv_role == "kv_consumer":
             from vllm.v1.worker.utils import bind_kv_cache
             assert omni_cache.device_cache is not None
             # replace kv_a and k_pe in device.kv_caches by host swap caches
             num_layers = len(self.kv_caches)
             if self.omni_cache.enable_dsa:
-                for i, layer_name in enumerate(list(omni_cache.device_cache.keys())):
+                for i, layer_name in enumerate(
+                        list(omni_cache.device_cache.keys())):
                     rest = omni_cache.device_cache[layer_name]
-                    t0, t1 = omni_cache.host_swap_tensor[i][0], omni_cache.host_swap_tensor[i][1]
-                    logger.warning(f"<<< before bind_kv_cache: {t0.shape=}, {t1.shape=}, {rest[0].shape=}")
+                    t0, t1 = omni_cache.host_swap_tensor[i][
+                        0], omni_cache.host_swap_tensor[i][1]
+                    logger.warning(
+                        f"<<< before bind_kv_cache: {t0.shape=}, {t1.shape=}, {rest[0].shape=}"
+                    )
                     omni_cache.device_cache[layer_name] = (t0, t1, *rest)
             bind_kv_cache(
                 omni_cache.device_cache,
@@ -956,24 +1031,25 @@ class NPUModelRunner(GPUModelRunner):
                 omni_cache.MEMMAP_PATH,
                 omni_cache.dtype,
                 block_len_dtype=omni_cache.block_len_dtype,
-                omni_cache=omni_cache
-            )
+                omni_cache=omni_cache)
 
     def prepare_inputs(
         self,
         scheduler_output: "SchedulerOutput",
         num_tokens_after_padding: int,
     ) -> "InputBatch":
-        input_batch = super().prepare_inputs(scheduler_output, num_tokens_after_padding)
+        input_batch = super().prepare_inputs(scheduler_output,
+                                             num_tokens_after_padding)
 
-        if (self.omni_cache.enable_dsa and 
-            self.omni_cache.enable_omni_cache):
+        if (self.omni_cache.enable_dsa and self.omni_cache.enable_omni_cache):
             from omni_cache.cache import omni_cache
             from omni_cache.cache.omni_cache_define import DecodeOmniCache
             # for update selection_kv_block workspace when using gather selection
-            DecodeOmniCache.maybe_update_selection_kv_block_status(input_batch, omni_cache)
+            DecodeOmniCache.maybe_update_selection_kv_block_status(
+                input_batch, omni_cache)
 
         return input_batch
+
     def kv_cache_after_wake_up(self) -> None:
         attn_layers = self.compilation_config.static_forward_context
         if self.model_config.enable_sleep_mode:
@@ -983,24 +1059,27 @@ class NPUModelRunner(GPUModelRunner):
                 from vllm.model_executor.layers.attention.static_sink_attention import StaticSinkMLAAttention
                 sink_mla_available = True
             except ImportError:
-                logger.warning("StaticSinkMLAAttention has not been defined, skipping...")
+                logger.warning(
+                    "StaticSinkMLAAttention has not been defined, skipping...")
             for name, module in attn_layers.items():
-                if isinstance(module, StaticSinkAttention) or (sink_mla_available 
-                                                               and isinstance(module, StaticSinkMLAAttention)):
+                if isinstance(module, StaticSinkAttention) or (
+                        sink_mla_available
+                        and isinstance(module, StaticSinkMLAAttention)):
                     self._kv_cache_sink_attn_after_wake_up(module)
 
     def _kv_cache_sink_attn_after_wake_up(self, module) -> None:
         sink_kv_cache = getattr(module, "kv_cache")
 
         # populate_sink_kv in SinkAttention retrieves the `virtual_engine` value from `ForwardContext`
-        # but this value is unavailable here. 
+        # but this value is unavailable here.
         # Since `virtual_engine` is defaulted to 0 and will be deprecated, we directly set it to 0 here.
-        self_kv_cache = sink_kv_cache[0] 
+        self_kv_cache = sink_kv_cache[0]
         if self_kv_cache is not None and len(self_kv_cache) > 0:
             populate_sink_kv_method = getattr(module, "populate_sink_kv")
             populate_sink_kv_method(self_kv_cache[0], self_kv_cache[1])
 
-        for kv_cache_group_id in range(len(self.kv_cache_config.kv_cache_groups)):
+        for kv_cache_group_id in range(
+                len(self.kv_cache_config.kv_cache_groups)):
             for attn_group in self.attn_groups[kv_cache_group_id]:
                 for attn_builder in attn_group.metadata_builders:
                     if hasattr(attn_builder, "reinit_block_table_with_sink"):

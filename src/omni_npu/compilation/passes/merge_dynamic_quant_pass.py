@@ -5,7 +5,7 @@ import torch_npu
 import torchair
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.compilation.vllm_inductor_pass import VllmInductorPass
+from vllm.compilation.passes.vllm_inductor_pass import VllmInductorPass
 
 from omni_npu.logger import update_configure_vllm_root_logger
 

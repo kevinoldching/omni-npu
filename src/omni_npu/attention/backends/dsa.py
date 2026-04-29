@@ -17,19 +17,18 @@ import torch_npu
 
 from vllm.v1.attention.backend import (AttentionLayer, AttentionType,
                                        AttentionCGSupport,
-                                       CommonAttentionMetadata)
+                                       CommonAttentionMetadata, MLAAttentionImpl)
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import get_tp_group
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.mla.common import (
+from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBackend,
     MLACommonDecodeMetadata,
     MLACommonPrefillMetadata,
     MLACommonMetadata,
     MLACommonMetadataBuilder,
-    MLACommonBaseImpl,
     QueryLenSupport,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -198,7 +197,7 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
                 num_computed_tokens_cpu = common_attn_metadata.seq_lens_cpu - query_seq_lens_cpu - self.sink_len
                 prefix_meta = omni_cache.get_prefill_prefix_copy_meta(
                     # block_size=self.block_size,
-                    self.vllm_config, 
+                    self.vllm_config,
                     kv_lens=num_computed_tokens_cpu[:num_reqs],
                     query_lens_list=query_lens_list,
                     block_tables=common_attn_metadata.block_table_tensor.cpu().numpy()[:num_reqs],
@@ -229,8 +228,7 @@ class NPUDSAMetadataBuilder(MLACommonMetadataBuilder[NPUDSAMetadata]):
         return slot_mapping
 
 
-class NPUDSAImpl(MLACommonBaseImpl[NPUDSAMetadata]):
-    can_return_lse_for_decode: bool = False
+class NPUDSAImpl(MLAAttentionImpl[NPUDSAMetadata]):
 
     def __init__(
         self,
@@ -238,27 +236,49 @@ class NPUDSAImpl(MLACommonBaseImpl[NPUDSAMetadata]):
         head_size: int,
         scale: float,
         num_kv_heads: int,
-        alibi_slopes: Optional[list[float]],
-        sliding_window: Optional[int],
+        alibi_slopes: list[float] | None,
+        sliding_window: int | None,
         kv_cache_dtype: str,
-        logits_soft_cap: Optional[float],
+        logits_soft_cap: float | None,
         attn_type: str,
-        kv_sharing_target_layer_name: Optional[str],
+        kv_sharing_target_layer_name: str | None,
         # MLA Specific Arguments
-        **mla_args,
+        q_lora_rank: int | None,
+        kv_lora_rank: int,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        qk_head_dim: int,
+        v_head_dim: int,
+        kv_b_proj,
+        indexer: object | None = None,
+        q_pad_num_heads: int | None = None,
     ) -> None:
-        super().__init__(
-            num_heads,
-            head_size,
-            scale,
-            num_kv_heads,
-            alibi_slopes,
-            sliding_window,
-            kv_cache_dtype,
-            logits_soft_cap,
-            attn_type,
-            kv_sharing_target_layer_name,
-            **mla_args,
+        if kv_sharing_target_layer_name is not None:
+            raise NotImplementedError("KV sharing is not supported for MLA")
+
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.scale = float(scale)
+        self.num_kv_heads = num_kv_heads
+        self.kv_cache_dtype = kv_cache_dtype
+
+        self.q_lora_rank = q_lora_rank
+        self.kv_lora_rank = kv_lora_rank
+        self.qk_nope_head_dim = qk_nope_head_dim
+        self.qk_rope_head_dim = qk_rope_head_dim
+        self.qk_head_dim = qk_head_dim
+        self.v_head_dim = v_head_dim
+        self.kv_b_proj = kv_b_proj
+        self.indexer = indexer
+        self.q_pad_num_heads = q_pad_num_heads
+        self.supports_quant_query_input = True
+
+        self._use_flashinfer_concat_mla_k = False
+
+        self.dcp_world_size: int = -1
+
+        self.cp_kv_cache_interleave_size: int = (
+            get_current_vllm_config().parallel_config.cp_kv_cache_interleave_size
         )
 
         self.chunked_prefill_workspace_size = (
@@ -266,6 +286,11 @@ class NPUDSAImpl(MLACommonBaseImpl[NPUDSAMetadata]):
                 get_current_vllm_config()
             )
         )
+
+        self.sink_k_pe = None
+        self.sink_compressed_kv = None
+        self.sink_len = 0
+        self.sliding_window = sliding_window
 
         unsupported_features = [alibi_slopes, sliding_window, logits_soft_cap]
         if any(unsupported_features):
@@ -282,17 +307,24 @@ class NPUDSAImpl(MLACommonBaseImpl[NPUDSAMetadata]):
                 "NPUDSAImpl"
             )
 
+        self.get_w_uk_t_func = None
+
+    @property
+    def W_UK_T(self) -> torch.Tensor:
+        # MLACommonImpl no longer loads weights directly, so it cannot obtain attribute
+        # W_UK_T and requires it to be passed in.
+        if self.get_w_uk_t_func is None:
+            raise RuntimeError("Cannot get W_UK_T before set!")
+        return self.get_w_uk_t_func()
+
+    @W_UK_T.setter
+    def W_UK_T(self, value: torch.Tensor):
+        self.get_w_uk_t_func = lambda: value
+
     def update_sink_kv(self, sink_k_pe: torch.Tensor, sink_compressed_kv: torch.Tensor) -> None:
+        self.sink_k_pe = sink_k_pe.unsqueeze(1)
+        self.sink_compressed_kv = sink_compressed_kv
         self.sink_len = sink_compressed_kv.shape[0]
-
-    def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):
-        x = x.transpose(0, 1)
-        x = x.view(self.num_heads, -1, self.kv_lora_rank)
-
-        # Multiply (N, B, L) x (N, L, V) -> (N, B, V)
-        out2 = torch.bmm(x, self.W_UV)
-        out_new = out2.transpose(0, 1).contiguous().view(-1, self.num_heads * self.v_head_dim)
-        out.copy_(out_new)  # Copy result
 
     def _absorb_prolog(
         self,
@@ -350,81 +382,6 @@ class NPUDSAImpl(MLACommonBaseImpl[NPUDSAMetadata]):
             sparse_mode=3,
         )[0]
 
-    def forward(
-        self,
-        layer: AttentionLayer,
-        q: torch.Tensor,
-        k_c_normed: torch.Tensor,  # key in unified attn
-        k_pe: torch.Tensor,  # value in unified attn
-        kv_cache: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        attn_metadata: NPUDSAMetadata,
-        output: Optional[torch.Tensor] = None,
-        output_scale: Optional[torch.Tensor] = None,
-        output_block_scale: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        assert output is not None, "Output tensor must be provided."
-
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError(
-                "fused output quantization is not yet supported for NPUDSAImpl"
-            )
-
-        if attn_metadata is None:
-            # During the profile run try to simulate to worse case output size
-            # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-            # since this can be large
-            _ = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size,
-                    self.num_heads,
-                    self.qk_nope_head_dim + self.v_head_dim,
-                ),
-                device=k_c_normed.device,
-                dtype=k_c_normed.dtype,
-            )
-
-            # The zero fill is required when used with DP + EP
-            # to ensure all ranks within a DP group compute the
-            # same expert outputs.
-            return output.fill_(0)
-
-        num_actual_toks = attn_metadata.num_actual_tokens
-        assert isinstance(kv_cache, (list, tuple)), f"{type(kv_cache)=}."
-        assert len(kv_cache) == 3, f"{len(kv_cache)=}."
-        k_nope, k_rope, _ = kv_cache
-        assert isinstance(k_nope, torch.Tensor) and isinstance(k_rope, torch.Tensor), \
-            f"{type(k_nope)=}, {type(k_rope)=}."
-        assert k_nope.numel() > 0 and k_rope.numel() > 0, \
-            f"{k_nope.shape=}, {k_rope.shape=}"
-
-        # Inputs and outputs may be padded for CUDA graphs
-        output_padded = output
-        output = output[:num_actual_toks, ...]
-        q = q[:num_actual_toks, ...]
-
-        assert (
-            attn_metadata.num_decodes is not None
-            and attn_metadata.num_prefills is not None
-            and attn_metadata.num_decode_tokens is not None
-        )
-
-        # write the latent and rope to kv cache
-        if k_nope.numel() > 0:
-            slots = attn_metadata.slot_mapping.view(-1, 1)
-            torch_npu.npu_scatter_nd_update_(k_nope.view(-1, k_nope.shape[-1]), slots, k_c_normed)
-            torch_npu.npu_scatter_nd_update_(k_rope.view(-1, k_rope.shape[-1]), slots, k_pe.squeeze(1))
-
-        # do attn absorb prolog
-        q_nope, q_pe = self._absorb_prolog(q)
-        # call attn
-        attn_out = self._apply_sparse_attention(
-            q_nope, q_pe, kv_cache, attn_metadata
-        )
-        # v_up projection
-        self._v_up_proj(attn_out, out=output)
-
-        return output_padded
-
     @staticmethod
     def get_args_from_attn_metadata(attn_metadata: NPUDSAMetadata):
         if attn_metadata.num_decodes > 0:
@@ -448,3 +405,52 @@ class NPUDSAImpl(MLACommonBaseImpl[NPUDSAMetadata]):
         actual_seq_lens_key = torch.concat((decode_seq_lens, prefill_seq_lens)).to(torch.int32)
         actual_seq_lens_query = attn_metadata.query_start_loc.to(torch.int32)[1:]
         return (block_table, actual_seq_lens_key, actual_seq_lens_query)
+
+    def do_kv_cache_update(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: Tuple[torch.Tensor, torch.Tensor],
+        slot_mapping: torch.Tensor,
+        kv_cache_dtype: str,
+        k_scale: torch.Tensor,
+    ) -> None:
+        if kv_cache[0].numel() == 0 or kv_cache[1].numel() == 0:
+            return
+
+        def store_kv(cache: torch.Tensor, kv: torch.Tensor):
+            cache_flat = cache.flatten(end_dim=-2)
+            slots = slot_mapping.view(-1, 1)
+            torch_npu.npu_scatter_nd_update_(cache_flat, slots, kv)
+
+        store_kv(kv_cache[0], kv_c_normed)
+        store_kv(kv_cache[1], k_pe.squeeze(1))
+
+    def set_get_w_uk_t(self, call_back):
+        self.get_w_uk_t_func = call_back
+
+    def forward_mha(
+        self,
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: Tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: "NPUDSAMetadata",
+        k_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Abstract method in base class, which required to be overwritten.
+        """
+        pass
+
+    def forward_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: Tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: "NPUDSAMetadata",
+        layer: AttentionLayer,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """
+        Abstract method in base class, which required to be overwritten.
+        """
+        pass

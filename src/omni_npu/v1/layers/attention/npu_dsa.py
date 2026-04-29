@@ -19,7 +19,7 @@ from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.attention.layer import MLAAttention
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.logger import init_logger
 logger = init_logger(__name__)
 try: # UT won't include pangu_sink_swa_mla patches
@@ -439,9 +439,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         self.actual_seq_lengths = {}
 
         gear_list = [1]
-        if vllm_config.npu_compilation_config.decode_gear_list is not None:
-            gear_list = vllm_config.npu_compilation_config.decode_gear_list
-        elif vllm_config.compilation_config.cudagraph_capture_sizes is not None:
+        if vllm_config.compilation_config.cudagraph_capture_sizes is not None:
             gear_list = vllm_config.compilation_config.cudagraph_capture_sizes
 
         logger.warning(f"<<< {gear_list=}")
@@ -546,12 +544,12 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
         tok = q_lora.size(0)
         q = self.q_b_proj(q_lora)[0].view(tok, -1, Q + R) # TND
         q_nope, q_pe = torch.split(q, [Q, R], dim=-1)     # TND
-        if self.attn.impl.W_UK_T.shape[-1] % 128 != 0 or self.attn.impl.W_UK_T.shape[-2] % 128 != 0:
-            q_nope = (q_nope.transpose(0, 1) @ self.attn.impl.W_UK_T).transpose(1, 0)
+        if self.attn.W_UK_T.shape[-1] % 128 != 0 or self.attn.W_UK_T.shape[-2] % 128 != 0:
+            q_nope = (q_nope.transpose(0, 1) @ self.attn.W_UK_T).transpose(1, 0)
         else:
             q_nope = torch_npu.npu_transpose_batchmatmul(
                 q_nope.transpose(0, 1),       # TND -> NTD
-                weight=self.attn.impl.W_UK_T, # [Q, L]
+                weight=self.attn.W_UK_T, # [Q, L]
                 perm_y=(1, 0, 2),             # NTD -> TND
             )
         if not self.rope_interleaved:
@@ -648,7 +646,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
 
         out = torch_npu.npu_transpose_batchmatmul(
             out.transpose(0, 1),        # TND -> NTD
-            weight=self.attn.impl.W_UV, # [N, L, V]
+            weight=self.attn.W_UV, # [N, L, V]
             perm_y=(1, 0, 2),           # NTD -> TND
         ).reshape(out.size(0), -1)      # [T, NV]
 
@@ -901,7 +899,7 @@ class NPUDeepseekSparseAttention(PanguSinkAttentionBase, torch.nn.Module):
             token_x=hidden_states.view(bs, 1, -1),
             weight_dq=self.q_a_proj.weight,                 # BF16, NZ
             weight_uq_qr=self.q_b_proj.weight,              # BF16, NZ
-            weight_uk=self.attn.impl.W_UK_T,                # BF16, ND
+            weight_uk=self.attn.W_UK_T,                # BF16, ND
             weight_dkv_kr=self.kv_a_proj_with_mqa.weight,   # BF16, NZ
             rmsnorm_gamma_cq=self.q_a_layernorm.weight,
             rmsnorm_gamma_ckv=self.kv_a_layernorm.weight,

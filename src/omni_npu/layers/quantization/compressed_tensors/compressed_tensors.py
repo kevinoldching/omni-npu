@@ -58,11 +58,11 @@ class NPUCompressedTensorsConfig(CompressedTensorsConfig):
                 # adapt: do not validate parameters
                 module_num_bits = quant_config.get("weights").get("num_bits")
                 quant_config["weights"]["num_bits"] = 0
-                target_scheme_map[target]["weights"] = QuantizationArgs.parse_obj(quant_config.get("weights"))
+                target_scheme_map[target]["weights"] = QuantizationArgs.model_validate(quant_config.get("weights"))
                 quant_config["weights"]["num_bits"] = module_num_bits
                 target_scheme_map[target]["weights"].num_bits = module_num_bits
                 try:
-                    target_scheme_map[target]["input_activations"] = QuantizationArgs.parse_obj(quant_config.get("input_activations"))
+                    target_scheme_map[target]["input_activations"] = QuantizationArgs.model_validate(quant_config.get("input_activations"))
                 except Exception:
                     target_scheme_map[target]["input_activations"] = None
         return target_scheme_map

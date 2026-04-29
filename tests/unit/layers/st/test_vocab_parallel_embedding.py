@@ -123,7 +123,6 @@ def _logic_vocab_parallel_embedding_reduce_scatter_padding(
 def get_test_config():
     return {"input_split": False}
 
-
 @pytest.mark.parametrize("dtype, config", [(torch.float32, get_test_config())])
 def test_vocab_parallel_embedding_parallel(distributed_worker_pool, dtype, config):
     distributed_worker_pool(

@@ -232,18 +232,13 @@ class NPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod, NPUFusedMoEMethodB
 
 @FusedMoE.register_oot
 class NPUFusedMoE(FusedMoE):
-    def __init__(self, *args, gate=None, **kwargs):
+    def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._gate = gate
         self.quant_method.make_communication_strategy_selector(self)
 
     @property
     def gate(self):
         return self._gate
-
-    @property
-    def is_internal_router(self) -> bool:
-        return self.gate is not None
 
     def weight_loader(
         self,

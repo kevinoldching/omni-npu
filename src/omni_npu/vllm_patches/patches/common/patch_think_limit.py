@@ -20,7 +20,7 @@ from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm import EngineArgs
-from vllm.entrypoints.openai.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.logger import logger
 from vllm.config import VllmConfig
 from vllm import SamplingParams
@@ -111,7 +111,6 @@ class ChatCompletionRequestPatch(VLLMPatch):
     def to_sampling_params(
             self,
             max_tokens: int,
-            logits_processor_pattern: str | None,
             default_sampling_params: dict,
     ) -> SamplingParams:
         # adapter reasoning_config and thinking_token_budget
@@ -120,7 +119,7 @@ class ChatCompletionRequestPatch(VLLMPatch):
             thinking_token_budget = self.model_extra.get("thinking_token_budget")
 
         sampling_params: SamplingParams = _to_sampling_params(
-            self, max_tokens, logits_processor_pattern, default_sampling_params
+            self, max_tokens, default_sampling_params
         )
 
         # Serialized and passed to the worker process

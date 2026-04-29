@@ -9,12 +9,12 @@ import partial_json_parser
 from partial_json_parser.core.options import Allow
 
 from vllm.entrypoints.chat_utils import make_tool_call_id
-from vllm.entrypoints.openai.protocol import (ChatCompletionRequest,
-                                              DeltaFunctionCall, DeltaMessage,
-                                              DeltaToolCall,
-                                              ExtractedToolCallInformation,
-                                              FunctionCall, ToolCall,
-                                              )
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.engine.protocol import (DeltaFunctionCall, DeltaMessage,
+                                                     DeltaToolCall,
+                                                     ExtractedToolCallInformation,
+                                                     FunctionCall, ToolCall,
+                                                     )
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.utils import (find_common_prefix, is_complete_json,
                                      partial_json_loads)

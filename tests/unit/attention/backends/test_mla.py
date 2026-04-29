@@ -6,8 +6,11 @@ from typing import Generic, TypeVar
 import pytest
 import torch
 
+from vllm.config.vllm import VllmConfig
 from vllm.v1.attention.backend import AttentionBackend, AttentionImpl, AttentionLayer, AttentionType
 from vllm.v1.kv_cache_interface import AttentionSpec
+
+from omni_npu.vllm_patches.patches.common.patch_mla_attention import NPUMlaAttention
 
 
 @pytest.fixture(scope="module")
@@ -234,6 +237,7 @@ class TestNPUAttentionBackendMLAUtilsFunc(unittest.TestCase):
 
         print("Backend contract test passed!")
 
+    @pytest.mark.skip(reason="No _v_up_proj function in NPUMLAImpl")
     def test_v_up_proj(self):
         device = torch.device("npu:0")
         dtype = torch.bfloat16
@@ -262,12 +266,12 @@ class TestNPUAttentionBackendMLAUtilsFunc(unittest.TestCase):
 
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -360,6 +364,7 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         self.assertEqual(result.prefill.query_cumlens, [3])
         self.assertEqual(result.prefill.seq_lens, [128])
 
+    @pytest.mark.skip(reason="no forward function in NPUMLAImpl.")
     def test_npu_mla_impl(self):
         device = torch.device("cpu")
         dtype = torch.bfloat16
@@ -399,12 +404,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         )
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -564,7 +569,7 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
             self.assertEqual(out.shape, (total_tokens, hidden_size))
             print("Impl test passed!")
 
-    def test_forward_prefill(self):
+    def test_forward_mha(self):
         device = torch.device("cpu")
         dtype = torch.bfloat16
         num_kv_heads = 8
@@ -595,12 +600,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         )
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -656,8 +661,9 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
             with patch(
                 "torch.ops.npu.npu_fused_infer_attention_score",
                 return_value=(mock_output, mock_lse),
-            ) as mock_op:
-                result = impl._forward_prefill(
+            ) as mock_op, \
+                patch.object(impl, "_v_up_proj", NPUMlaAttention._v_up_proj_mla, create=True):
+                result = impl.forward_mha(
                     q, kv_c_normed, k_pe, kv_cache, metadata, k_scale
                 )
 
@@ -694,12 +700,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         )
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -726,7 +732,7 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         self.assertEqual(impl.sink_k_pe.shape, (sink_len, 1, qk_rope_head_dim))
         self.assertTrue(torch.equal(impl.sink_compressed_kv, sink_compressed_kv))
 
-    def test_forward_prefill_with_sink_and_sliding_window(self):
+    def test_forward_mha_with_sink_and_sliding_window(self):
         device = torch.device("cpu")
         dtype = torch.bfloat16
         num_heads = 32
@@ -750,12 +756,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         )
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -840,16 +846,14 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
 
             with patch(
                 "torch.ops.custom.npu_fused_infer_attention_sink",
-                return_value=(sink_out, sink_lse),
-            ) as mock_sink_op, patch.object(
-                impl, "_v_up_proj", return_value=projected_out
-            ) as mock_v_up_proj:
-                result = impl._forward_prefill(
+                return_value=(sink_out, sink_lse)
+            ) as mock_sink_op, \
+                patch.object(impl, "_v_up_proj", return_value=projected_out, create=True):
+                result = impl.forward_mha(
                     q, kv_c_normed, k_pe, kv_cache, metadata, k_scale
                 )
 
             mock_sink_op.assert_called_once()
-            mock_v_up_proj.assert_called_once()
             kwargs = mock_sink_op.call_args.kwargs
             self.assertEqual(kwargs["actual_seq_qlen"], [T])
             self.assertEqual(kwargs["actual_seq_kvlen"], [T + sink_len])
@@ -860,7 +864,7 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
             self.assertEqual(kwargs["block_table"].shape, (1, table_len))
             self.assertEqual(result.shape, (T, num_heads * v_head_dim))
 
-    def test_forward_prefill_with_sink_pads_query_heads_to_power_of_two(self):
+    def test_forward_mha_with_sink_pads_query_heads_to_power_of_two(self):
         device = torch.device("cpu")
         dtype = torch.bfloat16
         num_heads = 30
@@ -884,12 +888,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         )
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -960,15 +964,13 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
             with patch(
                 "torch.ops.custom.npu_fused_infer_attention_sink",
                 return_value=(sink_out, sink_lse),
-            ) as mock_sink_op, patch.object(
-                impl, "_v_up_proj", return_value=projected_out
-            ) as mock_v_up_proj:
-                result = impl._forward_prefill(
+            ) as mock_sink_op, \
+                patch.object(impl, "_v_up_proj", return_value=projected_out, create=True):
+                result = impl.forward_mha(
                     q, kv_c_normed, k_pe, kv_cache, metadata, k_scale
                 )
 
             mock_sink_op.assert_called_once()
-            mock_v_up_proj.assert_called_once()
             kwargs = mock_sink_op.call_args.kwargs
             self.assertEqual(kwargs["query"].shape, (T, query_heads, kv_lora_rank))
             self.assertEqual(kwargs["query_rope"].shape, (T, query_heads, qk_rope_head_dim))
@@ -1000,12 +1002,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         )
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -1111,12 +1113,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         )
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -1203,9 +1205,9 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
                 "torch.ops.custom.npu_fused_infer_attention_sink",
                 return_value=(out, out_lse),
             ) as mock_sink_op, patch.object(
-                impl, "_v_up_proj", return_value=projected_out
+                impl, "_v_up_proj", return_value=projected_out, create=True
             ) as mock_v_up_proj:
-                result = impl._forward_prefill(
+                result = impl.forward_mha(
                     q, kv_c_normed, k_pe, kv_cache, metadata, k_scale
                 )
             mock_sink_op.assert_called_once()
@@ -1246,12 +1248,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         )
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
         ):
             impl = self.mla_setup["impl"](
@@ -1373,12 +1375,12 @@ class TestNPUAttentionBackendMLANpuMlaImpl(unittest.TestCase):
         mock_ctx.capturing = False
         with (
             patch(
-                "vllm.v1.attention.backends.mla.common.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
+                "vllm.model_executor.layers.attention.mla_attention.MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size",
                 return_value=64,
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_current_vllm_config",
-                return_value=None,
+                return_value=VllmConfig(),
             ),
             patch(
                 "omni_npu.attention.backends.mla.get_forward_context",

@@ -49,8 +49,6 @@ def test_worker_wrapper_base_contract():
     # 仅锁最小稳定方法集合（v1 中 sleep/wake_up/load_model 已移除）
     for name in [
         "init_worker",
-        "execute_model",
-        "execute_method",
         "reset_mm_cache",
         "shutdown",
     ]:
@@ -60,11 +58,8 @@ def test_worker_wrapper_base_contract():
     init_sig = inspect.signature(cls.init_worker)
     assert list(init_sig.parameters.keys()) == ["self", "all_kwargs"]
 
-    exec_method_sig = inspect.signature(cls.execute_method)
-    assert list(exec_method_sig.parameters.keys())[:2] == ["self", "method"]
-
     # 明确“这些接口在 v1 中不再属于 WorkerWrapperBase contract”
-    for removed in ["sleep", "wake_up", "load_model", "execute_model_async"]:
+    for removed in ["sleep", "wake_up", "load_model", "execute_model_async", "execute_method"]:
         assert not hasattr(cls, removed)
 
 
@@ -96,7 +91,7 @@ def test_llm_contract():
 
     assert hasattr(LLM, "sleep")
     ssig = inspect.signature(LLM.sleep)
-    assert list(ssig.parameters.keys()) == ["self", "level"]
+    assert list(ssig.parameters.keys()) == ["self", "level", "mode"]
     assert ssig.parameters["level"].default == 1
 
     assert hasattr(LLM, "wake_up")
@@ -229,10 +224,10 @@ def test_api_server_bootstrap_contract():
     from vllm.entrypoints.openai.api_server import build_app, init_app_state
 
     b_sig = inspect.signature(build_app)
-    assert list(b_sig.parameters.keys()) == ["args"]
+    assert list(b_sig.parameters.keys()) == ["args", "supported_tasks"]
 
     i_sig = inspect.signature(init_app_state)
-    assert list(i_sig.parameters.keys()) == ["engine_client", "state", "args"]
+    assert list(i_sig.parameters.keys()) == ["engine_client", "state", "args", "supported_tasks"]
 
     assert callable(build_app)
     assert callable(init_app_state)
@@ -364,7 +359,6 @@ def test_core_engine_proc_manager_contract():
     sig = inspect.signature(CoreEngineProcManager.__init__)
     assert list(sig.parameters.keys()) == [
         "self",
-        "target_fn",
         "local_engine_count",
         "start_index",
         "local_start_index",

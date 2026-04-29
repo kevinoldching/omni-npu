@@ -5,7 +5,7 @@ These tests verify end-to-end functionality with real NPU devices.
 
 Run these tests only on systems with NPU hardware and torch_npu installed.
 """
-
+import gc
 import unittest
 import os
 
@@ -81,6 +81,8 @@ class TestNPUCommunicatorIntegration(unittest.TestCase):
 
     def test_npu_memory_allocation(self):
         """Test NPU memory allocation and deallocation"""
+        gc.collect()
+        torch.npu.empty_cache()
         initial_memory = torch.npu.memory_allocated(self.device)
         
         # Allocate a large tensor
@@ -91,6 +93,7 @@ class TestNPUCommunicatorIntegration(unittest.TestCase):
         
         # Free the tensor
         del large_tensor
+        gc.collect()
         torch.npu.empty_cache()
 
     def test_npu_operations(self):

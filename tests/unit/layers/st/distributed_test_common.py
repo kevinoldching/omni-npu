@@ -14,6 +14,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
+
 
 TEST_SEED = 0
 
@@ -42,7 +44,7 @@ def _persistent_worker_loop(device: int, rank: int, world_size: int, temp_file_p
         from vllm.utils.system_utils import update_environment_variables
 
         from omni_npu.v1.distributed.parallel_state_ext import ensure_layer_parallel_initialized
-        
+
         torch.npu.set_device(device)
         os.environ["GLOO_SOCKET_IFNAME"] = "lo"
         update_environment_variables({
@@ -60,8 +62,13 @@ def _persistent_worker_loop(device: int, rank: int, world_size: int, temp_file_p
             world_size=world_size,
             backend="hccl",
         )
-        
-        vllm_dist.initialize_model_parallel(tensor_model_parallel_size=world_size)
+
+        # set a minimal vllm_config before initialize_model_parallel
+        from vllm.config import VllmConfig, set_current_vllm_config
+
+        vllm_config = VllmConfig()
+        with set_current_vllm_config(vllm_config):
+            vllm_dist.initialize_model_parallel(tensor_model_parallel_size=world_size)
 
         vllm_config = Mock()
         vllm_config.parallel_config = Mock(local_rank=rank)
@@ -74,7 +81,7 @@ def _persistent_worker_loop(device: int, rank: int, world_size: int, temp_file_p
             return_value=vllm_config,
         ):
             ensure_layer_parallel_initialized(backend="hccl")
-        
+
         # Verify TP Size
         current_tp = vllm_dist.parallel_state.get_tensor_model_parallel_world_size()
         if current_tp != world_size:
@@ -87,18 +94,18 @@ def _persistent_worker_loop(device: int, rank: int, world_size: int, temp_file_p
         while True:
             task = task_queue.get()
             if task is None: break
-            
+
             func, args, kwargs = task
-            
+
             try:
                 torch.manual_seed(TEST_SEED)
                 with set_current_vllm_config(VllmConfig()):
                     func(device, rank, world_size, *args, **kwargs)
-                result_queue.put(None) 
+                result_queue.put(None)
             except Exception:
                 tb = traceback.format_exc()
                 result_queue.put(RuntimeError(f"Rank {rank} failed:\n{tb}"))
-                
+
     except Exception:
         tb = traceback.format_exc()
         result_queue.put(RuntimeError(f"Worker Startup Failed Rank {rank}:\n{tb}"))

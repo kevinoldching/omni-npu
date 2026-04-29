@@ -9,12 +9,13 @@ from collections.abc import AsyncIterator, Mapping
 from typing import Any, AsyncGenerator, Optional, Callable
 
 from vllm.entrypoints.chat_utils import  ChatCompletionMessageParam, ChatTemplateContentFormatOption
-from vllm.entrypoints.openai.protocol import (
+from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
-    ErrorResponse, ResponsesRequest,
 )
-from vllm.entrypoints.openai.serving_engine import OpenAIServing, ChatLikeRequest
+from vllm.entrypoints.openai.engine.protocol import ErrorResponse
+from vllm.entrypoints.openai.engine.serving import OpenAIServing, ChatLikeRequest
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.inputs.data import PromptType, TokensPrompt
 from vllm.tool_parsers import ToolParser
 from vllm.tokenizers import TokenizerLike
@@ -23,10 +24,11 @@ from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput, CompletionOutput
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.request import Request
-from vllm.entrypoints.openai.serving_chat import OpenAIServingChat
-from vllm.entrypoints.openai.serving_engine import OpenAIServing
+from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+from vllm.entrypoints.openai.engine.serving import OpenAIServing
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.reasoning import ReasoningParser
 
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 
@@ -59,6 +61,7 @@ class OpenAIServingChatPatch(VLLMPatch):
         conversation: list,
         tokenizer: TokenizerLike | None,
         request_metadata,
+        reasoning_parser: ReasoningParser | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         final_res: RequestOutput | None = None
 
@@ -209,6 +212,7 @@ class AsyncLLMPatch(VLLMPatch):
         trace_headers: Mapping[str, str] | None = None,
         priority: int = 0,
         data_parallel_rank: int | None = None,
+        reasoning_ended: bool | None = None,
     )-> AsyncGenerator[RequestOutput, None]:
         import os
         reuse_prefilled_tokens = os.getenv("OMNI_REUSE_PREFILLED_TOKENS", "0") == "1"

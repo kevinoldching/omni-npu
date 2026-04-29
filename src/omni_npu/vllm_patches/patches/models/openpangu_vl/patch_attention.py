@@ -17,7 +17,8 @@ from vllm.v1.attention.backend import (
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.selector import get_attn_backend
-from vllm.attention.layer import Attention, _init_kv_cache_quant
+from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import _init_kv_cache_quant
 
 from omni_npu.vllm_patches.core import VLLMPatch, register_patch
 

@@ -442,13 +442,13 @@ class PrefillConnectorWorker:
                 return all_done_sending, all_done_recving
 
             with self._transfer_lock:
-                for req_id in self.receive_req_list:
+                for req_idx in range(len(self.receive_req_list) - 1, -1, -1):
+                    req_id = self.receive_req_list[req_idx]
                     logger.debug(f"Get_finished: request {req_id}")
-                    all_done_sending.add(req_id)
-                    # if the request's kv has been received, remove it from requests_finish_time
                     if req_id in self.requests_finish_time:
+                        all_done_sending.add(req_id)
                         del self.requests_finish_time[req_id]
-                self.receive_req_list.clear()
+                        self.receive_req_list.remove(req_id)
 
         return all_done_sending, all_done_recving
 
@@ -529,11 +529,7 @@ class DecodeConnectorScheduler:
             "num_computed_tokens=%s, kv_transfer_params=%s",
             num_computed_tokens, params)
 
-        if num_computed_tokens % self.block_size != 0:
-            raise RuntimeError("num_computed_tokens must be divisible by self.block_size")
-        rounded_num_prompt_tokens = self._round_up(
-            len(request.prompt_token_ids), self.block_size)
-        count = max(rounded_num_prompt_tokens - num_computed_tokens, 0)
+        count = max(len(request.prompt_token_ids) - num_computed_tokens, 0)
         return count, count > 0
 
     def _round_up(self, x: int, y: int) -> int:

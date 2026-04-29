@@ -9,7 +9,6 @@ import numpy.typing as npt
 
 from vllm.v1.request import Request
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-from vllm.v1.worker.utils import gather_mm_placeholders
 from vllm.utils.import_utils import PlaceholderModule
 from vllm.entrypoints.chat_utils import AsyncMultiModalContentParser
 try:

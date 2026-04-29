@@ -11,7 +11,7 @@ import torch_npu
 from torch import nn
 from transformers import GptOssConfig
 
-from vllm.attention.layer import Attention
+from vllm.model_executor.layers.attention.attention import Attention
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.distributed import (

@@ -171,7 +171,7 @@ class ECSharedMemoryConnector(ECConnectorBase):
             shm.close()
         logger.debug("Stored EC shared memory cache for hash %s", mm_hash)
 
-    def has_caches(self, request: "Request") -> list[bool]:
+    def has_cache_item(self, request: "Request") -> list[bool]:
         result = []
         for feature in request.mm_features:
             try:
