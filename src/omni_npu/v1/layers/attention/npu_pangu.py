@@ -2970,7 +2970,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_indexer_cache_and_li",
     op_func=npu_pangu_indexer_cache_and_li,
-    mutates_args=["kv_cache_0", "kv_cache_1", "kv_cache_2"],
+    mutates_args=[],
     fake_impl=npu_pangu_indexer_cache_and_li_fake,
     dispatch_key="PrivateUse1",
 )
@@ -2978,7 +2978,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_kv_cache_update",
     op_func=npu_pangu_kv_cache_update,
-    mutates_args=["kv_cache_0", "kv_cache_1"],
+    mutates_args=[],
     fake_impl=npu_pangu_kv_cache_update_fake,
     dispatch_key="PrivateUse1",
 )
@@ -2986,7 +2986,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_mome_fc2_scatter_and_return",
     op_func=npu_pangu_mome_fc2_scatter_and_return,
-    mutates_args=["kv_cache"],
+    mutates_args=[],
     fake_impl=npu_pangu_mome_fc2_scatter_and_return_fake,
     dispatch_key="PrivateUse1",
 )
@@ -2994,7 +2994,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_mome_conv",
     op_func=npu_pangu_mome_conv,
-    mutates_args=["x", "conv_states"],
+    mutates_args=[],
     fake_impl=npu_pangu_mome_conv_fake,
     dispatch_key="PrivateUse1",
 )
