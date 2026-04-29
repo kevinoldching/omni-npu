@@ -323,9 +323,6 @@ class NPUMoMEPatch(VLLMPatch):
                     pad_slot_id=metadata.pad_slot_id,
                 )
 
-            if self.is_prefill_node:
-                cache_indices = metadata.cache_indices
-                cache[cache_indices, 1:] = cache[cache_indices, :-1]
             return x
 
     layers.npumome.MomeAttention = MomeAttention
