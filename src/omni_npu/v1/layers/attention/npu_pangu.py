@@ -1241,7 +1241,21 @@ class NPUPanguSparseAttention(torch.nn.Module):
             )
 
         if not self.on_ascend950:
-            x = layer.forward(x, kv_cache[kv_index], mome_metadata, inplace=inplace)
+            x = torch.ops.vllm.npu_pangu_mome_conv(
+                x, layer.weight, kv_cache[kv_index],
+                mome_metadata.query_start_loc,
+                mome_metadata.cache_indices,
+                mome_metadata.num_accepted_tokens,
+                mome_metadata.num_computed_tokens,
+                mome_metadata.block_idx_first_scheduled_token,
+                mome_metadata.block_idx_last_scheduled_token,
+                mome_metadata.block_idx_last_computed_token,
+                mome_metadata.pad_slot_id,
+                mome_metadata.max_query_len,
+                mome_metadata.B_size,
+                1,
+                inplace,
+            )
         elif mome_metadata.num_prefills > 0:
             x = layer.forward_prefill(
                 x, 
