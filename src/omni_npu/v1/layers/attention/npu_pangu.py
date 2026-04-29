@@ -399,17 +399,12 @@ class NPUPanguIndexer(torch.nn.Module):
             sin,
         )
 
-        self._update_indexer_cache(
-            k,
-            attn_metadata.slot_mapping_2d,
-            kv_cache,
-        )
-
-        return self._apply_lightning_indexer(
-            q,
-            weights,
-            attn_metadata,
-            kv_cache,
+        kv_cache_2 = kv_cache[2] if len(kv_cache) > 2 else None
+        parent_name = self.layer_name.rsplit(".indexer", 1)[0]
+        return torch.ops.vllm.npu_pangu_indexer_cache_and_li(
+            q, k, weights,
+            kv_cache[0], kv_cache[1], kv_cache_2,
+            attn_metadata.slot_mapping_2d, parent_name,
         )
 
     def forward_cp(
@@ -919,12 +914,85 @@ class NPUPanguSparseAttention(torch.nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.ops.vllm.npu_pangu_forward(
-            hidden_states=hidden_states,
-            cos=cos,
-            sin=sin,
-            layer_name=self.prefix,
-        )
+        # Inlined from npu_pangu_forward (custom op) so the inner ops are
+        # visible to torch.compile / can be controlled per-kernel. Sub-paths
+        # whose in-place mutations confuse AOT autograd are wrapped in
+        # individual custom ops (see npu_pangu_custom_ops.py). The custom
+        # op npu_pangu_forward is still registered below for reference.
+        attn_metadata = get_forward_context().attn_metadata
+        if isinstance(attn_metadata, dict):
+            mome_metadata = attn_metadata.get(f"{self.prefix}.mome")
+            attn_metadata = attn_metadata.get(f"{self.prefix}.attn")
+        else:
+            mome_metadata = None
+
+        if attn_metadata is None:
+            return self._forward_dummy(hidden_states)
+
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        num_decode_tokens = attn_metadata.num_decode_tokens
+        has_decode = attn_metadata.num_decodes > 0
+        has_prefill = attn_metadata.num_prefills > 0
+
+        enable_cp = self.is_cp_layer \
+                    and not has_decode and num_actual_tokens > attn_metadata.num_prefills * self.tp_size * 2
+        enable_flashcomm2 = self.enable_flashcomm2 and not self.is_dsa_layer \
+            and not has_decode and num_actual_tokens > self.tp_size * 8
+
+        if self.tp_size > 1:
+            if not self.all2all_backend == "naive" and not enable_cp and not (enable_flashcomm2 and has_prefill and not has_decode):
+                hidden_states = get_tp_group().all_gather(hidden_states, dim=0)
+
+        if has_decode and has_prefill:
+            prefill_hidden_states, prefill_cos, prefill_sin = self._prepare_phase_inputs(
+                hidden_states, cos, sin, attn_metadata, phase="prefill",
+            )
+            hidden_states[num_decode_tokens:num_actual_tokens] = self._forward_prefill(
+                prefill_hidden_states, prefill_cos, prefill_sin,
+                attn_metadata, mome_metadata.prefill,
+            )
+
+            decode_hidden_states, decode_cos, decode_sin = self._prepare_phase_inputs(
+                hidden_states, cos, sin, attn_metadata, phase="decode",
+            )
+            hidden_states[:num_decode_tokens] = self._forward_decode(
+                decode_hidden_states, decode_cos, decode_sin,
+                attn_metadata, mome_metadata.decode,
+            )
+
+            self._restore_phase_metadata(attn_metadata)
+
+        elif attn_metadata.prefill is not None:
+            if enable_cp:
+                assert self.all2all_backend != "naive", "Context parallel is not supported with naive all2all backend"
+                return self._forward_prefill_cp(
+                    hidden_states, cos, sin, attn_metadata, mome_metadata,
+                )
+            elif enable_flashcomm2:
+                return self._forward_prefill_FC2(
+                    hidden_states, cos, sin, attn_metadata, mome_metadata,
+                )
+            else:
+                hidden_states[num_decode_tokens:num_actual_tokens] = self._forward_prefill(
+                    hidden_states[num_decode_tokens:num_actual_tokens],
+                    cos[num_decode_tokens:num_actual_tokens],
+                    sin[num_decode_tokens:num_actual_tokens],
+                    attn_metadata, mome_metadata,
+                )
+        else:
+            hidden_states[:num_decode_tokens] = self._forward_decode(
+                hidden_states[:num_decode_tokens],
+                cos[:num_decode_tokens],
+                sin[:num_decode_tokens],
+                attn_metadata, mome_metadata,
+            )
+
+        if self.tp_size > 1:
+            if self.all2all_backend == "naive":
+                hidden_states = get_tp_group().all_reduce(hidden_states)
+            elif not enable_cp:
+                hidden_states = get_tp_group().reduce_scatter(hidden_states, dim=0)
+        return hidden_states
 
     def _prepare_phase_inputs(
         self,
@@ -1046,11 +1114,8 @@ class NPUPanguSparseAttention(torch.nn.Module):
                 attn_metadata,
             )
         else:
-            attn_output = self._apply_SWA_attention_decode(
-                q_nope,
-                q_pe,
-                kv_cache,
-                attn_metadata,
+            attn_output = torch.ops.vllm.npu_pangu_swa_decode(
+                q_nope, q_pe, kv_cache[0], kv_cache[1], self.prefix,
             )
 
         return self._mla_epilog(attn_output, attn_metadata, mome_metadata)
@@ -1099,17 +1164,22 @@ class NPUPanguSparseAttention(torch.nn.Module):
 
             if local_size > 0:
                 num_local_reqs = fc2_metadata.req_idx_end[tp_rank] - fc2_metadata.req_idx_start[tp_rank]
-                y = torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
-                    x[:local_size, :dim], 
-                    layer.weight, 
-                    cache_for_sp[:num_local_reqs], 
-                    query_start_loc=fc2_metadata.qsl_local, 
-                    cache_indices=None,
-                    num_accepted_tokens=None, 
-                    num_computed_tokens=fc2_metadata.num_computed_tokens_local, 
-                    residual_connection=1, 
-                    conv_mode=1, 
-                    inplace=True, 
+                y = torch.ops.vllm.npu_pangu_mome_conv(
+                    x[:local_size, :dim],
+                    layer.weight,
+                    cache_for_sp[:num_local_reqs],
+                    fc2_metadata.qsl_local,
+                    None,
+                    None,
+                    fc2_metadata.num_computed_tokens_local,
+                    None,
+                    None,
+                    None,
+                    -1,
+                    -1,
+                    -1,
+                    0,
+                    True,
                 ) # (local_size, dim)
                 # we discard y since x is updated in-place
                 
@@ -1140,16 +1210,30 @@ class NPUPanguSparseAttention(torch.nn.Module):
             rearrange_ratio = fc2_metadata.rearrange_ratio
             all_caches = torch.cat(cache_list, dim=0) # (num_reqs, state_len, dim)
             assert all_caches.size(0) == mome_metadata.num_reqs and dim % rearrange_ratio == 0
-            torch.ops.custom.npu_ai_infra_scatter_block_update_(
-                kv_cache[kv_index].view(-1, state_len * rearrange_ratio, dim // rearrange_ratio),
-                fc2_metadata.cache_indices_rearranged, # (bsz * state_len * rearrange_ratio, 2)
-                all_caches.view(-1, dim // rearrange_ratio), # (bsz * state_len * rearrange_ratio, dim // rearrange_ratio)
+            return torch.ops.vllm.npu_pangu_mome_fc2_scatter_and_return(
+                gathered_results,
+                kv_cache[kv_index],
+                fc2_metadata.cache_indices_rearranged,
+                all_caches,
+                rearrange_ratio,
             )
 
-            return gathered_results
-
         if not self.on_ascend950:
-            x = layer.forward(x, kv_cache[kv_index], mome_metadata, inplace=inplace)
+            x = torch.ops.vllm.npu_pangu_mome_conv(
+                x, layer.weight, kv_cache[kv_index],
+                mome_metadata.query_start_loc,
+                mome_metadata.cache_indices,
+                mome_metadata.num_accepted_tokens,
+                mome_metadata.num_computed_tokens,
+                mome_metadata.block_idx_first_scheduled_token,
+                mome_metadata.block_idx_last_scheduled_token,
+                mome_metadata.block_idx_last_computed_token,
+                mome_metadata.pad_slot_id,
+                mome_metadata.max_query_len,
+                mome_metadata.B_size,
+                1,
+                inplace,
+            )
         elif mome_metadata.num_prefills > 0:
             x = layer.forward_prefill(
                 x, 
@@ -2053,23 +2137,51 @@ class NPUPanguSparseAttention(torch.nn.Module):
         ### KV stream begins ###
         kv = self.kv_a_proj_with_mqa(hidden_states)
         if self.use_mome:
-            self._apply_MOME(
-                kv[:, :self.kv_lora_rank],
-                self.compresskv_conv,
-                1, 
-                attn_metadata,
-                mome_metadata,
-                inplace=True, 
-            )
+            if self.on_ascend950:
+                # forward_decode/forward_prefill ignore inplace and return
+                # a fresh tensor; cat the MoME output back with k_pe.
+                k_nope = self._apply_MOME(
+                    kv[:, :self.kv_lora_rank],
+                    self.compresskv_conv, 1, attn_metadata, mome_metadata,
+                )
+                kv = torch.cat([k_nope, kv[:, self.kv_lora_rank:]], dim=-1)
+            else:
+                # Specialized wrapper takes whole kv (leaf, not view) and
+                # slices internally so mutates_args=["kv"] is safe.
+                conv_states = self.mome_attn.kv_cache[get_forward_context().virtual_engine][1]
+                kv = torch.ops.vllm.npu_pangu_kv_down_mome_inplace(
+                    kv,
+                    self.compresskv_conv.weight,
+                    conv_states,
+                    mome_metadata.query_start_loc,
+                    mome_metadata.cache_indices,
+                    mome_metadata.num_accepted_tokens,
+                    mome_metadata.num_computed_tokens,
+                    mome_metadata.block_idx_first_scheduled_token,
+                    mome_metadata.block_idx_last_scheduled_token,
+                    mome_metadata.block_idx_last_computed_token,
+                    mome_metadata.pad_slot_id,
+                    mome_metadata.max_query_len,
+                    mome_metadata.B_size,
+                    self.kv_lora_rank,
+                )
 
-        ret = self._npu_kvrmsnorm_rope_cache(
-            kv, 
-            kv_cache,
-            cos,
-            sin,
-            attn_metadata,
-            topk_indices,
-        )
+        # kvrmsnorm: wrap only paths that return 2-tuple (kv_cache,
+        # topk_indices) — i.e. DSA / decode / absorb_pa. Non-absorb prefill
+        # returns 3 tensors (k_up_nope, k_pe, v_up) and stays on direct call.
+        if (
+            attn_metadata.decode is not None
+            or self.is_dsa_layer
+            or model_extra_config.operator_opt_config.enable_prefill_mla_absorb_pa
+        ):
+            new_kv_cache = torch.ops.vllm.npu_pangu_kv_cache_update(
+                kv, kv_cache[0], kv_cache[1], cos, sin, self.prefix,
+            )
+            ret = (new_kv_cache, topk_indices)
+        else:
+            ret = self._npu_kvrmsnorm_rope_cache(
+                kv, kv_cache, cos, sin, attn_metadata, topk_indices,
+            )
         ### KV stream ends ###
 
         output = (q_nope, q_pe, *ret)
@@ -2440,3 +2552,6 @@ direct_register_custom_op(
     fake_impl=npu_pangu_forward_fake,
     dispatch_key="PrivateUse1",
 )
+
+# Register custom op wrappers (decode kernels for kernel-level control)
+from omni_npu.v1.layers.attention import npu_pangu_custom_ops  # noqa: F401, E402
