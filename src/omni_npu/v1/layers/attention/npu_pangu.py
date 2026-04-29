@@ -398,17 +398,12 @@ class NPUPanguIndexer(torch.nn.Module):
             sin,
         )
 
-        self._update_indexer_cache(
-            k,
-            attn_metadata.slot_mapping_2d,
-            kv_cache,
-        )
-
-        return self._apply_lightning_indexer(
-            q,
-            weights,
-            attn_metadata,
-            kv_cache,
+        kv_cache_2 = kv_cache[2] if len(kv_cache) > 2 else None
+        parent_name = self.layer_name.rsplit(".indexer", 1)[0]
+        return torch.ops.vllm.npu_pangu_indexer_cache_and_li(
+            q, k, weights,
+            kv_cache[0], kv_cache[1], kv_cache_2,
+            attn_metadata.slot_mapping_2d, parent_name,
         )
 
     def forward_cp(
@@ -1206,6 +1201,7 @@ class NPUPanguSparseAttention(torch.nn.Module):
                     -1,
                     -1,
                     0,
+                    True,
                 ) # (local_size, dim)
                 # we discard y since x is updated in-place
                 
@@ -2893,6 +2889,7 @@ def npu_pangu_mome_conv(
     max_query_len: int,
     block_size: int,
     mode: int,
+    inplace: bool,
 ) -> torch.Tensor:
     if mode == 0:
         return torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
@@ -2905,7 +2902,7 @@ def npu_pangu_mome_conv(
             num_computed_tokens=num_computed_tokens,
             residual_connection=1,
             conv_mode=1,
-            inplace=False,
+            inplace=inplace,
         )
 
     return torch.ops.custom.npu_ai_infra_fused_causal_conv1d(
@@ -2924,7 +2921,7 @@ def npu_pangu_mome_conv(
         residual_connection=1,
         block_size=block_size,
         conv_mode=1,
-        inplace=False,
+        inplace=inplace,
     )
 
 
@@ -2943,6 +2940,7 @@ def npu_pangu_mome_conv_fake(
     max_query_len: int,
     block_size: int,
     mode: int,
+    inplace: bool,
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
@@ -2958,7 +2956,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_indexer_cache_and_li",
     op_func=npu_pangu_indexer_cache_and_li,
-    mutates_args=[],
+    mutates_args=["kv_cache_0", "kv_cache_1", "kv_cache_2"],
     fake_impl=npu_pangu_indexer_cache_and_li_fake,
     dispatch_key="PrivateUse1",
 )
@@ -2966,7 +2964,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_kv_cache_update",
     op_func=npu_pangu_kv_cache_update,
-    mutates_args=[],
+    mutates_args=["kv_cache_0", "kv_cache_1"],
     fake_impl=npu_pangu_kv_cache_update_fake,
     dispatch_key="PrivateUse1",
 )
@@ -2974,7 +2972,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_mome_fc2_scatter_and_return",
     op_func=npu_pangu_mome_fc2_scatter_and_return,
-    mutates_args=[],
+    mutates_args=["kv_cache"],
     fake_impl=npu_pangu_mome_fc2_scatter_and_return_fake,
     dispatch_key="PrivateUse1",
 )
@@ -2982,7 +2980,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_mome_conv",
     op_func=npu_pangu_mome_conv,
-    mutates_args=[],
+    mutates_args=["x", "conv_states"],
     fake_impl=npu_pangu_mome_conv_fake,
     dispatch_key="PrivateUse1",
 )
