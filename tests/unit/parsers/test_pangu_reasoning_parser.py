@@ -68,6 +68,23 @@ class TestPanguReasoningParserExtractReasoning(unittest.TestCase):
 
         self.assertEqual(reasoning, "思考完了")
         self.assertIsNone(content)
+        
+    def test_extract_content_with_no_think(self):
+        """case: extract content when think is False"""
+        self.mock_tokenizer.get_vocab.return_value = {
+            "<think>": 100,
+            "</think>": 101,
+        }
+        chat_template_kwargs={"think": False}
+        parser = PanguReasoningParser(self.mock_tokenizer,
+                                      chat_template_kwargs=chat_template_kwargs
+                                      )
+        request = MagicMock(spec=ChatCompletionRequest)
+
+        model_output = "PanguV2快思考不会生成/think，快思考完成提取。"
+        reasoning, content = parser.extract_reasoning(model_output, request)
+
+        self.assertEqual(content, model_output)
 
 
 class TestPanguReasoningParserExtractReasoningStreaming(unittest.TestCase):
@@ -81,8 +98,10 @@ class TestPanguReasoningParserExtractReasoningStreaming(unittest.TestCase):
         }
         self.mock_tokenizer.get_vocab.return_value = self.vocab
         self.mock_tokenizer.tokenizer = self.mock_tokenizer
-
-        self.parser = PanguReasoningParser(self.mock_tokenizer)
+        chat_template_kwargs={"think": True}
+        self.parser = PanguReasoningParser(self.mock_tokenizer, 
+                                           chat_template_kwargs=chat_template_kwargs
+                                           )
 
     def test_is_reasoning_end(self):
         """测试推理结束标记的计数逻辑"""
@@ -96,6 +115,11 @@ class TestPanguReasoningParserExtractReasoningStreaming(unittest.TestCase):
         # 第二次调用（模拟重复触发或其他逻辑），计数器变为 2，应返回 False
         self.assertFalse(self.parser.is_reasoning_end(input_ids))
         self.assertEqual(self.parser.is_reasoning_end_count, 2)
+        
+        self.parser.delta_token_ids = [12]
+        input_ids = [10, 20, 11]
+        self.assertTrue(self.parser.is_reasoning_end(input_ids))
+        
 
     def test_extract_reasoning_streaming_with_multi_token(self):
         """测试起始标签和推理文本在同一个 chunk 中的场景: '<think>Hello'"""
@@ -152,7 +176,35 @@ class TestPanguReasoningParserExtractReasoningStreaming(unittest.TestCase):
         # 此时应分别提取出最后一段推理和起始正文
         self.assertEqual(result.reasoning, "")  # </think> 前面没有新推理
         self.assertEqual(result.content, "Answer")
+    
+    def test_extract_content_with_no_think(self):
+        """测试推理结束的流场景"""
+        chat_template_kwargs={"think": False}
+        self.parser = PanguReasoningParser(self.mock_tokenizer, 
+                                           chat_template_kwargs=chat_template_kwargs,
+                                           )
+        
+        model_deltas = [
+            "PanguV2",
+            "快思考",
+            "不生成",
+            "/think"
+        ]
+        
+        previous_text = ""
+        previous_token_ids = []
+        delta_token_ids = []
+        current_token_ids = []
+        for delta_text in model_deltas:
+            current_text = previous_text + delta_text
+            
+            delta_message = self.parser.extract_reasoning_streaming(
+                previous_text, current_text, delta_text,
+                previous_token_ids, current_token_ids, delta_token_ids
+            )
 
+            self.assertEqual(delta_message.reasoning, None) 
+            self.assertEqual(delta_message.content, delta_text)
 
 if __name__ == '__main__':
     unittest.main()
