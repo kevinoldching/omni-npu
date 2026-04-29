@@ -12,6 +12,7 @@ import torch.nn as nn
 from dataclasses import replace
 from functools import wraps
 
+from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import (
     CompilationMode,
     CUDAGraphMode,
@@ -25,17 +26,17 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     prepare_communication_buffer_for_model,
 )
+from vllm.forward_context import BatchDescriptor, set_forward_context, get_forward_context
+from vllm.logger import logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.models.interfaces import supports_mm_encoder_only
+from vllm.model_executor.models.utils import extract_layer_index
+from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype, get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionMetadata,
 )
-from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype, get_dtype_size
-from vllm.forward_context import BatchDescriptor, set_forward_context, get_forward_context
-from vllm.logger import logger
-from vllm.sequence import IntermediateTensors
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.models.utils import extract_layer_index
-
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
@@ -43,29 +44,29 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.model_executor.models.interfaces import supports_mm_encoder_only
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput, SamplerOutput, LogprobsLists, LogprobsTensors
+from vllm.v1.spec_decode.eagle import EagleProposer
+from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.worker.ubatch_utils import maybe_create_ubatch_slices
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 from vllm.v1.worker.ubatch_utils import UBatchSlices
-from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput, SamplerOutput, LogprobsLists, LogprobsTensors
-from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
-from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
-from vllm.compilation.cuda_graph import CUDAGraphStat
 
-from omni_npu.worker.npu_mem_pool import NpuMemAllocator
-from omni_npu.sample.sampler import NPUSamplerV1
-from omni_npu.sample.rejection_sampler import NPURejectionSampler
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
+
 from omni_npu.compilation.acl_graph import ACLGraphWrapper, set_graph_params
 from omni_npu.model_config.config_loader.loader import model_extra_config
+from omni_npu.sample.sampler import NPUSamplerV1
+from omni_npu.sample.rejection_sampler import NPURejectionSampler
 from omni_npu.plugin_decorators import (
     init_config_decorator,
     prepare_inputs_decorator,
 )
 from omni_npu.v1.layers.vocab_parallel_embedding import NPUParallelLMHead
+from omni_npu.worker.npu_graph_dispatcher import NPUGraphDispatcher
+from omni_npu.worker.npu_mem_pool import NpuMemAllocator
 
-if TYPE_CHECKING:
-    from vllm.v1.core.sched.output import SchedulerOutput
 
 
 AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
@@ -176,6 +177,9 @@ class NPUModelRunner(GPUModelRunner):
             self.bonus_logits_indices = self._make_buffer(self.max_num_tokens, dtype=torch.int32)
         
         self._is_mm_encoder_only = False
+
+        # use npugraph dispatcher
+        self.cudagraph_dispatcher = NPUGraphDispatcher(self.vllm_config)
 
     def _build_conv_context(self, dummy:bool = False):
         forward_context = get_forward_context()
