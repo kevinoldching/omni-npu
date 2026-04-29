@@ -2140,21 +2140,25 @@ class NPUPanguSparseAttention(torch.nn.Module):
     def _kv_down_mome(self, hidden_states, attn_metadata, mome_metadata):
         """KV stream: kv_a_proj → MOME on k_nope slice.
 
-        Always capture _apply_MOME's return and cat it back with the
-        unchanged k_pe slice to rebuild kv. The "discard return + rely on
-        inplace" pattern would break here because _apply_MOME's underlying
-        conv1d call is now wrapped in a custom op with mutates_args=[],
-        so AOT functionalizes it and the inplace mutation on kv's view is
-        invisible to the trace.
+        Non-Ascend950: relies on inplace=True mutation of kv[:, :kv_lora_rank]
+        being visible to AOT (mome_conv wrapper declares mutates_args=["x"]).
+        Ascend950: forward_decode/forward_prefill ignore inplace and return
+        a fresh tensor, so cat it back with k_pe to rebuild kv.
         """
         kv = self.kv_a_proj_with_mqa(hidden_states)
         if self.use_mome:
-            k_nope = self._apply_MOME(
-                kv[:, :self.kv_lora_rank],
-                self.compresskv_conv, 1, attn_metadata, mome_metadata,
-                inplace=not self.on_ascend950,
-            )
-            kv = torch.cat([k_nope, kv[:, self.kv_lora_rank:]], dim=-1)
+            if self.on_ascend950:
+                k_nope = self._apply_MOME(
+                    kv[:, :self.kv_lora_rank],
+                    self.compresskv_conv, 1, attn_metadata, mome_metadata,
+                )
+                kv = torch.cat([k_nope, kv[:, self.kv_lora_rank:]], dim=-1)
+            else:
+                self._apply_MOME(
+                    kv[:, :self.kv_lora_rank],
+                    self.compresskv_conv, 1, attn_metadata, mome_metadata,
+                    inplace=True,
+                )
         return kv
 
     def _mla_prolog_sequential(
@@ -2989,7 +2993,7 @@ direct_register_custom_op(
 direct_register_custom_op(
     op_name="npu_pangu_mome_conv",
     op_func=npu_pangu_mome_conv,
-    mutates_args=[],
+    mutates_args=["x"],
     fake_impl=npu_pangu_mome_conv_fake,
     dispatch_key="PrivateUse1",
 )
