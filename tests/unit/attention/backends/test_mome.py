@@ -8,6 +8,7 @@ import torch
 
 import omni_npu.attention.backends.mome as mome_mod
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from omni_npu.vllm_patches.patches.models.pangu_v2_hybrid.patch_kv_cache_interface import MomeSpec
 
 
 class TestNPUMomeAttentionMetadataBuilder(unittest.TestCase):
@@ -260,3 +261,270 @@ class TestNPUMomeAttentionMetadataBuilder(unittest.TestCase):
         self.assertTrue(torch.equal(
             result.qsl_local, torch.tensor([0, 2], dtype=torch.int32)
         ))
+
+    @patch.dict("vllm.v1.kv_cache_interface.__dict__", {"MomeSpec": MomeSpec})
+    @patch.object(mome_mod.GDNAttentionMetadataBuilder, "__init__", return_value=None)
+    @patch.object(mome_mod.NPUMomeAttentionMetadataBuilder, "_init_reorder_batch_threshold", return_value=None)
+    def test_init_sets_pd_disagg_and_fake_num_spec(self, mock_reorder, mock_super_init):
+        from omni_npu.attention.backends.mome import NPUMomeAttentionMetadataBuilder
+
+        spec_cfg = SimpleNamespace(num_speculative_tokens=2)
+        kv_trans = SimpleNamespace(kv_role="kv_consumer")
+        vllm_cfg = SimpleNamespace(
+            speculative_config=spec_cfg,
+            kv_transfer_config=kv_trans,
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=MagicMock(has_full_cudagraphs=MagicMock(return_value=False)),
+                max_cudagraph_capture_size=None,
+            ),
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            model_config=SimpleNamespace(
+                max_model_len=4096,
+                hf_config=SimpleNamespace(router_sliding_window=5),  # 自定义值
+            ),
+            scheduler_config=SimpleNamespace(max_num_seqs=16),
+        )
+
+        fake_spec = MomeSpec(
+            block_size=8,
+            shapes=((512,), (512,), (1024,)),
+            dtypes=(torch.bfloat16, torch.bfloat16, torch.bfloat16),
+            kernel_size=4,
+            num_spec_tokens=0,
+        )
+
+        builder = NPUMomeAttentionMetadataBuilder(
+            kv_cache_spec=fake_spec,
+            layer_names=["layer"],
+            vllm_config=vllm_cfg,
+            device=torch.device("cpu"),
+        )
+
+        self.assertTrue(builder.is_pd_disagg)
+        self.assertTrue(builder.is_decode_node)
+        self.assertEqual(builder.num_spec, 2)
+        self.assertEqual(builder.fake_num_spec, 2)
+        self.assertEqual(builder.kernel_width, 5)
+        self.assertEqual(builder.state_len, 5 - 1 + 2)
+
+    @patch("omni_npu.attention.backends.mome.split_decodes_and_prefills")
+    def test_build_prefix_caching_spec_prompt_tokens(self, mock_split):
+        builder = mome_mod.NPUMomeAttentionMetadataBuilder.__new__(
+            mome_mod.NPUMomeAttentionMetadataBuilder
+        )
+        builder.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=True),
+            speculative_config=SimpleNamespace(num_speculative_tokens=2),
+            kv_transfer_config=None,
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=MagicMock(has_full_cudagraphs=MagicMock(return_value=False))
+            ),
+            model_config=SimpleNamespace(max_model_len=4096),
+            scheduler_config=SimpleNamespace(max_num_seqs=16),
+        )
+        builder.compilation_config = builder.vllm_config.compilation_config
+        builder.mome_block_size = 8
+        builder.num_spec = 2
+        builder.use_spec_decode = True
+        builder.is_pd_disagg = False
+        builder.is_decode_node = False
+        builder.fake_num_spec = 2
+        builder.reorder_batch_threshold = 1
+        builder.kv_cache_spec = MagicMock(block_size=8)
+        builder.decode_cudagraph_max_bs = 16
+        builder.cache_indices_tensor = torch.empty(16, dtype=torch.int32)
+        builder.num_computed_tokens = torch.empty(16, dtype=torch.int32)
+        builder.num_accepted_tokens = torch.empty(16, dtype=torch.int32)
+        builder.block_idx_last_computed_token = torch.empty(16, dtype=torch.int32)
+        builder.block_idx_first_scheduled_token = torch.empty(16, dtype=torch.int32)
+        builder.block_idx_last_scheduled_token = torch.empty(16, dtype=torch.int32)
+
+        num_reqs = 2
+        seq_lens = torch.tensor([10, 12], dtype=torch.int32)
+        query_start_loc = torch.tensor([0, 3, 5], dtype=torch.int32)
+        block_table = torch.randint(0, 100, (num_reqs, 4), dtype=torch.int32)
+
+        num_comp = torch.tensor([8, 9], dtype=torch.int32)
+        num_prompt = torch.tensor([7, 10], dtype=torch.int32)
+
+        common = SimpleNamespace(
+            num_reqs=num_reqs,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            block_table_tensor=block_table,
+            max_query_len=3,
+            compute_num_computed_tokens=lambda: num_comp,
+        )
+        mock_split.return_value = (0, num_reqs, 0, 5)
+
+        num_acc = torch.tensor([2, 2], dtype=torch.int32)
+
+        meta = builder.build(0, common,
+                            num_accepted_tokens=num_acc,
+                            num_prompt_tokens=num_prompt)
+
+        self.assertIsNotNone(meta.block_idx_last_computed_token)
+        self.assertEqual(int(meta.block_idx_last_computed_token[0]), 1)
+        self.assertEqual(int(meta.block_idx_last_computed_token[1]), 1)
+
+    @patch("omni_npu.attention.backends.mome.split_decodes_and_prefills")
+    def test_build_masked_fill_applied(self, mock_split):
+        builder = mome_mod.NPUMomeAttentionMetadataBuilder.__new__(
+            mome_mod.NPUMomeAttentionMetadataBuilder
+        )
+        builder.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            speculative_config=SimpleNamespace(num_speculative_tokens=1),
+            kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=MagicMock(has_full_cudagraphs=MagicMock(return_value=False))
+            ),
+            model_config=SimpleNamespace(max_model_len=4096),
+            scheduler_config=SimpleNamespace(max_num_seqs=16),
+        )
+        builder.compilation_config = builder.vllm_config.compilation_config
+        builder.mome_block_size = 8
+        builder.num_spec = 1
+        builder.use_spec_decode = True
+        builder.is_pd_disagg = True
+        builder.is_decode_node = True
+        builder.fake_num_spec = 1
+        builder.reorder_batch_threshold = 1
+        builder.kv_cache_spec = MagicMock(block_size=8)
+        builder.decode_cudagraph_max_bs = 16
+        builder.cache_indices_tensor = torch.empty(16, dtype=torch.int32)
+        builder.num_computed_tokens = torch.empty(16, dtype=torch.int32)
+        builder.num_accepted_tokens = torch.empty(16, dtype=torch.int32)
+
+        num_reqs = 2
+        seq_lens = torch.tensor([8, 6], dtype=torch.int32)
+        query_start_loc = torch.tensor([0, 3, 4], dtype=torch.int32)
+        block_table = torch.randint(0, 100, (num_reqs, 2), dtype=torch.int32)
+
+        num_comp = torch.tensor([6, 4], dtype=torch.int32)
+        num_prompt = torch.tensor([5, 5], dtype=torch.int32)
+
+        common = SimpleNamespace(
+            num_reqs=num_reqs,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            block_table_tensor=block_table,
+            max_query_len=3,
+            compute_num_computed_tokens=lambda: num_comp,
+        )
+        mock_split.return_value = (0, num_reqs, 0, 7)
+
+        num_acc = torch.tensor([3, 3], dtype=torch.int32)
+
+        meta = builder.build(0, common,
+                            num_accepted_tokens=num_acc,
+                            num_prompt_tokens=num_prompt)
+
+        self.assertFalse(torch.equal(meta.num_accepted_tokens, num_acc),
+                        "masked_fill_ should have modified num_accepted_tokens")
+
+    @patch("omni_npu.attention.backends.mome.split_decodes_and_prefills")
+    def test_build_for_cudagraph_capture(self, mock_split):
+        builder = mome_mod.NPUMomeAttentionMetadataBuilder.__new__(
+            mome_mod.NPUMomeAttentionMetadataBuilder
+        )
+        builder.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            speculative_config=None,
+            kv_transfer_config=None,
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=MagicMock(has_full_cudagraphs=MagicMock(return_value=False))
+            ),
+            model_config=SimpleNamespace(max_model_len=4096),
+            scheduler_config=SimpleNamespace(max_num_seqs=16),
+        )
+        builder.compilation_config = builder.vllm_config.compilation_config
+        builder.mome_block_size = 8
+        builder.num_spec = 0
+        builder.use_spec_decode = False
+        builder.fake_num_spec = 0
+        builder.reorder_batch_threshold = 1
+        builder.kv_cache_spec = MagicMock(block_size=8)
+        builder.decode_cudagraph_max_bs = 4
+        builder.is_pd_disagg = False
+        builder.is_decode_node = False          # 补充缺失属性
+
+        common = SimpleNamespace(
+            num_reqs=2,
+            num_actual_tokens=2,
+            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            seq_lens=torch.tensor([3, 5], dtype=torch.int32),
+            block_table_tensor=torch.randint(0, 10, (2, 2), dtype=torch.int32),
+            max_query_len=1,
+            compute_num_computed_tokens=lambda: torch.tensor([2, 4]),
+        )
+        mock_split.return_value = (2, 0, 2, 0)  # all decodes
+
+        meta = builder.build_for_cudagraph_capture(common)
+        self.assertEqual(meta.num_decodes, 2)
+        self.assertTrue(torch.equal(meta.query_start_loc, common.query_start_loc))
+
+    def test_update_block_table_with_prefill_present(self):
+        from omni_npu.attention.backends.mome import NPUMomeAttentionMetadata
+
+        builder = mome_mod.NPUMomeAttentionMetadataBuilder.__new__(
+            mome_mod.NPUMomeAttentionMetadataBuilder
+        )
+        builder.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=True),
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=MagicMock(has_full_cudagraphs=MagicMock(return_value=False))
+            ),
+        )
+        builder.compilation_config = builder.vllm_config.compilation_config
+        builder.decode_cudagraph_max_bs = 8
+        builder.cache_indices_tensor = torch.full((8, 4), -1, dtype=torch.int32)
+        builder.num_computed_tokens = torch.full((8,), -1, dtype=torch.int32)
+        builder.num_accepted_tokens = torch.full((8,), -1, dtype=torch.int32)
+        builder.block_idx_last_computed_token = torch.full((8,), -1, dtype=torch.int32)
+        builder.block_idx_first_scheduled_token = torch.full((8,), -1, dtype=torch.int32)
+        builder.block_idx_last_scheduled_token = torch.full((8,), -1, dtype=torch.int32)
+
+        cum_len = torch.tensor([0, 2, 5], dtype=torch.int32)
+        base_meta = NPUMomeAttentionMetadata(
+            num_prefills=1, num_prefill_tokens=3,
+            num_decodes=1, num_decode_tokens=2,
+            query_start_loc=cum_len,
+            cache_indices=torch.zeros(2, 4, dtype=torch.int32),
+            block_idx_last_computed_token=torch.tensor([1, 0], dtype=torch.int32),
+            block_idx_first_scheduled_token=torch.tensor([1, 0], dtype=torch.int32),
+            block_idx_last_scheduled_token=torch.tensor([2, 0], dtype=torch.int32),
+            num_computed_tokens=torch.tensor([4, 5], dtype=torch.int32),
+            num_accepted_tokens=torch.tensor([1, 1], dtype=torch.int32),
+            num_reqs=2,
+        )
+        base_meta.prefill = NPUMomeAttentionMetadata(
+            num_prefills=1, num_prefill_tokens=3,
+            num_decodes=0, num_decode_tokens=0, num_reqs=1,
+            query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+            cache_indices=torch.zeros(1, 4, dtype=torch.int32),
+            block_idx_last_computed_token=torch.tensor([1], dtype=torch.int32),
+            block_idx_first_scheduled_token=torch.tensor([1], dtype=torch.int32),
+            block_idx_last_scheduled_token=torch.tensor([2], dtype=torch.int32),
+            num_computed_tokens=torch.tensor([4], dtype=torch.int32),
+            num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+        )
+        base_meta.decode = NPUMomeAttentionMetadata(
+            num_prefills=0, num_prefill_tokens=0,
+            num_decodes=1, num_decode_tokens=2, num_reqs=1,
+            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+            cache_indices=torch.zeros(1, 4, dtype=torch.int32),
+            block_idx_last_computed_token=torch.tensor([0], dtype=torch.int32),
+            block_idx_first_scheduled_token=torch.tensor([0], dtype=torch.int32),
+            block_idx_last_scheduled_token=torch.tensor([0], dtype=torch.int32),
+            num_computed_tokens=torch.tensor([5], dtype=torch.int32),
+            num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+        )
+
+        new_blk = torch.tensor([[11,12,13,14],[21,22,23,24]], dtype=torch.int32)
+        result = builder.update_block_table(base_meta, new_blk, slot_mapping=torch.empty(0, dtype=torch.int32))
+
+        self.assertIsNotNone(result.prefill)
+        self.assertTrue(torch.equal(result.prefill.cache_indices, new_blk[1:]))
+        self.assertTrue(torch.equal(result.prefill.block_idx_last_computed_token,
+                                    torch.tensor([0], dtype=torch.int32)))

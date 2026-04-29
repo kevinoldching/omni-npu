@@ -102,8 +102,6 @@ class NPUMoMEPatch(VLLMPatch):
             self.state_dtypes = state_dtypes
 
             self.on_ascend950 = on_ascend950()
-            self.is_prefill_node = vllm_config.kv_transfer_config is not None and \
-                vllm_config.kv_transfer_config.kv_role == "kv_producer"
 
             # KV cache will be set by model runner during initialization
             # Shape: tuple of (q_cache, kv_cache, o_cache)
@@ -323,9 +321,6 @@ class NPUMoMEPatch(VLLMPatch):
                     pad_slot_id=metadata.pad_slot_id,
                 )
 
-            if self.is_prefill_node:
-                cache_indices = metadata.cache_indices
-                cache[cache_indices, 1:] = cache[cache_indices, :-1]
             return x
 
     layers.npumome.MomeAttention = MomeAttention
