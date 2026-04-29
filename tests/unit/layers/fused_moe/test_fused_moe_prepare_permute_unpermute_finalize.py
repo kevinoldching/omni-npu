@@ -556,6 +556,24 @@ def test_agrs_unpermute_finalize_quant_row_idx_type_1_uses_grouped_finalize(
     assert kwargs["bias"] is layer.w2_bias
     assert kwargs["shared_input"] is None
 
+def test_strategy_selector_enable_moe_agrs(prepare_module):
+    module, stubs = prepare_module
+    layer = SimpleNamespace(global_num_experts=4)
+    stubs.torch_npu.npu.get_device_name = lambda _: "Ascend910"
+    module.get_tensor_model_parallel_world_size = lambda: 1
+    module.get_dp_group = lambda: SimpleNamespace(world_size=2)
+    module.get_forward_context = lambda: SimpleNamespace(
+        attn_metadata={0: SimpleNamespace(decode_threshold=0)}
+    )
+    module.model_extra_config = SimpleNamespace(
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False, enable_moe_agrs=True),
+        parall_config=SimpleNamespace(ena_seq_parallel=False),
+    )
+
+    selector = module.CommunicationStrategySelector(layer)
+    strategy, _ = selector.select_communication_strategy(num_tokens=999)
+
+    assert strategy == "agrs"
 
 def test_strategy_selector_lazily_constructs_selected_strategy(
     prepare_module, monkeypatch
@@ -567,7 +585,7 @@ def test_strategy_selector_lazily_constructs_selected_strategy(
     module.get_dp_group = lambda: SimpleNamespace(world_size=2)
     module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False),
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False, enable_moe_agrs=False),
         parall_config=SimpleNamespace(ena_seq_parallel=False),
     )
 
@@ -602,7 +620,7 @@ def test_strategy_selector_a2_tp_dp_branches(prepare_module):
         attn_metadata={0: SimpleNamespace(decode_threshold=4)}
     )
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False),
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False, enable_moe_agrs=False),
         parall_config=SimpleNamespace(ena_seq_parallel=False),
     )
 
@@ -624,7 +642,7 @@ def test_strategy_selector_a2_tp_only_always_agrs(prepare_module):
         attn_metadata={0: SimpleNamespace(decode_threshold=0)}
     )
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False),
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False, enable_moe_agrs=False),
         parall_config=SimpleNamespace(ena_seq_parallel=False),
     )
 
@@ -645,7 +663,7 @@ def test_strategy_selector_a2_dp_only_always_agrs(prepare_module):
         attn_metadata={0: SimpleNamespace(decode_threshold=0)}
     )
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False),
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=False, enable_moe_agrs=False),
         parall_config=SimpleNamespace(ena_seq_parallel=False),
     )
 
@@ -664,7 +682,7 @@ def test_strategy_selector_a2_dispatch_combine_enabled_small_tokens(prepare_modu
     module.get_dp_group = lambda: SimpleNamespace(world_size=1)
     module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=True),
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=True, enable_moe_agrs=False),
         parall_config=SimpleNamespace(ena_seq_parallel=False)
     )
 
@@ -684,7 +702,7 @@ def test_strategy_selector_a2_dispatch_combine_enabled_large_tokens(prepare_modu
     module.get_dp_group = lambda: SimpleNamespace(world_size=1)
     module.get_forward_context = lambda: SimpleNamespace(attn_metadata=None)
     module.model_extra_config = SimpleNamespace(
-        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=True),
+        operator_opt_config=SimpleNamespace(decode_moe_dispatch_combine=True, enable_moe_agrs=False),
         parall_config=SimpleNamespace(ena_seq_parallel=False)
     )
 
