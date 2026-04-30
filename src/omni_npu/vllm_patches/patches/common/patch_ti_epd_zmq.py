@@ -293,8 +293,8 @@ class SchedulerRoutedExpertsEPDRelayPatch(VLLMPatch):
 
 # --- OpenAIServingChat: relay-patch to propagate ec_transfer_params onto response ---
 
-from omni_npu.vllm_patches.patches.common.patch_prefilled_token_skip_tokenize import (
-    OpenAIServingChatPatch as _UpstreamOpenAIServingChatPatch,
+from omni_npu.vllm_patches.patches.common.patch_serving_apc import (
+    OpenAIServingChatFullAPCPatch as _UpstreamOpenAIServingChatPatch,
 )
 
 _upstream_chat_completion_full_generator = _UpstreamOpenAIServingChatPatch.chat_completion_full_generator
