@@ -46,6 +46,16 @@ from vllm.model_executor.models.openpangu import (
 ) 
 
 
+@register_patch("openpanguPatch", openpangu)
+class openpanguPatch(VLLMPatch):
+    _attr_names_to_apply = ['PanguProMoEV2ForCausalLM']
+
+    #####patch start: for pangu72B-VL
+    class PanguProMoEV2ForCausalLM(OpenPanguMoEModel):
+        pass
+    #####patch end
+
+
 @register_patch("OpenPanguSinkAttentionPatch", OpenPanguSinkAttention)
 class OpenPanguSinkAttentionPatch(VLLMPatch):
     _attr_names_to_apply = ['__init__', '_init_rotary_emb']
